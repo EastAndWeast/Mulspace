@@ -135,19 +135,20 @@ proxies:
     kernel.use(wsService).use(proxyService)
     await kernel.start()
 
-    const [ws1, ws2] = wsService.list()
-    await proxyService.setWorkspaceProxy(ws1!.id, {
+    const ws1 = wsService.list()[0]!
+    const ws2 = await wsService.create({ name: '账号空间 2', icon: '🔐', seedColor: '#147A6B' })
+    await proxyService.setWorkspaceProxy(ws1.id, {
       mode: 'custom',
       customUrl: 'http://user1:pass1@10.0.0.2:8080',
     })
-    await proxyService.setWorkspaceProxy(ws2!.id, { mode: 'direct' })
+    await proxyService.setWorkspaceProxy(ws2.id, { mode: 'direct' })
 
-    expect(applied.get(ws1!.id)).toMatchObject({
+    expect(applied.get(ws1.id)).toMatchObject({
       mode: 'fixed_servers',
       proxyRules: 'http://10.0.0.2:8080',
       auth: { username: 'user1', password: 'pass1' },
     })
-    expect(applied.get(ws2!.id)).toEqual({ mode: 'direct' })
+    expect(applied.get(ws2.id)).toEqual({ mode: 'direct' })
 
     const allocator = new PortAllocator(18200, 18210)
     const p1 = await allocator.allocateForWorkspace('a')

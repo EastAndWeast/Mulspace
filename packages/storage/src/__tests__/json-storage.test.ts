@@ -20,13 +20,14 @@ afterEach(async () => {
 })
 
 describe('JsonStorageRepository', () => {
-  it('seeds two isolated starter workspaces on first load and persists changes atomically', async () => {
+  it('seeds one starter workspace with navigation new tab and baidu search, and persists changes atomically', async () => {
     const dir = await createTempDir()
     const repo1 = new JsonStorageRepository(dir)
     const initial = await repo1.loadState()
 
-    expect(initial.workspaces).toHaveLength(2)
-    expect(initial.workspaces[0]?.partition).not.toBe(initial.workspaces[1]?.partition)
+    expect(initial.workspaces).toHaveLength(1)
+    expect(initial.settings.defaultSearchEngine).toBe('baidu')
+    expect(initial.tabsByWorkspace[initial.workspaces[0]!.id]?.[0]?.url).toContain('mulspace-new-tab')
 
     const customWs = {
       ...initial.workspaces[0]!,
@@ -35,6 +36,10 @@ describe('JsonStorageRepository', () => {
       partition: 'persist:ws-ws_custom',
     }
     await repo1.saveWorkspace(customWs)
+    await repo1.reorderWorkspaces(['ws_custom', initial.workspaces[0]!.id])
+    const reordered = await new JsonStorageRepository(dir).loadState()
+    expect(reordered.workspaces.map((w) => w.id)).toEqual(['ws_custom', initial.workspaces[0]!.id])
+
     await repo1.saveTabsForWorkspace('ws_custom', [
       {
         id: 't_1',
@@ -129,11 +134,17 @@ describe('JsonStorageRepository', () => {
         },
       ]),
     ])
+    const secondWs = {
+      ...ws,
+      id: 'ws_second_flush',
+      partition: 'persist:ws-ws_second_flush',
+    }
+    await repo.saveWorkspace(secondWs)
     await repo.flushNow()
     const callsAfterFirstBurst = encryptCalls
 
     // Trigger more flushes without changing any secret
-    await repo.saveLastActiveWorkspaceId(state.workspaces[1]!.id)
+    await repo.saveLastActiveWorkspaceId(secondWs.id)
     await repo.saveLastActiveWorkspaceId(ws.id)
     expect(encryptCalls).toBe(callsAfterFirstBurst)
 

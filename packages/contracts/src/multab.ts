@@ -1,5 +1,22 @@
-export type MultabSearchEngineId = 'bing' | 'google' | 'baidu' | 'github'
+import type { SearchEngineId } from './search.js'
+
+export type MultabSearchEngineId = SearchEngineId
 export type MultabViewMode = 'icons' | 'cards'
+export type MultabWallpaperAutoRotate = 'off' | 'newtab' | 'hourly' | 'daily'
+
+export interface WallpaperPresetInfo {
+  id: string
+  name: string
+  source: 'builtin' | 'bing' | 'custom'
+  imageUrl?: string
+  cssBackground?: string
+  credit?: string
+}
+
+export interface MultabWallpaperGallery {
+  bingWallpapers: WallpaperPresetInfo[]
+  customWallpaperDataUrl: string | null
+}
 
 export interface MultabCategory {
   id: string
@@ -32,6 +49,10 @@ export interface MultabState {
   viewMode?: MultabViewMode
   widgetsHidden?: boolean
   wallpaperEnabled?: boolean
+  wallpaperId?: string
+  wallpaperAutoRotate?: MultabWallpaperAutoRotate
+  wallpaperLastRotatedAt?: number
+  wallpaperCustomFile?: string | null
   notes?: string
   syncRelayUrl?: string
   lastSyncedAt?: number
@@ -60,6 +81,10 @@ export interface MultabPrefsPatch {
   viewMode?: MultabViewMode
   widgetsHidden?: boolean
   wallpaperEnabled?: boolean
+  wallpaperId?: string
+  wallpaperAutoRotate?: MultabWallpaperAutoRotate
+  wallpaperLastRotatedAt?: number
+  wallpaperCustomFile?: string | null
   notes?: string
   syncRelayUrl?: string
 }

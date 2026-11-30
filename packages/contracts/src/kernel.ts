@@ -11,6 +11,7 @@ import type { WindowId, Workspace, WorkspaceId, WorkspaceProxyBinding } from './
 export interface KernelEventMap {
   'workspace:created': { workspace: Workspace }
   'workspace:updated': { workspace: Workspace }
+  'workspace:reordered': { workspaceIds: WorkspaceId[] }
   'workspace:deleted': { workspaceId: WorkspaceId; partition?: string }
   'workspace:switched': { windowId: WindowId; workspaceId: WorkspaceId }
   'tab:created': { tab: Tab }

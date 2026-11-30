@@ -30,7 +30,7 @@ describe('WorkspaceService', () => {
   it('creates isolated partitions with safe WebRTC defaults and prevents deleting last workspace', async () => {
     const { service } = await createService()
     const initial = service.list()
-    expect(initial).toHaveLength(2)
+    expect(initial).toHaveLength(1)
 
     const wsA = await service.create({ name: 'Twitter 运营号 A', icon: '🐦', seedColor: '#1DA1F2' })
     const wsB = await service.create({ name: 'Twitter 运营号 B', icon: '🦉', seedColor: '#10B981' })
@@ -42,6 +42,10 @@ describe('WorkspaceService', () => {
     expect(wsA.proxy.mode).toBe('system')
     expect(wsA.agentPolicy.allowCrossWorkspaceRead).toBe(false)
 
+    // Reorder workspaces and verify order updates
+    const reordered = await service.reorder([wsB.id, wsA.id, initial[0]!.id])
+    expect(reordered.map((w) => w.id)).toEqual([wsB.id, wsA.id, initial[0]!.id])
+
     // Delete down to 1 workspace, then deleting the last one must throw
     for (const ws of service.list().slice(1)) {
       await service.delete(ws.id)
@@ -52,14 +56,13 @@ describe('WorkspaceService', () => {
 
   it('tracks independent active workspaces per window', async () => {
     const { service } = await createService()
-    const [first, second] = service.list()
-    expect(first).toBeDefined()
-    expect(second).toBeDefined()
+    const first = service.list()[0]!
+    const second = await service.create({ name: '独立空间 2', icon: '🔐', seedColor: '#147A6B' })
 
-    await service.bindWindowToWorkspace('win_1', first!.id)
-    await service.bindWindowToWorkspace('win_2', second!.id)
+    await service.bindWindowToWorkspace('win_1', first.id)
+    await service.bindWindowToWorkspace('win_2', second.id)
 
-    expect(service.getActiveWorkspaceForWindow('win_1')).toBe(first!.id)
-    expect(service.getActiveWorkspaceForWindow('win_2')).toBe(second!.id)
+    expect(service.getActiveWorkspaceForWindow('win_1')).toBe(first.id)
+    expect(service.getActiveWorkspaceForWindow('win_2')).toBe(second.id)
   })
 })

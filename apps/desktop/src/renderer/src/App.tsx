@@ -19,6 +19,7 @@ import type {
   MultabSearchEngineId,
   MultabState,
   MultabViewMode,
+  MultabWallpaperGallery,
   PasswordSavePrompt,
   SaveMultabCategoryInput,
   SkillDefinition,
@@ -37,6 +38,7 @@ import {
   Download,
   ExternalLink,
   Globe,
+  Home,
   KeyRound,
   Languages,
   Moon,
@@ -64,6 +66,7 @@ import { NewTabPage } from './components/NewTabPage.js'
 import { WorkspaceGlyph } from './components/WorkspaceGlyph.js'
 import { formatRecDuration } from './utils/format-duration.js'
 import { describeUpdateStatus, hasUpdateIndicator } from './utils/update-status.js'
+import { getWallpaperRotationPool, pickNextWallpaperId } from './utils/wallpapers.js'
 import brandIcon from '../../../build/icon.svg'
 
 const A2UISurface = lazy(() =>
@@ -110,6 +113,9 @@ const TranslateDialog = lazy(() =>
 const UpdateDialog = lazy(() =>
   import('./components/UpdateDialog.js').then((m) => ({ default: m.UpdateDialog })),
 )
+const WallpaperDialog = lazy(() =>
+  import('./components/WallpaperDialog.js').then((m) => ({ default: m.WallpaperDialog })),
+)
 const WorkspaceEditorDialog = lazy(() =>
   import('./components/WorkspaceEditorDialog.js').then((m) => ({
     default: m.WorkspaceEditorDialog,
@@ -134,6 +140,28 @@ interface TabDragSession {
 interface TabDragVisualState {
   tabId: string
   offsetX: number
+  orderedIds: string[]
+}
+
+interface WorkspaceDragSession {
+  workspaceId: string
+  initialIndex: number
+  currentIndex: number
+  pointerStartX: number
+  pointerStartY: number
+  layoutAnchorY: number
+  grabOffsetFromCenterY: number
+  minOffset: number
+  maxOffset: number
+  gap: number
+  active: boolean
+  minEpoch: number
+  orderedIds: string[]
+}
+
+interface WorkspaceDragVisualState {
+  workspaceId: string
+  offsetY: number
   orderedIds: string[]
 }
 
@@ -163,10 +191,15 @@ export function App() {
   const [snapshot, setSnapshot] = useState<BrowserWindowSnapshot | null>(null)
   const [multabState, setMultabState] = useState<MultabState>({
     schemaVersion: 1,
-    searchEngine: 'bing',
+    searchEngine: 'baidu',
     categories: [],
     items: [],
   })
+  const [wallpaperGallery, setWallpaperGallery] = useState<MultabWallpaperGallery>({
+    bingWallpapers: [],
+    customWallpaperDataUrl: null,
+  })
+  const [wallpaperDialogOpen, setWallpaperDialogOpen] = useState(false)
   const [aiSidebarOpen, setAiSidebarOpen] = useState(false)
   const [wsDialogOpen, setWsDialogOpen] = useState(false)
   const [editingWorkspace, setEditingWorkspace] = useState<Workspace | null>(null)
@@ -203,12 +236,19 @@ export function App() {
   const [chatPrompt, setChatPrompt] = useState('')
   const [agentBusy, setAgentBusy] = useState(false)
   const [dragState, setDragState] = useState<TabDragVisualState | null>(null)
+  const [wsDragState, setWsDragState] = useState<WorkspaceDragVisualState | null>(null)
 
   const viewportRef = useRef<HTMLDivElement | null>(null)
+  const railListRef = useRef<HTMLDivElement | null>(null)
   const tabbarRef = useRef<HTMLDivElement | null>(null)
   const tabElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
+  const wsElementsRef = useRef<Map<string, HTMLDivElement>>(new Map())
   const dragSessionRef = useRef<TabDragSession | null>(null)
   const dragCleanupRef = useRef<(() => void) | null>(null)
+  const wsDragSessionRef = useRef<WorkspaceDragSession | null>(null)
+  const wsDragCleanupRef = useRef<(() => void) | null>(null)
+  const wsLongPressTimerRef = useRef<number | null>(null)
+  const wsSuppressClickRef = useRef(false)
   const renderEpochRef = useRef(0)
   const toastTimerRef = useRef<number | null>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
@@ -233,6 +273,10 @@ export function App() {
   useEffect(() => {
     void window.browserApi.getState().then(setSnapshot)
     void window.browserApi.getMultabState().then(setMultabState)
+    void window.browserApi
+      .listMultabWallpapers()
+      .then(setWallpaperGallery)
+      .catch(() => undefined)
     void window.browserApi.listDownloads().then((initialDownloads) => {
       for (const item of initialDownloads) {
         seenDownloadIdsRef.current.add(item.id)
@@ -475,6 +519,33 @@ export function App() {
     setMultabSyncOpen(true)
   }, [])
 
+  const handleOpenWallpaperDialog = useCallback((): void => {
+    setWallpaperDialogOpen(true)
+  }, [])
+
+  const handleRefreshBingWallpapers = useCallback(async (): Promise<void> => {
+    const fresh = await window.browserApi.listMultabWallpapers(true)
+    setWallpaperGallery(fresh)
+  }, [])
+
+  const handlePickCustomWallpaper = useCallback(async (): Promise<void> => {
+    const picked = await window.browserApi.pickCustomWallpaper()
+    if (!picked) return
+    setWallpaperGallery((prev) => ({ ...prev, customWallpaperDataUrl: picked.dataUrl }))
+    setMultabState(picked.state)
+  }, [])
+
+  const handleShuffleWallpaper = useCallback((): void => {
+    const pool = getWallpaperRotationPool(wallpaperGallery)
+    const nextId = pickNextWallpaperId(pool, multabState.wallpaperId)
+    if (!nextId) return
+    void window.browserApi.updateMultabPrefs({
+      wallpaperEnabled: true,
+      wallpaperId: nextId,
+      wallpaperLastRotatedAt: Date.now(),
+    })
+  }, [wallpaperGallery, multabState.wallpaperId])
+
   const syncViewportBounds = useCallback(() => {
     if (viewportRafRef.current !== null) {
       window.cancelAnimationFrame(viewportRafRef.current)
@@ -534,6 +605,8 @@ export function App() {
 
   useEffect(() => () => {
     dragCleanupRef.current?.()
+    wsDragCleanupRef.current?.()
+    if (wsLongPressTimerRef.current) window.clearTimeout(wsLongPressTimerRef.current)
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
     if (recordTimerRef.current) window.clearInterval(recordTimerRef.current)
     recordStreamRef.current?.getTracks().forEach((t) => t.stop())
@@ -698,6 +771,198 @@ export function App() {
     window.addEventListener('blur', finishDrag)
   }
 
+  const displayedWorkspaces: Workspace[] = useMemo(() => {
+    const base = snapshot?.workspaces ?? []
+    if (!wsDragState || wsDragState.orderedIds.length !== base.length) {
+      return base
+    }
+    const byId = new Map(base.map((w) => [w.id, w]))
+    const ordered: Workspace[] = []
+    for (const id of wsDragState.orderedIds) {
+      const match = byId.get(id)
+      if (!match) return base
+      ordered.push(match)
+    }
+    return ordered
+  }, [snapshot?.workspaces, wsDragState])
+
+  const startWorkspacePointerDown = (
+    e: React.PointerEvent<HTMLButtonElement>,
+    ws: Workspace,
+  ): void => {
+    if (e.button !== 0 || !snapshot || snapshot.workspaces.length < 2) return
+    const itemWrap = wsElementsRef.current.get(ws.id)
+    const railEl = railListRef.current
+    if (!itemWrap || !railEl) return
+
+    wsDragCleanupRef.current?.()
+    if (wsLongPressTimerRef.current) {
+      window.clearTimeout(wsLongPressTimerRef.current)
+      wsLongPressTimerRef.current = null
+    }
+
+    const orderedIds = snapshot.workspaces.map((w) => w.id)
+    const initialIndex = orderedIds.indexOf(ws.id)
+    if (initialIndex < 0) return
+
+    const itemRect = itemWrap.getBoundingClientRect()
+    const firstEl = wsElementsRef.current.get(orderedIds[0]!)
+    const lastEl = wsElementsRef.current.get(orderedIds[orderedIds.length - 1]!)
+    const minTop = firstEl ? firstEl.getBoundingClientRect().top : railEl.getBoundingClientRect().top
+    const maxBottom = lastEl
+      ? lastEl.getBoundingClientRect().bottom
+      : railEl.getBoundingClientRect().bottom
+    const gap = Number.parseFloat(getComputedStyle(railEl).rowGap || '10') || 10
+
+    const session: WorkspaceDragSession = {
+      workspaceId: ws.id,
+      initialIndex,
+      currentIndex: initialIndex,
+      pointerStartX: e.clientX,
+      pointerStartY: e.clientY,
+      layoutAnchorY: e.clientY,
+      grabOffsetFromCenterY: e.clientY - (itemRect.top + itemRect.height / 2),
+      minOffset: minTop - itemRect.top,
+      maxOffset: maxBottom - itemRect.bottom,
+      gap,
+      active: false,
+      minEpoch: renderEpochRef.current,
+      orderedIds,
+    }
+    wsDragSessionRef.current = session
+
+    const activateDrag = (): void => {
+      const current = wsDragSessionRef.current
+      if (!current) return
+      current.active = true
+      wsSuppressClickRef.current = true
+      setWsDragState({
+        workspaceId: current.workspaceId,
+        offsetY: 0,
+        orderedIds: [...current.orderedIds],
+      })
+    }
+
+    wsLongPressTimerRef.current = window.setTimeout(() => {
+      wsLongPressTimerRef.current = null
+      activateDrag()
+    }, 220)
+
+    const handlePointerMove = (moveEvent: PointerEvent): void => {
+      const current = wsDragSessionRef.current
+      if (!current) return
+
+      if (!current.active) {
+        if (
+          Math.hypot(
+            moveEvent.clientX - current.pointerStartX,
+            moveEvent.clientY - current.pointerStartY,
+          ) > 8
+        ) {
+          cleanup()
+          wsDragSessionRef.current = null
+        }
+        return
+      }
+
+      if (renderEpochRef.current >= current.minEpoch) {
+        const visualCenter = moveEvent.clientY - current.grabOffsetFromCenterY
+        let swapped = false
+
+        if (current.currentIndex > 0) {
+          const prevId = current.orderedIds[current.currentIndex - 1]!
+          const prevRect = wsElementsRef.current.get(prevId)?.getBoundingClientRect()
+          if (prevRect && visualCenter < prevRect.top + prevRect.height / 2) {
+            const nextOrder = [...current.orderedIds]
+            ;[nextOrder[current.currentIndex - 1], nextOrder[current.currentIndex]] = [
+              nextOrder[current.currentIndex]!,
+              nextOrder[current.currentIndex - 1]!,
+            ]
+            const step = prevRect.height + current.gap
+            current.orderedIds = nextOrder
+            current.currentIndex -= 1
+            current.layoutAnchorY -= step
+            current.minOffset += step
+            current.maxOffset += step
+            current.minEpoch = renderEpochRef.current + 1
+            swapped = true
+          }
+        }
+
+        if (!swapped && current.currentIndex < current.orderedIds.length - 1) {
+          const nextId = current.orderedIds[current.currentIndex + 1]!
+          const nextRect = wsElementsRef.current.get(nextId)?.getBoundingClientRect()
+          if (nextRect && visualCenter > nextRect.top + nextRect.height / 2) {
+            const nextOrder = [...current.orderedIds]
+            ;[nextOrder[current.currentIndex], nextOrder[current.currentIndex + 1]] = [
+              nextOrder[current.currentIndex + 1]!,
+              nextOrder[current.currentIndex]!,
+            ]
+            const step = nextRect.height + current.gap
+            current.orderedIds = nextOrder
+            current.currentIndex += 1
+            current.layoutAnchorY += step
+            current.minOffset -= step
+            current.maxOffset -= step
+            current.minEpoch = renderEpochRef.current + 1
+          }
+        }
+      }
+
+      const rawOffset = moveEvent.clientY - current.layoutAnchorY
+      const clampedOffset = Math.max(current.minOffset - 10, Math.min(current.maxOffset + 10, rawOffset))
+      setWsDragState({
+        workspaceId: current.workspaceId,
+        offsetY: clampedOffset,
+        orderedIds: [...current.orderedIds],
+      })
+    }
+
+    const finishDrag = (): void => {
+      cleanup()
+      const current = wsDragSessionRef.current
+      wsDragSessionRef.current = null
+      if (!current || !current.active) {
+        setWsDragState(null)
+        return
+      }
+      window.setTimeout(() => {
+        wsSuppressClickRef.current = false
+      }, 80)
+
+      if (current.currentIndex === current.initialIndex) {
+        setWsDragState(null)
+        return
+      }
+      setWsDragState({
+        workspaceId: current.workspaceId,
+        offsetY: 0,
+        orderedIds: [...current.orderedIds],
+      })
+      void window.browserApi.reorderWorkspaces(current.orderedIds).finally(() => {
+        setWsDragState(null)
+      })
+    }
+
+    const cleanup = (): void => {
+      if (wsLongPressTimerRef.current) {
+        window.clearTimeout(wsLongPressTimerRef.current)
+        wsLongPressTimerRef.current = null
+      }
+      window.removeEventListener('pointermove', handlePointerMove)
+      window.removeEventListener('pointerup', finishDrag)
+      window.removeEventListener('pointercancel', finishDrag)
+      window.removeEventListener('blur', finishDrag)
+      wsDragCleanupRef.current = null
+    }
+
+    wsDragCleanupRef.current = cleanup
+    window.addEventListener('pointermove', handlePointerMove)
+    window.addEventListener('pointerup', finishDrag)
+    window.addEventListener('pointercancel', finishDrag)
+    window.addEventListener('blur', finishDrag)
+  }
+
   const bookmarksByNormalizedUrl = useMemo(() => {
     const map = new Map<string, MultabItem>()
     for (const item of multabState.items) {
@@ -766,7 +1031,8 @@ export function App() {
     downloadsOpen ||
     passwordsOpen ||
     multabItemDialogOpen ||
-    multabSyncOpen
+    multabSyncOpen ||
+    wallpaperDialogOpen
 
   const activeDownloads = useMemo(
     () => downloads.filter((d) => d.status === 'progressing' || d.status === 'paused'),
@@ -962,15 +1228,32 @@ export function App() {
             <img src={brandIcon} width="32" height="32" alt="" />
           </button>
 
-          <div className="wb-rail__list">
-            {snapshot.workspaces.map((ws) => {
+          <div
+            ref={railListRef}
+            className={`wb-rail__list ${wsDragState ? 'wb-rail__list--dragging' : ''}`}
+          >
+            {displayedWorkspaces.map((ws) => {
               const isActive = ws.id === activeWorkspace.id
+              const isWsDragging = wsDragState?.workspaceId === ws.id
               const tabCount = (snapshot.tabsByWorkspace[ws.id] ?? []).length
               return (
                 <div
                   key={ws.id}
-                  className={`wb-rail__item-wrap ${isActive ? 'wb-rail__item-wrap--active' : ''}`}
-                  style={{ '--ws-accent': ws.seedColor } as CSSProperties}
+                  ref={(node) => {
+                    if (node) wsElementsRef.current.set(ws.id, node)
+                    else wsElementsRef.current.delete(ws.id)
+                  }}
+                  className={`wb-rail__item-wrap ${isActive ? 'wb-rail__item-wrap--active' : ''} ${
+                    isWsDragging ? 'wb-rail__item-wrap--dragging' : ''
+                  }`}
+                  style={
+                    isWsDragging
+                      ? ({
+                          '--ws-accent': ws.seedColor,
+                          transform: `translateY(${wsDragState.offsetY}px)`,
+                        } as CSSProperties)
+                      : ({ '--ws-accent': ws.seedColor } as CSSProperties)
+                  }
                 >
                   <span className="wb-rail__indicator" aria-hidden="true" />
                   <button
@@ -978,13 +1261,10 @@ export function App() {
                     className={`wb-rail__item ${isActive ? 'wb-rail__item--active' : ''}`}
                     aria-current={isActive ? true : undefined}
                     aria-label={ws.name}
-                    title={`${ws.name}（${tabCount} 个标签）· 右键编辑`}
-                    onMouseDown={(e) => {
-                      if (e.button === 0 && !isActive) {
-                        void window.browserApi.switchWorkspace(ws.id)
-                      }
-                    }}
+                    title={`${ws.name}（${tabCount} 个标签）· 长按拖动排序 · 右键编辑`}
+                    onPointerDown={(e) => startWorkspacePointerDown(e, ws)}
                     onClick={() => {
+                      if (wsSuppressClickRef.current) return
                       if (!isActive) {
                         void window.browserApi.switchWorkspace(ws.id)
                       }
@@ -1186,6 +1466,17 @@ export function App() {
                 }}
               >
                 <RotateCw size={15} />
+              </IconButton>
+              <IconButton
+                title="返回导航主页"
+                active={showNewTab}
+                disabled={!activeTab}
+                onClick={() =>
+                  activeTab &&
+                  void window.browserApi.navigateTab(activeWorkspace.id, activeTab.id, NEW_TAB_URL)
+                }
+              >
+                <Home size={15} />
               </IconButton>
             </div>
 
@@ -1460,6 +1751,9 @@ export function App() {
                   onChangeViewMode={handleChangeMultabViewMode}
                   onUpdatePrefs={handleUpdateMultabPrefs}
                   onOpenSyncDialog={handleOpenMultabSync}
+                  wallpaperGallery={wallpaperGallery}
+                  onOpenWallpaperDialog={handleOpenWallpaperDialog}
+                  onShuffleWallpaper={handleShuffleWallpaper}
                 />
               ) : null}
             </div>
@@ -1722,6 +2016,7 @@ export function App() {
               await window.browserApi.checkForUpdates()
             }}
             onOpenUpdateCenter={() => setUpdateDialogOpen(true)}
+            onOpenWallpaperDialog={() => setWallpaperDialogOpen(true)}
             onOpenExtensions={() => setExtDialogOpen(true)}
             onOpenChromeWebStore={() =>
               void window.browserApi.createTab(
@@ -1795,6 +2090,20 @@ export function App() {
               const updated = await window.browserApi.saveMultabCategory({ name, icon: 'folder' })
               return updated.categories.find((c) => c.name === name)?.id
             }}
+          />
+        ) : null}
+
+        {wallpaperDialogOpen ? (
+          <WallpaperDialog
+            open={wallpaperDialogOpen}
+            multabState={multabState}
+            gallery={wallpaperGallery}
+            onClose={() => setWallpaperDialogOpen(false)}
+            onUpdatePrefs={handleUpdateMultabPrefs}
+            onShuffleWallpaper={handleShuffleWallpaper}
+            onRefreshBingWallpapers={handleRefreshBingWallpapers}
+            onPickCustomWallpaper={handlePickCustomWallpaper}
+            onToast={showChromeToast}
           />
         ) : null}
 

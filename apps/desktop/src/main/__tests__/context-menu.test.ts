@@ -129,9 +129,24 @@ describe('context-menu builders', () => {
     )
 
     const labels = items.map((i) => i.label).filter(Boolean)
-    expect(labels.some((l) => l?.startsWith('使用必应搜索 “Mulspace'))).toBe(true)
+    expect(labels.some((l) => l?.startsWith('使用百度搜索 “Mulspace'))).toBe(true)
     expect(labels).not.toContain('查看页面源代码')
     expect(items.find((i) => i.label === '复制当前页面网址')?.enabled).toBe(false)
+
+    const googleItems = buildPageContextMenuTemplate(
+      {
+        canGoBack: false,
+        canGoForward: false,
+        pageUrl: 'https://example.com',
+        selectionText: 'Mulspace',
+        isEditable: false,
+        muted: false,
+        searchEngineLabel: 'Google',
+        editFlags: defaultEditFlags,
+      },
+      actions,
+    )
+    expect(googleItems.map((i) => i.label).some((l) => l?.startsWith('使用Google搜索 “Mulspace'))).toBe(true)
   })
 
   it('includes edit actions when right-clicking editable inputs in page or chrome', () => {

@@ -38,6 +38,8 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_CREATE, input),
   updateWorkspace: (workspaceId: WorkspaceId, patch: UpdateWorkspaceInput) =>
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_UPDATE, workspaceId, patch),
+  reorderWorkspaces: (orderedIds: WorkspaceId[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_REORDER, orderedIds),
   deleteWorkspace: (workspaceId: WorkspaceId) =>
     ipcRenderer.invoke(IPC_CHANNELS.WORKSPACE_DELETE, workspaceId),
   switchWorkspace: (workspaceId: WorkspaceId) =>
@@ -217,6 +219,9 @@ const api: BrowserApi = {
   importMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_JSON_FILE),
   exportMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_EXPORT_JSON_FILE),
   fetchMultabSiteMeta: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_FETCH_SITE_META, url),
+  listMultabWallpapers: (forceRefresh?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_LIST_WALLPAPERS, forceRefresh),
+  pickCustomWallpaper: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_PICK_CUSTOM_WALLPAPER),
   // Downloads Manager
   listDownloads: () => ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_LIST),
   onDownloadsUpdated: (listener) => {

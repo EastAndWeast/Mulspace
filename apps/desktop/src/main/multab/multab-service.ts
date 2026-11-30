@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import {
   createServiceToken,
+  DEFAULT_SEARCH_ENGINE_ID,
+  isValidSearchEngineId,
   type IKernelContext,
   type IKernelModule,
   type IStorageRepository,
@@ -14,6 +16,7 @@ import {
   type MultabSyncPullResult,
   type MultabSyncPushResult,
   type MultabViewMode,
+  type MultabWallpaperAutoRotate,
   type SaveMultabCategoryInput,
   type SaveMultabItemInput,
 } from '@wb/contracts'
@@ -28,8 +31,8 @@ import { fetchSiteMetadata, normalizeHttpUrl } from './multab-metadata.js'
 
 export const MultabServiceToken = createServiceToken<MultabService>('MultabService')
 
-const VALID_SEARCH_ENGINES = new Set<MultabSearchEngineId>(['bing', 'google', 'baidu', 'github'])
 const VALID_VIEW_MODES = new Set<MultabViewMode>(['icons', 'cards'])
+const VALID_WALLPAPER_ROTATE = new Set<MultabWallpaperAutoRotate>(['off', 'newtab', 'hourly', 'daily'])
 const SYNC_TTL_SECONDS = 300
 
 const STARTER_ICON_URLS: Record<string, string> = {
@@ -169,10 +172,14 @@ function createInitialMultabState(now = Date.now()): MultabState {
 
   return {
     schemaVersion: 1,
-    searchEngine: 'bing',
+    searchEngine: DEFAULT_SEARCH_ENGINE_ID,
     viewMode: 'icons',
     widgetsHidden: false,
     wallpaperEnabled: true,
+    wallpaperId: 'bing:0',
+    wallpaperAutoRotate: 'daily',
+    wallpaperLastRotatedAt: now,
+    wallpaperCustomFile: null,
     notes: '',
     categories,
     items,
@@ -261,15 +268,32 @@ export class MultabService implements IKernelModule {
       }
       this.state = {
         schemaVersion: 1,
-        searchEngine: VALID_SEARCH_ENGINES.has(persisted.multab.searchEngine)
+        searchEngine: isValidSearchEngineId(persisted.multab.searchEngine)
           ? persisted.multab.searchEngine
-          : 'bing',
+          : DEFAULT_SEARCH_ENGINE_ID,
         viewMode:
           persisted.multab.viewMode && VALID_VIEW_MODES.has(persisted.multab.viewMode)
             ? persisted.multab.viewMode
             : 'icons',
         widgetsHidden: Boolean(persisted.multab.widgetsHidden),
         wallpaperEnabled: persisted.multab.wallpaperEnabled ?? true,
+        wallpaperId:
+          typeof persisted.multab.wallpaperId === 'string' && persisted.multab.wallpaperId.trim()
+            ? persisted.multab.wallpaperId.trim()
+            : 'bing:0',
+        wallpaperAutoRotate:
+          persisted.multab.wallpaperAutoRotate &&
+          VALID_WALLPAPER_ROTATE.has(persisted.multab.wallpaperAutoRotate)
+            ? persisted.multab.wallpaperAutoRotate
+            : 'daily',
+        wallpaperLastRotatedAt:
+          typeof persisted.multab.wallpaperLastRotatedAt === 'number'
+            ? persisted.multab.wallpaperLastRotatedAt
+            : Date.now(),
+        wallpaperCustomFile:
+          typeof persisted.multab.wallpaperCustomFile === 'string'
+            ? persisted.multab.wallpaperCustomFile
+            : null,
         notes: typeof persisted.multab.notes === 'string' ? persisted.multab.notes : '',
         syncRelayUrl: persisted.multab.syncRelayUrl,
         lastSyncedAt: persisted.multab.lastSyncedAt,
@@ -293,6 +317,10 @@ export class MultabService implements IKernelModule {
       viewMode: this.state.viewMode ?? 'icons',
       widgetsHidden: Boolean(this.state.widgetsHidden),
       wallpaperEnabled: this.state.wallpaperEnabled ?? true,
+      wallpaperId: this.state.wallpaperId ?? 'bing:0',
+      wallpaperAutoRotate: this.state.wallpaperAutoRotate ?? 'daily',
+      wallpaperLastRotatedAt: this.state.wallpaperLastRotatedAt,
+      wallpaperCustomFile: this.state.wallpaperCustomFile ?? null,
       notes: this.state.notes ?? '',
       syncRelayUrl: this.state.syncRelayUrl,
       lastSyncedAt: this.state.lastSyncedAt,
@@ -535,7 +563,7 @@ export class MultabService implements IKernelModule {
 
   async updatePrefs(patch: MultabPrefsPatch): Promise<MultabState> {
     let changed = false
-    if (patch.searchEngine && VALID_SEARCH_ENGINES.has(patch.searchEngine) && patch.searchEngine !== this.state.searchEngine) {
+    if (patch.searchEngine && isValidSearchEngineId(patch.searchEngine) && patch.searchEngine !== this.state.searchEngine) {
       this.state.searchEngine = patch.searchEngine
       changed = true
     }
@@ -549,6 +577,30 @@ export class MultabService implements IKernelModule {
     }
     if (patch.wallpaperEnabled !== undefined && Boolean(patch.wallpaperEnabled) !== (this.state.wallpaperEnabled ?? true)) {
       this.state.wallpaperEnabled = Boolean(patch.wallpaperEnabled)
+      changed = true
+    }
+    if (typeof patch.wallpaperId === 'string' && patch.wallpaperId.trim() && patch.wallpaperId.trim() !== this.state.wallpaperId) {
+      this.state.wallpaperId = patch.wallpaperId.trim()
+      changed = true
+    }
+    if (
+      patch.wallpaperAutoRotate &&
+      VALID_WALLPAPER_ROTATE.has(patch.wallpaperAutoRotate) &&
+      patch.wallpaperAutoRotate !== this.state.wallpaperAutoRotate
+    ) {
+      this.state.wallpaperAutoRotate = patch.wallpaperAutoRotate
+      changed = true
+    }
+    if (
+      typeof patch.wallpaperLastRotatedAt === 'number' &&
+      Number.isFinite(patch.wallpaperLastRotatedAt) &&
+      patch.wallpaperLastRotatedAt !== this.state.wallpaperLastRotatedAt
+    ) {
+      this.state.wallpaperLastRotatedAt = patch.wallpaperLastRotatedAt
+      changed = true
+    }
+    if (patch.wallpaperCustomFile !== undefined && patch.wallpaperCustomFile !== this.state.wallpaperCustomFile) {
+      this.state.wallpaperCustomFile = patch.wallpaperCustomFile
       changed = true
     }
     if (patch.notes !== undefined && patch.notes !== (this.state.notes ?? '')) {
@@ -700,7 +752,7 @@ export class MultabService implements IKernelModule {
 
     const stats = this.mergeRemoteState({
       schemaVersion: 1,
-      searchEngine: VALID_SEARCH_ENGINES.has(rec.searchEngine as MultabSearchEngineId)
+      searchEngine: isValidSearchEngineId(rec.searchEngine)
         ? (rec.searchEngine as MultabSearchEngineId)
         : this.state.searchEngine,
       viewMode: rec.viewMode && VALID_VIEW_MODES.has(rec.viewMode) ? rec.viewMode : this.state.viewMode,
@@ -864,7 +916,7 @@ export class MultabService implements IKernelModule {
       }
     }
 
-    if (VALID_SEARCH_ENGINES.has(remote.searchEngine)) {
+    if (isValidSearchEngineId(remote.searchEngine)) {
       this.state.searchEngine = remote.searchEngine
     }
     if (remote.viewMode && VALID_VIEW_MODES.has(remote.viewMode)) {

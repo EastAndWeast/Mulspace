@@ -28,6 +28,7 @@ export function createDefaultAppSettings(): AppSettings {
     maxLiveTabs: 16,
     autoCheckUpdates: true,
     autoDownloadUpdates: true,
+    defaultSearchEngine: 'baidu',
     mcpHost: {
       enabled: true,
       port: 19789,
@@ -85,57 +86,14 @@ function createInitialSeedState(now = Date.now()): PersistedBrowserState {
     updatedAt: now,
   }
 
-  const ws2: Workspace = {
-    id: 'ws_account_2',
-    name: '账号空间 2',
-    icon: '🔐',
-    seedColor: '#147A6B',
-    partition: 'persist:ws-ws_account_2',
-    isolation: {
-      webrtcPolicy: 'disable_non_proxied_udp',
-    },
-    proxy: {
-      mode: 'system',
-    },
-    agentPolicy: {
-      enabled: true,
-      isolatedMemory: true,
-      allowCrossWorkspaceRead: false,
-      enabledSkillIds: [],
-      enabledMcpServerIds: [],
-    },
-    pinnedTabIds: [],
-    activeTabId: 'tab_seed_2',
-    createdAt: now,
-    updatedAt: now,
-  }
-
   return {
     schemaVersion: 1,
-    workspaces: [ws1, ws2],
+    workspaces: [ws1],
     tabsByWorkspace: {
       [ws1.id]: [
         {
           id: 'tab_seed_1',
           workspaceId: ws1.id,
-          url: NEW_TAB_URL,
-          title: '新标签页',
-          state: 'discarded',
-          pinned: false,
-          muted: false,
-          audible: false,
-          loading: false,
-          canGoBack: false,
-          canGoForward: false,
-          aiBusy: false,
-          lockedFromDiscard: false,
-          lastActiveAt: now,
-        },
-      ],
-      [ws2.id]: [
-        {
-          id: 'tab_seed_2',
-          workspaceId: ws2.id,
           url: NEW_TAB_URL,
           title: '新标签页',
           state: 'discarded',
@@ -379,6 +337,27 @@ export class JsonStorageRepository implements IStorageRepository {
       state.workspaces.push(structuredClone(workspace))
       state.tabsByWorkspace[workspace.id] ??= []
     }
+    await this.flush(state)
+  }
+
+  async reorderWorkspaces(orderedIds: WorkspaceId[]): Promise<void> {
+    const state = await this.ensureState()
+    const byId = new Map(state.workspaces.map((w) => [w.id, w]))
+    const next: Workspace[] = []
+    const seen = new Set<WorkspaceId>()
+    for (const id of orderedIds) {
+      if (seen.has(id)) continue
+      const match = byId.get(id)
+      if (!match) continue
+      seen.add(id)
+      next.push(match)
+    }
+    for (const ws of state.workspaces) {
+      if (!seen.has(ws.id)) {
+        next.push(ws)
+      }
+    }
+    state.workspaces = next
     await this.flush(state)
   }
 

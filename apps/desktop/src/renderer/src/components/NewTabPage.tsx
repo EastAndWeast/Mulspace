@@ -1,13 +1,17 @@
 import { type CSSProperties, memo, useEffect, useMemo, useRef, useState } from 'react'
-import type {
-  MultabCategory,
-  MultabItem,
-  MultabPrefsPatch,
-  MultabSearchEngineId,
-  MultabState,
-  MultabViewMode,
-  SaveMultabCategoryInput,
-  Workspace,
+import {
+  buildSearchQueryUrl,
+  getSearchEngineOption,
+  SEARCH_ENGINE_OPTIONS,
+  type MultabCategory,
+  type MultabItem,
+  type MultabPrefsPatch,
+  type MultabSearchEngineId,
+  type MultabState,
+  type MultabViewMode,
+  type MultabWallpaperGallery,
+  type SaveMultabCategoryInput,
+  type Workspace,
 } from '@wb/contracts'
 import {
   ArrowRight,
@@ -33,19 +37,18 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Shuffle,
   Trash2,
   X,
 } from 'lucide-react'
-import nightWallpaper from '../assets/multab-night-wallpaper.jpg'
 import { MultabCategoryIcon, multabCategoryPickerIcons } from './MultabCategoryIcon.js'
 import { WorkspaceGlyph } from './WorkspaceGlyph.js'
-
-const SEARCH_ENGINES: Array<{ id: MultabSearchEngineId; label: string; template: string }> = [
-  { id: 'bing', label: 'Bing', template: 'https://www.bing.com/search?q=' },
-  { id: 'google', label: 'Google', template: 'https://www.google.com/search?q=' },
-  { id: 'baidu', label: '百度', template: 'https://www.baidu.com/s?wd=' },
-  { id: 'github', label: 'GitHub', template: 'https://github.com/search?q=' },
-]
+import {
+  getWallpaperRotationPool,
+  pickNextWallpaperId,
+  resolveActiveWallpaper,
+  shouldRotateWallpaper,
+} from '../utils/wallpapers.js'
 
 const WEEKDAYS_ZH = ['日', '一', '二', '三', '四', '五', '六']
 
@@ -362,6 +365,9 @@ interface NewTabPageProps {
   onChangeViewMode: (mode: MultabViewMode) => void
   onUpdatePrefs: (patch: MultabPrefsPatch) => void
   onOpenSyncDialog: () => void
+  wallpaperGallery: MultabWallpaperGallery
+  onOpenWallpaperDialog: () => void
+  onShuffleWallpaper: () => void
 }
 
 export const NewTabPage = memo(function NewTabPage({
@@ -387,6 +393,9 @@ export const NewTabPage = memo(function NewTabPage({
   onChangeViewMode,
   onUpdatePrefs,
   onOpenSyncDialog,
+  wallpaperGallery,
+  onOpenWallpaperDialog,
+  onShuffleWallpaper,
 }: NewTabPageProps) {
   const [query, setQuery] = useState('')
   const [searchMode, setSearchMode] = useState<'bookmarks' | 'web'>('bookmarks')
@@ -432,6 +441,36 @@ export const NewTabPage = memo(function NewTabPage({
   const viewMode: MultabViewMode = multabState.viewMode ?? 'icons'
   const widgetsHidden = Boolean(multabState.widgetsHidden)
   const wallpaperEnabled = multabState.wallpaperEnabled ?? true
+  const activeWallpaper = useMemo(
+    () => resolveActiveWallpaper(multabState.wallpaperId, wallpaperGallery),
+    [multabState.wallpaperId, wallpaperGallery],
+  )
+  const autoRotatedOnMountRef = useRef(false)
+
+  useEffect(() => {
+    const mode = multabState.wallpaperAutoRotate ?? 'daily'
+    if (!wallpaperEnabled || mode === 'off') return
+    if (mode === 'newtab' && autoRotatedOnMountRef.current) return
+    const pool = getWallpaperRotationPool(wallpaperGallery)
+    if (pool.length <= 1) return
+    if (!shouldRotateWallpaper(mode, multabState.wallpaperLastRotatedAt)) return
+
+    autoRotatedOnMountRef.current = true
+    const nextId = pickNextWallpaperId(pool, multabState.wallpaperId)
+    if (nextId) {
+      onUpdatePrefs({
+        wallpaperId: nextId,
+        wallpaperLastRotatedAt: Date.now(),
+      })
+    }
+  }, [
+    wallpaperEnabled,
+    multabState.wallpaperAutoRotate,
+    multabState.wallpaperLastRotatedAt,
+    multabState.wallpaperId,
+    wallpaperGallery,
+    onUpdatePrefs,
+  ])
 
   useEffect(() => {
     if (!notesDirtyRef.current) {
@@ -796,8 +835,7 @@ export const NewTabPage = memo(function NewTabPage({
     showToast(`已创建分组「${cleanName}」`)
   }
 
-  const currentEngine =
-    SEARCH_ENGINES.find((e) => e.id === multabState.searchEngine) ?? SEARCH_ENGINES[0]!
+  const currentEngine = getSearchEngineOption(multabState.searchEngine)
 
   const handleSearchSubmit = (event: React.FormEvent): void => {
     event.preventDefault()
@@ -814,7 +852,7 @@ export const NewTabPage = memo(function NewTabPage({
     if (looksLikeUrl(trimmed)) {
       onNavigate(trimmed)
     } else {
-      onNavigate(`${currentEngine.template}${encodeURIComponent(trimmed)}`)
+      onNavigate(buildSearchQueryUrl(trimmed, currentEngine.id))
     }
   }
 
@@ -860,7 +898,13 @@ export const NewTabPage = memo(function NewTabPage({
       {wallpaperEnabled ? (
         <div
           className="wb-start__bg"
-          style={{ backgroundImage: `url(${nightWallpaper})` }}
+          style={
+            activeWallpaper.imageUrl
+              ? { backgroundImage: `url(${activeWallpaper.imageUrl})` }
+              : activeWallpaper.cssBackground
+                ? { backgroundImage: activeWallpaper.cssBackground }
+                : undefined
+          }
           aria-hidden="true"
         />
       ) : null}
@@ -1018,6 +1062,26 @@ export const NewTabPage = memo(function NewTabPage({
 
               <button
                 type="button"
+                className="wb-multab__pill-btn"
+                onClick={onShuffleWallpaper}
+                title="随机切换壁纸"
+              >
+                <Shuffle size={13} />
+                <span>换一张</span>
+              </button>
+
+              <button
+                type="button"
+                className="wb-multab__pill-btn"
+                onClick={onOpenWallpaperDialog}
+                title="选择壁纸与自动更换频率"
+              >
+                <Image size={13} />
+                <span>壁纸</span>
+              </button>
+
+              <button
+                type="button"
                 className={`wb-multab__pill-btn ${focusMode ? 'wb-multab__pill-btn--active' : ''}`}
                 onClick={() => setFocusMode((prev) => !prev)}
                 title="专注模式（Esc 退出）"
@@ -1070,9 +1134,9 @@ export const NewTabPage = memo(function NewTabPage({
                     value={currentEngine.id}
                     onChange={(e) => onChangeSearchEngine(e.target.value as MultabSearchEngineId)}
                   >
-                    {SEARCH_ENGINES.map((engine) => (
+                    {SEARCH_ENGINE_OPTIONS.map((engine) => (
                       <option key={engine.id} value={engine.id}>
-                        {engine.label}
+                        {engine.shortLabel}
                       </option>
                     ))}
                   </select>
@@ -1756,11 +1820,11 @@ export const NewTabPage = memo(function NewTabPage({
                 role="menuitem"
                 onClick={() => {
                   setContextMenu(null)
-                  onUpdatePrefs({ wallpaperEnabled: !wallpaperEnabled })
+                  onOpenWallpaperDialog()
                 }}
               >
                 <Image size={13} />
-                <span>{wallpaperEnabled ? '切换为纯色简洁背景' : '开启夜港城市壁纸'}</span>
+                <span>更换壁纸 / 自动轮播…</span>
               </button>
               <div className="wb-multab__ctx-sep" />
               <button
@@ -1775,6 +1839,12 @@ export const NewTabPage = memo(function NewTabPage({
               </button>
             </>
           ) : null}
+        </div>
+      ) : null}
+
+      {wallpaperEnabled && activeWallpaper.credit ? (
+        <div className="wb-start__credit" title={activeWallpaper.credit}>
+          {activeWallpaper.name}
         </div>
       ) : null}
 

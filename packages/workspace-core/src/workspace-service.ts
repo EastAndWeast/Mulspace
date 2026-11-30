@@ -189,6 +189,29 @@ export class WorkspaceService implements IKernelModule {
     return structuredClone(updated)
   }
 
+  async reorder(orderedIds: WorkspaceId[]): Promise<Workspace[]> {
+    const byId = new Map(this.workspaces.map((w) => [w.id, w]))
+    const next: Workspace[] = []
+    const seen = new Set<WorkspaceId>()
+    for (const id of orderedIds) {
+      if (seen.has(id)) continue
+      const match = byId.get(id)
+      if (!match) continue
+      seen.add(id)
+      next.push(match)
+    }
+    for (const ws of this.workspaces) {
+      if (!seen.has(ws.id)) {
+        next.push(ws)
+      }
+    }
+    this.workspaces = next
+    const ids = this.workspaces.map((w) => w.id)
+    await this.storage.reorderWorkspaces(ids)
+    this.ctx.events.emit('workspace:reordered', { workspaceIds: ids })
+    return this.list()
+  }
+
   async delete(workspaceId: WorkspaceId): Promise<void> {
     if (this.workspaces.length <= 1) {
       throw new Error('至少需要保留一个工作区，无法删除最后一个工作区')

@@ -23,6 +23,7 @@ import type {
   MultabState,
   MultabSyncPullResult,
   MultabSyncPushResult,
+  MultabWallpaperGallery,
   SaveMultabCategoryInput,
   SaveMultabItemInput,
 } from './multab.js'
@@ -91,6 +92,7 @@ export const IPC_CHANNELS = {
   STATE_UPDATED: 'wb:state:updated',
   WORKSPACE_CREATE: 'wb:workspace:create',
   WORKSPACE_UPDATE: 'wb:workspace:update',
+  WORKSPACE_REORDER: 'wb:workspace:reorder',
   WORKSPACE_DELETE: 'wb:workspace:delete',
   WORKSPACE_SWITCH: 'wb:workspace:switch',
   WORKSPACE_OPEN_WINDOW: 'wb:workspace:open-window',
@@ -189,6 +191,8 @@ export const IPC_CHANNELS = {
   MULTAB_IMPORT_JSON_FILE: 'wb:multab:import-json-file',
   MULTAB_EXPORT_JSON_FILE: 'wb:multab:export-json-file',
   MULTAB_FETCH_SITE_META: 'wb:multab:fetch-site-meta',
+  MULTAB_LIST_WALLPAPERS: 'wb:multab:list-wallpapers',
+  MULTAB_PICK_CUSTOM_WALLPAPER: 'wb:multab:pick-custom-wallpaper',
   // Downloads Manager
   DOWNLOAD_LIST: 'wb:download:list',
   DOWNLOAD_UPDATED: 'wb:download:updated',
@@ -220,6 +224,7 @@ export interface BrowserApi {
   onStateUpdated(listener: (snapshot: BrowserWindowSnapshot) => void): () => void
   createWorkspace(input: CreateWorkspaceInput): Promise<Workspace>
   updateWorkspace(workspaceId: WorkspaceId, patch: UpdateWorkspaceInput): Promise<Workspace>
+  reorderWorkspaces(orderedIds: WorkspaceId[]): Promise<Workspace[]>
   deleteWorkspace(workspaceId: WorkspaceId): Promise<void>
   switchWorkspace(workspaceId: WorkspaceId): Promise<void>
   openWorkspaceInNewWindow(workspaceId: WorkspaceId): Promise<WindowId>
@@ -318,6 +323,8 @@ export interface BrowserApi {
   importMultabJson(): Promise<MultabImportResult | null>
   exportMultabJson(): Promise<boolean>
   fetchMultabSiteMeta(url: string): Promise<MultabSiteMetadata>
+  listMultabWallpapers(forceRefresh?: boolean): Promise<MultabWallpaperGallery>
+  pickCustomWallpaper(): Promise<{ dataUrl: string; state: MultabState } | null>
   // Downloads Manager
   listDownloads(): Promise<DownloadRecord[]>
   onDownloadsUpdated(listener: (downloads: DownloadRecord[]) => void): () => void

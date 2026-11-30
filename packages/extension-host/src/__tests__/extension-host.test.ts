@@ -113,17 +113,18 @@ describe('extension-host', () => {
     kernel.use(wsService).use(extService)
     await kernel.start()
 
-    const [ws1, ws2] = wsService.list()
+    const ws1 = wsService.list()[0]!
+    const ws2 = await wsService.create({ name: '账号空间 2', icon: '🔐', seedColor: '#147A6B' })
     const installed = await extService.installFromFolder(sampleExtDir)
 
     // Initially loaded in both workspaces
-    expect(loadedByPartition.get(ws1!.partition)?.size).toBe(1)
-    expect(loadedByPartition.get(ws2!.partition)?.size).toBe(1)
+    expect(loadedByPartition.get(ws1.partition)?.size).toBe(1)
+    expect(loadedByPartition.get(ws2.partition)?.size).toBe(1)
 
     // Disable only in workspace 2
-    await extService.toggleForWorkspace(installed.id, ws2!.id, false)
-    expect(loadedByPartition.get(ws1!.partition)?.size).toBe(1)
-    expect(loadedByPartition.get(ws2!.partition)?.size).toBe(0)
+    await extService.toggleForWorkspace(installed.id, ws2.id, false)
+    expect(loadedByPartition.get(ws1.partition)?.size).toBe(1)
+    expect(loadedByPartition.get(ws2.partition)?.size).toBe(0)
 
     await kernel.stop()
   })

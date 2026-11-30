@@ -20,6 +20,7 @@ export interface PageContextMenuContext {
   selectionText?: string
   isEditable: boolean
   muted: boolean
+  searchEngineLabel?: string
   editFlags: EditFlagsSnapshot
 }
 
@@ -144,7 +145,7 @@ export function buildPageContextMenuTemplate(
       appendSection(items, [
         { label: '复制', enabled: ctx.editFlags.canCopy, click: () => actions.copy() },
         {
-          label: `使用必应搜索 “${truncateSelectionLabel(trimmedSelection)}”`,
+          label: `使用${ctx.searchEngineLabel || '百度'}搜索 “${truncateSelectionLabel(trimmedSelection)}”`,
           click: () => actions.searchSelection(trimmedSelection),
         },
       ])

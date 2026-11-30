@@ -2,6 +2,7 @@ import type { LLMProviderConfig, McpHostConfig, McpServerConfig, SkillDefinition
 import type { InstalledExtension } from './extension.js'
 import type { MultabState } from './multab.js'
 import type { ProxyNode, ProxySubscription } from './proxy.js'
+import type { SearchEngineId } from './search.js'
 import type { Tab } from './tab.js'
 import type { ThemeManifest, ThemeMode } from './theme.js'
 import type { Workspace, WorkspaceId } from './workspace.js'
@@ -17,6 +18,7 @@ export interface AppSettings {
   proxyCoreBinaryPath?: string
   autoCheckUpdates: boolean
   autoDownloadUpdates: boolean
+  defaultSearchEngine: SearchEngineId
   mcpHost: McpHostConfig
   llmProviders: LLMProviderConfig[]
   activeLlmProviderId?: string
@@ -40,6 +42,7 @@ export interface PersistedBrowserState {
 export interface IStorageRepository {
   loadState(): Promise<PersistedBrowserState>
   saveWorkspace(workspace: Workspace): Promise<void>
+  reorderWorkspaces(orderedIds: WorkspaceId[]): Promise<void>
   deleteWorkspace(workspaceId: WorkspaceId): Promise<void>
   saveTabsForWorkspace(workspaceId: WorkspaceId, tabs: Tab[]): Promise<void>
   saveLastActiveWorkspaceId(workspaceId: WorkspaceId | null): Promise<void>

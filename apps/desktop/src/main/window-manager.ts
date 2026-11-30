@@ -1,5 +1,8 @@
 import { is } from '@electron-toolkit/utils'
 import {
+  buildSearchQueryUrl,
+  DEFAULT_SEARCH_ENGINE_ID,
+  getSearchEngineOption,
   IPC_CHANNELS,
   NEW_TAB_URL,
   type AppSettings,
@@ -8,6 +11,7 @@ import {
   type PasswordEntrySummary,
   type PasswordFillResult,
   type PasswordSavePrompt,
+  type SearchEngineId,
   type Tab,
   type TabId,
   type TabSnapshot,
@@ -109,9 +113,12 @@ interface PendingPasswordPrompt {
   timer: ReturnType<typeof setTimeout>
 }
 
-export function normalizeNavigationInput(raw: string): string {
+export function normalizeNavigationInput(
+  raw: string,
+  searchEngineId: SearchEngineId = DEFAULT_SEARCH_ENGINE_ID,
+): string {
   const trimmed = raw.trim()
-  if (!trimmed) return 'https://www.bing.com'
+  if (!trimmed) return NEW_TAB_URL
   if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
     if (!isSafeWebNavigationUrl(trimmed, { allowAboutBlank: true, allowViewSource: true })) {
       throw new Error('出于安全限制，禁止直接导航到该协议地址')
@@ -124,7 +131,7 @@ export function normalizeNavigationInput(raw: string): string {
   if (!trimmed.includes(' ') && trimmed.includes('.')) {
     return `https://${trimmed}`
   }
-  return `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`
+  return buildSearchQueryUrl(trimmed, searchEngineId)
 }
 
 export class BrowserWindowManager
@@ -357,6 +364,10 @@ export class BrowserWindowManager
     }
 
     this.kernel.events.on('workspace:created', () => {
+      this.cachedWorkspaces = null
+      broadcastAll(true)
+    })
+    this.kernel.events.on('workspace:reordered', () => {
       this.cachedWorkspaces = null
       broadcastAll(true)
     })
@@ -1005,7 +1016,7 @@ export class BrowserWindowManager
     if (this.tabViews.has(tab.id)) return
 
     const targetUrl = tab.snapshot?.url ?? tab.url
-    const normalizedUrl = normalizeNavigationInput(targetUrl)
+    const normalizedUrl = normalizeNavigationInput(targetUrl, this.getSettings().defaultSearchEngine)
     if (normalizedUrl === NEW_TAB_URL) {
       // Defer creating an actual Chromium WebContentsView until the tab navigates off Multab New Tab
       this.deferredNewTabSpecs.set(tab.id, { tab, workspace })
@@ -1424,7 +1435,7 @@ export class BrowserWindowManager
   }
 
   navigate(tabId: TabId, urlOrQuery: string): void {
-    const targetUrl = normalizeNavigationInput(urlOrQuery)
+    const targetUrl = normalizeNavigationInput(urlOrQuery, this.getSettings().defaultSearchEngine)
     let view = this.tabViews.get(tabId)
     let resolvedWorkspace: Workspace | undefined
     if (!view) {
@@ -2415,6 +2426,8 @@ export class BrowserWindowManager
       if (!targetWin || targetWin.baseWindow.isDestroyed()) return
 
       const currentTab = this.tabLifecycle.getTab(workspaceId, tabId)
+      const engineId = this.getSettings().defaultSearchEngine
+      const engineLabel = getSearchEngineOption(engineId).shortLabel
       const pageUrl = wc.getURL()
       const items = buildPageContextMenuTemplate(
         {
@@ -2427,6 +2440,7 @@ export class BrowserWindowManager
           selectionText: params.selectionText,
           isEditable: params.isEditable,
           muted: Boolean(currentTab?.muted),
+          searchEngineLabel: engineLabel,
           editFlags: params.editFlags,
         },
         {
@@ -2449,7 +2463,7 @@ export class BrowserWindowManager
             void this.tabLifecycle.createTab(
               {
                 workspaceId,
-                url: `https://www.bing.com/search?q=${encodeURIComponent(text)}`,
+                url: buildSearchQueryUrl(text, engineId),
                 activate: true,
               },
               targetWin.id,

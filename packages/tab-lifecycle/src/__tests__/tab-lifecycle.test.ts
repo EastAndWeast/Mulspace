@@ -42,9 +42,21 @@ async function setup(settingsPatch?: Partial<AppSettings>) {
   const dir = await mkdtemp(join(tmpdir(), 'wb-tab-test-'))
   const storage = new JsonStorageRepository(dir)
   const state = await storage.loadState()
+  const ws1 = state.workspaces[0]!
+  const ws2: Workspace = {
+    ...ws1,
+    id: 'ws_test_2',
+    name: '账号空间 2',
+    partition: 'persist:ws-ws_test_2',
+    activeTabId: null,
+  }
+  await storage.saveWorkspace(ws2)
   const settings: AppSettings = { ...DEFAULT_APP_SETTINGS, ...settingsPatch }
   const adapter = new FakeViewAdapter()
-  const workspaces = new Map<string, Workspace>(state.workspaces.map((w) => [w.id, w]))
+  const workspaces = new Map<string, Workspace>([
+    [ws1.id, ws1],
+    [ws2.id, ws2],
+  ])
 
   const kernel = new BrowserKernel()
   fixtures.push({ dir, kernel })
@@ -55,7 +67,7 @@ async function setup(settingsPatch?: Partial<AppSettings>) {
   })
   kernel.use(manager)
   await kernel.start()
-  return { manager, adapter, wsId: state.workspaces[0]!.id, ws2Id: state.workspaces[1]!.id }
+  return { manager, adapter, wsId: ws1.id, ws2Id: ws2.id }
 }
 
 afterEach(async () => {

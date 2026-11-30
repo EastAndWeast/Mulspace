@@ -35,6 +35,11 @@ import { join } from 'node:path'
 import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
 import { installApplicationMenu } from './app-menu.js'
 import { MultabService } from './multab/multab-service.js'
+import {
+  listBingWallpapers,
+  readCustomWallpaperDataUrl,
+  saveCustomWallpaperFromFile,
+} from './multab/wallpaper-service.js'
 import { PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
@@ -247,6 +252,8 @@ async function bootstrap(): Promise<void> {
     return
   }
 
+  const wallpapersDir = join(dataDir, 'wallpapers')
+
   registerIpcHandlers({
     storage,
     kernel,
@@ -258,6 +265,7 @@ async function bootstrap(): Promise<void> {
     agentService,
     updateService,
     updateDownloadDir,
+    wallpapersDir,
     windowManager,
   })
 
@@ -318,6 +326,7 @@ function registerIpcHandlers(deps: {
   agentService: AgentService
   updateService: UpdateService
   updateDownloadDir: string
+  wallpapersDir: string
   windowManager: BrowserWindowManager
 }): void {
   const {
@@ -331,6 +340,7 @@ function registerIpcHandlers(deps: {
     agentService,
     updateService,
     updateDownloadDir,
+    wallpapersDir,
     windowManager,
   } = deps
 
@@ -366,6 +376,10 @@ function registerIpcHandlers(deps: {
     },
   )
 
+  safeIpcHandle(IPC_CHANNELS.WORKSPACE_REORDER, async (_event, orderedIds: WorkspaceId[]) => {
+    return workspaceService.reorder(orderedIds)
+  })
+
   safeIpcHandle(IPC_CHANNELS.WORKSPACE_DELETE, async (_event, workspaceId: WorkspaceId) => {
     await workspaceService.delete(workspaceId)
   })
@@ -390,7 +404,7 @@ function registerIpcHandlers(deps: {
       return tabLifecycle.createTab(
         {
           workspaceId,
-          url: url ? normalizeNavigationInput(url) : undefined,
+          url: url ? normalizeNavigationInput(url, currentSettings.defaultSearchEngine) : undefined,
           activate,
         },
         activate ? winId : undefined,
@@ -424,7 +438,7 @@ function registerIpcHandlers(deps: {
       const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
       const tab = tabLifecycle.getTab(workspaceId, tabId)
       if (!tab) return
-      const normalized = normalizeNavigationInput(urlOrQuery)
+      const normalized = normalizeNavigationInput(urlOrQuery, currentSettings.defaultSearchEngine)
       if (tab.state === 'discarded') {
         await tabLifecycle.updateTabMeta(workspaceId, tabId, { url: normalized })
         await tabLifecycle.activateTab(workspaceId, tabId, winId)
@@ -519,6 +533,9 @@ function registerIpcHandlers(deps: {
     currentSettings = { ...currentSettings, ...patch }
     await storage.saveSettings(currentSettings)
     kernel.events.emit('settings:updated', { settings: currentSettings })
+    if (patch.defaultSearchEngine) {
+      await multabService.updatePrefs({ searchEngine: patch.defaultSearchEngine })
+    }
     if (patch.autoDownloadUpdates === true && updateService.getState().status === 'available') {
       void updateService.downloadUpdate()
     }
@@ -858,9 +875,15 @@ function registerIpcHandlers(deps: {
     (_e, categoryId: string, orderedIds: string[]) =>
       multabService.reorderItems(categoryId, orderedIds),
   )
-  safeIpcHandle(IPC_CHANNELS.MULTAB_UPDATE_PREFS, (_e, patch: MultabPrefsPatch) =>
-    multabService.updatePrefs(patch),
-  )
+  safeIpcHandle(IPC_CHANNELS.MULTAB_UPDATE_PREFS, async (_e, patch: MultabPrefsPatch) => {
+    const next = await multabService.updatePrefs(patch)
+    if (patch.searchEngine && patch.searchEngine !== currentSettings.defaultSearchEngine) {
+      currentSettings = { ...currentSettings, defaultSearchEngine: patch.searchEngine }
+      await storage.saveSettings(currentSettings)
+      kernel.events.emit('settings:updated', { settings: currentSettings })
+    }
+    return next
+  })
   safeIpcHandle(IPC_CHANNELS.MULTAB_TEST_RELAY, (_e, relayUrl: string) =>
     multabService.testSyncRelay(relayUrl),
   )
@@ -911,6 +934,30 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.MULTAB_FETCH_SITE_META, (_e, url: string) =>
     multabService.fetchSiteMeta(url),
   )
+  safeIpcHandle(IPC_CHANNELS.MULTAB_LIST_WALLPAPERS, async (_e, forceRefresh?: boolean) => {
+    const st = multabService.getState()
+    const [bingWallpapers, customWallpaperDataUrl] = await Promise.all([
+      listBingWallpapers({ forceRefresh: Boolean(forceRefresh) }),
+      readCustomWallpaperDataUrl(wallpapersDir, st.wallpaperCustomFile),
+    ])
+    return { bingWallpapers, customWallpaperDataUrl }
+  })
+  safeIpcHandle(IPC_CHANNELS.MULTAB_PICK_CUSTOM_WALLPAPER, async () => {
+    const win = windowManager.getPrimaryBaseWindow()
+    const res = await dialog.showOpenDialog(win!, {
+      properties: ['openFile'],
+      filters: [{ name: '壁纸图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+    })
+    if (res.canceled || !res.filePaths[0]) return null
+    const saved = await saveCustomWallpaperFromFile(res.filePaths[0], wallpapersDir)
+    const state = await multabService.updatePrefs({
+      wallpaperEnabled: true,
+      wallpaperId: 'custom',
+      wallpaperAutoRotate: 'off',
+      wallpaperCustomFile: saved.fileName,
+    })
+    return { dataUrl: saved.dataUrl, state }
+  })
 }
 
 app.whenReady().then(() => {

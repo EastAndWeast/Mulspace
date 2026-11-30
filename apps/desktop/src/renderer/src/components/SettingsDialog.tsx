@@ -1,5 +1,13 @@
 import { useState } from 'react'
-import type { AppSettings, TabMemorySummary, ThemeManifest, ThemeMode, UpdateState } from '@wb/contracts'
+import {
+  SEARCH_ENGINE_OPTIONS,
+  type AppSettings,
+  type SearchEngineId,
+  type TabMemorySummary,
+  type ThemeManifest,
+  type ThemeMode,
+  type UpdateState,
+} from '@wb/contracts'
 import { Button, Dialog } from '@wb/ui-kit'
 import { Check } from 'lucide-react'
 import { formatIpcError } from '../utils/format-error.js'
@@ -16,6 +24,7 @@ export interface SettingsDialogProps {
   onSweepMemory: () => Promise<void>
   onCheckForUpdates: () => Promise<void>
   onOpenUpdateCenter: () => void
+  onOpenWallpaperDialog: () => void
   onOpenExtensions: () => void
   onOpenChromeWebStore: () => void
 }
@@ -31,6 +40,7 @@ export function SettingsDialog({
   onSweepMemory,
   onCheckForUpdates,
   onOpenUpdateCenter,
+  onOpenWallpaperDialog,
   onOpenExtensions,
   onOpenChromeWebStore,
 }: SettingsDialogProps) {
@@ -149,6 +159,42 @@ export function SettingsDialog({
           </div>
         </div>
       </details>
+
+      <div className="wb-dialog-card">
+        <div className="wb-dialog-card__head">
+          <div>
+            <div className="wb-dialog-card__title">默认搜索与导航主页</div>
+            <div className="wb-dialog-card__sub">
+              新标签页与默认启动页为内置导航主页（Multab）
+            </div>
+          </div>
+          <Button
+            variant="tonal"
+            onClick={() => {
+              onClose()
+              onOpenWallpaperDialog()
+            }}
+          >
+            壁纸与轮播
+          </Button>
+        </div>
+        <label className="wb-field-label">
+          <span>默认搜索引擎（地址栏 / 导航页 / 右键划词）</span>
+          <select
+            className="wb-input"
+            value={settings.defaultSearchEngine ?? 'baidu'}
+            onChange={(e) =>
+              void onUpdateSettings({ defaultSearchEngine: e.target.value as SearchEngineId })
+            }
+          >
+            {SEARCH_ENGINE_OPTIONS.map((engine) => (
+              <option key={engine.id} value={engine.id}>
+                {engine.label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
 
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
