@@ -10,6 +10,13 @@ import type {
 import type { InstalledExtension } from './extension.js'
 import type { DownloadRecord } from './download.js'
 import type {
+  PasswordEntrySummary,
+  PasswordFillResult,
+  PasswordSavePrompt,
+  PasswordVaultStatus,
+  SavePasswordCredentialInput,
+} from './password.js'
+import type {
   MultabImportResult,
   MultabPrefsPatch,
   MultabSiteMetadata,
@@ -190,6 +197,19 @@ export const IPC_CHANNELS = {
   DOWNLOAD_SHOW_IN_FOLDER: 'wb:download:show-in-folder',
   DOWNLOAD_REMOVE: 'wb:download:remove',
   DOWNLOAD_CLEAR_COMPLETED: 'wb:download:clear-completed',
+  // Password Vault (Workspace-isolated, explicit click-to-fill)
+  PASSWORD_LIST: 'wb:password:list',
+  PASSWORD_LIST_FOR_ORIGIN: 'wb:password:list-for-origin',
+  PASSWORD_SAVE: 'wb:password:save',
+  PASSWORD_DELETE: 'wb:password:delete',
+  PASSWORD_REVEAL: 'wb:password:reveal',
+  PASSWORD_COPY: 'wb:password:copy',
+  PASSWORD_FILL_TAB: 'wb:password:fill-tab',
+  PASSWORD_PROMPT_UPDATED: 'wb:password:prompt-updated',
+  PASSWORD_PROMPT_ACCEPT: 'wb:password:prompt-accept',
+  PASSWORD_PROMPT_DISMISS: 'wb:password:prompt-dismiss',
+  PASSWORD_REMOVE_NEVER_SAVE: 'wb:password:remove-never-save',
+  TAB_PASSWORD_CANDIDATE: 'wb:tab:password-candidate',
 } as const
 
 export interface BrowserApi {
@@ -303,4 +323,20 @@ export interface BrowserApi {
   showDownloadInFolder(downloadId: string): Promise<void>
   removeDownloadRecord(downloadId: string): Promise<DownloadRecord[]>
   clearCompletedDownloads(): Promise<DownloadRecord[]>
+  // Password Vault (Workspace-isolated, explicit click-to-fill)
+  listPasswords(workspaceId: WorkspaceId): Promise<PasswordVaultStatus>
+  listPasswordsForOrigin(workspaceId: WorkspaceId, url: string): Promise<PasswordEntrySummary[]>
+  savePasswordCredential(input: SavePasswordCredentialInput): Promise<PasswordEntrySummary>
+  deletePasswordCredential(workspaceId: WorkspaceId, entryId: string): Promise<PasswordVaultStatus>
+  revealPasswordCredential(workspaceId: WorkspaceId, entryId: string): Promise<string | null>
+  copyPasswordCredential(workspaceId: WorkspaceId, entryId: string): Promise<boolean>
+  fillPasswordCredential(
+    workspaceId: WorkspaceId,
+    tabId: TabId,
+    entryId: string,
+  ): Promise<PasswordFillResult>
+  onPasswordPromptUpdated(listener: (prompt: PasswordSavePrompt | null) => void): () => void
+  acceptPasswordPrompt(promptId: string, username?: string): Promise<PasswordEntrySummary | null>
+  dismissPasswordPrompt(promptId: string, neverForOrigin?: boolean): Promise<void>
+  removePasswordNeverSaveOrigin(workspaceId: WorkspaceId, origin: string): Promise<PasswordVaultStatus>
 }

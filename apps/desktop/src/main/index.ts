@@ -10,6 +10,7 @@ import {
   type RunBatchJobInput,
   type SaveMultabCategoryInput,
   type SaveMultabItemInput,
+  type SavePasswordCredentialInput,
   type SkillDefinition,
   type TabId,
   type TranslatePageMode,
@@ -33,6 +34,8 @@ import { join } from 'node:path'
 import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
 import { installApplicationMenu } from './app-menu.js'
 import { MultabService } from './multab/multab-service.js'
+import { PasswordVault } from './password-vault.js'
+import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
 import { BrowserWindowManager, normalizeNavigationInput } from './window-manager.js'
 
@@ -72,9 +75,19 @@ async function bootstrap(): Promise<void> {
   }
   defaultThemeRegistry.loadCustomThemes(initialState.customThemes)
 
+  const vaultDir = join(dataDir, 'vault')
+  const sessionCookieStore = new SessionCookieStore(vaultDir, storageCipher)
+  const passwordVault = new PasswordVault(vaultDir, storageCipher)
+
   const kernel = new BrowserKernel()
   const workspaceService = new WorkspaceService(storage)
-  const windowManager = new BrowserWindowManager(kernel, workspaceService, () => currentSettings)
+  const windowManager = new BrowserWindowManager(
+    kernel,
+    workspaceService,
+    () => currentSettings,
+    sessionCookieStore,
+    passwordVault,
+  )
 
   const tabLifecycle = new TabLifecycleManager(storage, {
     getWorkspace: (id) => workspaceService.get(id),
@@ -244,13 +257,36 @@ async function bootstrap(): Promise<void> {
     }
   })
 
-  app.on('before-quit', () => {
-    if (maintenanceTimer) clearInterval(maintenanceTimer)
-    void tabLifecycle
-      .flushPendingWrites()
-      .then(() => storage.flushNow())
-      .catch(() => undefined)
-    void kernel.stop()
+  let quitFlushDone = false
+  let quitFlushInProgress = false
+  app.on('before-quit', (event) => {
+    if (quitFlushDone) return
+    event.preventDefault()
+    if (quitFlushInProgress) return
+    quitFlushInProgress = true
+
+    if (maintenanceTimer) {
+      clearInterval(maintenanceTimer)
+      maintenanceTimer = null
+    }
+    windowManager.markQuitting()
+
+    const flushWork = (async () => {
+      await Promise.allSettled([
+        windowManager.flushAllActiveSessions(),
+        tabLifecycle.flushPendingWrites().then(() => storage.flushNow()),
+      ])
+      await kernel.stop().catch(() => undefined)
+    })()
+
+    const timeout = new Promise<void>((resolve) => {
+      setTimeout(resolve, 2500)
+    })
+
+    void Promise.race([flushWork, timeout]).finally(() => {
+      quitFlushDone = true
+      app.quit()
+    })
   })
 }
 
@@ -654,6 +690,56 @@ function registerIpcHandlers(deps: {
     downloadManager.remove(downloadId),
   )
   ipcMain.handle(IPC_CHANNELS.DOWNLOAD_CLEAR_COMPLETED, () => downloadManager.clearCompleted())
+
+  // Password Vault (Workspace-isolated, explicit click-to-fill)
+  const passwordVault = windowManager.getPasswordVault()
+  ipcMain.on(IPC_CHANNELS.TAB_PASSWORD_CANDIDATE, (event, payload: unknown) => {
+    void windowManager.handleTabPasswordCandidate(event.sender, event.senderFrame, payload)
+  })
+  ipcMain.handle(IPC_CHANNELS.PASSWORD_LIST, (_e, workspaceId: WorkspaceId) =>
+    passwordVault.listStatus(workspaceId),
+  )
+  ipcMain.handle(IPC_CHANNELS.PASSWORD_LIST_FOR_ORIGIN, (_e, workspaceId: WorkspaceId, url: string) =>
+    passwordVault.listForOrigin(workspaceId, url),
+  )
+  ipcMain.handle(IPC_CHANNELS.PASSWORD_SAVE, (_e, input: SavePasswordCredentialInput) =>
+    passwordVault.saveCredential(input),
+  )
+  ipcMain.handle(
+    IPC_CHANNELS.PASSWORD_DELETE,
+    (_e, workspaceId: WorkspaceId, entryId: string) =>
+      passwordVault.deleteCredential(workspaceId, entryId),
+  )
+  ipcMain.handle(
+    IPC_CHANNELS.PASSWORD_REVEAL,
+    (_e, workspaceId: WorkspaceId, entryId: string) =>
+      windowManager.revealPasswordCredential(workspaceId, entryId),
+  )
+  ipcMain.handle(
+    IPC_CHANNELS.PASSWORD_COPY,
+    (_e, workspaceId: WorkspaceId, entryId: string) =>
+      windowManager.copyPasswordToClipboard(workspaceId, entryId),
+  )
+  ipcMain.handle(
+    IPC_CHANNELS.PASSWORD_FILL_TAB,
+    (_e, workspaceId: WorkspaceId, tabId: TabId, entryId: string) =>
+      windowManager.fillPasswordIntoTab(workspaceId, tabId, entryId),
+  )
+  ipcMain.handle(
+    IPC_CHANNELS.PASSWORD_PROMPT_ACCEPT,
+    (_e, promptId: string, username?: string) =>
+      windowManager.acceptPasswordPrompt(promptId, username),
+  )
+  ipcMain.handle(
+    IPC_CHANNELS.PASSWORD_PROMPT_DISMISS,
+    (_e, promptId: string, neverForOrigin?: boolean) =>
+      windowManager.dismissPasswordPrompt(promptId, neverForOrigin),
+  )
+  ipcMain.handle(
+    IPC_CHANNELS.PASSWORD_REMOVE_NEVER_SAVE,
+    (_e, workspaceId: WorkspaceId, origin: string) =>
+      passwordVault.removeNeverSaveOrigin(workspaceId, origin),
+  )
 
   // Phase 5: Custom Themes
   ipcMain.handle(IPC_CHANNELS.THEME_IMPORT_JSON, async (_e, jsonStr: string) => {

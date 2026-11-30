@@ -9,6 +9,8 @@ export interface WorkspaceIsolationConfig {
   acceptLanguage?: string
   timezone?: string
   webrtcPolicy: WebRtcPolicy
+  /** Persist session cookies across app restarts within this workspace (default true). */
+  persistSessionCookies?: boolean
 }
 
 export type WorkspaceProxyMode = 'direct' | 'system' | 'custom' | 'managed-node'

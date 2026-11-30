@@ -5,6 +5,9 @@ import {
   type AppSettings,
   type BrowserWindowSnapshot,
   type CapturePageResult,
+  type PasswordEntrySummary,
+  type PasswordFillResult,
+  type PasswordSavePrompt,
   type Tab,
   type TabId,
   type TabSnapshot,
@@ -33,6 +36,7 @@ import {
   session,
   shell,
   type WebContents,
+  type WebFrameMain,
 } from 'electron'
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
@@ -45,6 +49,8 @@ import {
 } from './context-menu.js'
 import { DownloadManager } from './download-manager.js'
 import { buildLoadErrorHtml } from './error-page.js'
+import { normalizeCredentialOrigin, PasswordVault } from './password-vault.js'
+import { SessionCookieStore } from './session-cookie-store.js'
 import {
   buildApplyTranslationsScript,
   EXTRACT_PAGE_TEXTS_SCRIPT,
@@ -84,6 +90,13 @@ interface ManagedWindow {
   lastBoundsByTab: Map<TabId, ViewportBounds>
   overlayOpen: boolean
   initialBoundsSynced: boolean
+}
+
+interface PendingPasswordPrompt {
+  prompt: PasswordSavePrompt
+  password: string
+  expiresAt: number
+  timer: ReturnType<typeof setTimeout>
 }
 
 export function normalizeNavigationInput(raw: string): string {
@@ -126,6 +139,13 @@ export class BrowserWindowManager
   private readonly appliedUaByPartition = new Map<string, string>()
   private readonly pendingSnapshotWindows = new Set<WindowId>()
   private readonly deferredSnapshotTimers = new Map<WindowId, ReturnType<typeof setTimeout>>()
+  private readonly restoredSessionWorkspaces = new Set<WorkspaceId>()
+  private readonly restoreSessionPromises = new Map<WorkspaceId, Promise<void>>()
+  private readonly sessionCookieSaveTimers = new Map<WorkspaceId, ReturnType<typeof setTimeout>>()
+  private readonly pendingPasswordPrompts = new Map<string, PendingPasswordPrompt>()
+  private clipboardClearTimer: ReturnType<typeof setTimeout> | null = null
+  private lastCopiedPassword: string | null = null
+  private isQuitting = false
 
   private cachedWorkspaces: Workspace[] | null = null
   private cachedThemes: ReturnType<typeof defaultThemeRegistry.list> | null = null
@@ -147,6 +167,8 @@ export class BrowserWindowManager
     private readonly kernel: BrowserKernel,
     private readonly workspaceService: WorkspaceService,
     private readonly getSettings: () => AppSettings,
+    private readonly sessionCookieStore: SessionCookieStore,
+    private readonly passwordVault: PasswordVault,
   ) {
     this.downloadManager = new DownloadManager({
       getDownloadsDir: () => app.getPath('downloads'),
@@ -184,6 +206,97 @@ export class BrowserWindowManager
 
   getDownloadManager(): DownloadManager {
     return this.downloadManager
+  }
+
+  getPasswordVault(): PasswordVault {
+    return this.passwordVault
+  }
+
+  markQuitting(): void {
+    this.isQuitting = true
+    for (const timer of this.sessionCookieSaveTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.sessionCookieSaveTimers.clear()
+  }
+
+  async ensureSessionCookiesRestored(workspace: Workspace): Promise<void> {
+    if (workspace.isolation.persistSessionCookies === false) {
+      this.restoredSessionWorkspaces.add(workspace.id)
+      return
+    }
+    if (this.restoredSessionWorkspaces.has(workspace.id)) return
+
+    const inflight = this.restoreSessionPromises.get(workspace.id)
+    if (inflight) {
+      await inflight
+      return
+    }
+
+    const task = (async () => {
+      try {
+        const ses = session.fromPartition(workspace.partition, { cache: true })
+        this.ensureSessionPolicies(workspace.id, workspace.partition, ses)
+        await this.sessionCookieStore.restoreToSession(workspace.id, ses)
+        this.restoredSessionWorkspaces.add(workspace.id)
+      } catch {
+        this.restoredSessionWorkspaces.add(workspace.id)
+      } finally {
+        this.restoreSessionPromises.delete(workspace.id)
+      }
+    })()
+
+    this.restoreSessionPromises.set(workspace.id, task)
+    await task
+  }
+
+  private scheduleSessionCookieSave(workspaceId: WorkspaceId): void {
+    if (this.isQuitting) return
+    const ws = this.workspaceService.get(workspaceId)
+    if (!ws || ws.isolation.persistSessionCookies === false) return
+
+    const prev = this.sessionCookieSaveTimers.get(workspaceId)
+    if (prev) clearTimeout(prev)
+
+    const timer = setTimeout(() => {
+      this.sessionCookieSaveTimers.delete(workspaceId)
+      const latestWs = this.workspaceService.get(workspaceId)
+      if (!latestWs || latestWs.isolation.persistSessionCookies === false) return
+      const ses = session.fromPartition(latestWs.partition, { cache: true })
+      void this.sessionCookieStore.captureFromSession(workspaceId, ses).catch(() => undefined)
+    }, 3000)
+
+    this.sessionCookieSaveTimers.set(workspaceId, timer)
+  }
+
+  async persistAndFlushWorkspace(workspaceId: WorkspaceId): Promise<void> {
+    const timer = this.sessionCookieSaveTimers.get(workspaceId)
+    if (timer) {
+      clearTimeout(timer)
+      this.sessionCookieSaveTimers.delete(workspaceId)
+    }
+    const ws = this.workspaceService.get(workspaceId)
+    if (!ws) return
+
+    const ses = session.fromPartition(ws.partition, { cache: true })
+    await Promise.allSettled([
+      ws.isolation.persistSessionCookies !== false
+        ? this.sessionCookieStore.captureFromSession(workspaceId, ses)
+        : Promise.resolve(0),
+      ses.cookies.flushStore(),
+      Promise.resolve(ses.flushStorageData()),
+    ])
+  }
+
+  async flushAllActiveSessions(): Promise<void> {
+    this.clearAllPendingPasswordPrompts()
+    for (const timer of this.sessionCookieSaveTimers.values()) {
+      clearTimeout(timer)
+    }
+    this.sessionCookieSaveTimers.clear()
+
+    const workspaces = this.workspaceService.list()
+    await Promise.allSettled(workspaces.map((ws) => this.persistAndFlushWorkspace(ws.id)))
   }
 
   attachServices(deps: {
@@ -231,6 +344,14 @@ export class BrowserWindowManager
           }
         }
       }
+      if (workspace.isolation.persistSessionCookies === false) {
+        const t = this.sessionCookieSaveTimers.get(workspace.id)
+        if (t) {
+          clearTimeout(t)
+          this.sessionCookieSaveTimers.delete(workspace.id)
+        }
+        void this.sessionCookieStore.clearWorkspace(workspace.id)
+      }
       broadcastAll(true)
     })
     this.kernel.events.on('workspace:deleted', ({ workspaceId, partition }) => {
@@ -239,6 +360,15 @@ export class BrowserWindowManager
       this.grantedPermissions.delete(workspaceId)
       this.deniedPermissions.delete(workspaceId)
       this.lastAppliedIsolation.delete(workspaceId)
+      this.restoredSessionWorkspaces.delete(workspaceId)
+      const cookieTimer = this.sessionCookieSaveTimers.get(workspaceId)
+      if (cookieTimer) {
+        clearTimeout(cookieTimer)
+        this.sessionCookieSaveTimers.delete(workspaceId)
+      }
+      this.clearPendingPasswordPromptsForWorkspace(workspaceId)
+      void this.sessionCookieStore.clearWorkspace(workspaceId)
+      void this.passwordVault.clearWorkspace(workspaceId)
 
       const resolvedPartition = partition ?? `persist:ws-${workspaceId}`
       this.proxyAuthByPartition.delete(resolvedPartition)
@@ -509,6 +639,27 @@ export class BrowserWindowManager
         view.webContents.invalidate()
       }
     })
+    let keepViewsAliveOnClose = false
+    baseWindow.on('close', () => {
+      const wsId = this.workspaceService.getActiveWorkspaceForWindow(windowId)
+      void this.persistAndFlushWorkspace(wsId)
+      keepViewsAliveOnClose =
+        !this.isQuitting && (this.windows.size > 1 || process.platform === 'darwin')
+      if (keepViewsAliveOnClose) {
+        for (const mountedTabId of [...managed.mountedTabIds]) {
+          const v = this.tabViews.get(mountedTabId)
+          if (v) {
+            v.setVisible(false)
+            try {
+              baseWindow.contentView.removeChildView(v)
+            } catch {
+              // Ignore
+            }
+          }
+        }
+        managed.mountedTabIds.clear()
+      }
+    })
     baseWindow.on('closed', () => {
       const attachedTabId = managed.attachedTabId
       const attachedTabWsId = attachedTabId ? this.tabIdToWorkspaceId.get(attachedTabId) : undefined
@@ -538,7 +689,9 @@ export class BrowserWindowManager
         chromeView.webContents.close({ waitForBeforeUnload: false })
       }
       if (attachedTabId && !this.isTabAttachedElsewhere(attachedTabId, windowId)) {
-        if (attachedTabWsId) {
+        if (keepViewsAliveOnClose && attachedTabWsId) {
+          void this.tabLifecycle.freezeWorkspaceViews(attachedTabWsId, windowId)
+        } else if (attachedTabWsId) {
           void this.tabLifecycle.discardTab(attachedTabWsId, attachedTabId, true)
         } else {
           this.destroyView(attachedTabId)
@@ -740,6 +893,7 @@ export class BrowserWindowManager
       return
     }
 
+    await this.ensureSessionCookiesRestored(workspace)
     this.materializeTabView(tab, workspace, normalizedUrl)
   }
 
@@ -756,6 +910,7 @@ export class BrowserWindowManager
 
     const view = new WebContentsView({
       webPreferences: {
+        preload: join(__dirname, '../preload/tab.cjs'),
         session: ses,
         contextIsolation: true,
         nodeIntegration: false,
@@ -829,7 +984,7 @@ export class BrowserWindowManager
     view.setVisible(this.shouldShowTabView(tabId, view))
   }
 
-  attachView(tabId: TabId, windowId: WindowId): void {
+  async attachView(tabId: TabId, windowId: WindowId): Promise<void> {
     const win = this.windows.get(windowId)
     if (!win) return
 
@@ -871,9 +1026,16 @@ export class BrowserWindowManager
     const pendingUrl = this.pendingLoadUrls.get(tabId)
     if (pendingUrl) {
       this.pendingLoadUrls.delete(tabId)
-      void view.webContents.loadURL(pendingUrl).catch(() => {
-        // Ignore ERR_ABORTED during rapid redirects/closes
-      })
+      const wsId = this.tabIdToWorkspaceId.get(tabId)
+      const ws = wsId ? this.workspaceService.get(wsId) : undefined
+      if (ws && !this.restoredSessionWorkspaces.has(ws.id)) {
+        await this.ensureSessionCookiesRestored(ws)
+      }
+      if (!view.webContents.isDestroyed()) {
+        void view.webContents.loadURL(pendingUrl).catch(() => {
+          // Ignore ERR_ABORTED during rapid redirects/closes
+        })
+      }
     }
   }
 
@@ -908,6 +1070,7 @@ export class BrowserWindowManager
   }
 
   destroyView(tabId: TabId): void {
+    this.clearPendingPasswordPromptsForTab(tabId)
     this.detachView(tabId)
     const view = this.tabViews.get(tabId)
     if (view && !view.webContents.isDestroyed()) {
@@ -999,6 +1162,12 @@ export class BrowserWindowManager
 
     ses.on('will-download', (_event, item) => {
       this.downloadManager.attachDownload(workspaceId, item)
+    })
+
+    ses.cookies.on('changed', (_event, cookie) => {
+      if (cookie.session === true || cookie.expirationDate === undefined) {
+        this.scheduleSessionCookieSave(workspaceId)
+      }
     })
 
     ses.setCertificateVerifyProc((request, callback) => {
@@ -1130,6 +1299,7 @@ export class BrowserWindowManager
   navigate(tabId: TabId, urlOrQuery: string): void {
     const targetUrl = normalizeNavigationInput(urlOrQuery)
     let view = this.tabViews.get(tabId)
+    let resolvedWorkspace: Workspace | undefined
     if (!view) {
       if (targetUrl === NEW_TAB_URL) return
       const spec = this.deferredNewTabSpecs.get(tabId)
@@ -1138,6 +1308,7 @@ export class BrowserWindowManager
       const workspace = spec?.workspace ?? (workspaceId ? this.workspaceService.get(workspaceId) : undefined)
       const tab = spec?.tab ?? (workspaceId ? this.tabLifecycle.getTab(workspaceId, tabId) : undefined)
       if (!workspace || !tab) return
+      resolvedWorkspace = workspace
 
       view = this.materializeTabView(tab, workspace, targetUrl)
       this.pendingLoadUrls.delete(tabId)
@@ -1148,9 +1319,22 @@ export class BrowserWindowManager
           view.webContents.setBackgroundThrottling(false)
         }
       }
+    } else {
+      const wsId = this.tabIdToWorkspaceId.get(tabId)
+      resolvedWorkspace = wsId ? this.workspaceService.get(wsId) : undefined
     }
-    if (view.webContents.isDestroyed()) return
-    void view.webContents.loadURL(targetUrl).catch(() => undefined)
+
+    const activeView = view
+    const performLoad = (): void => {
+      if (activeView.webContents.isDestroyed()) return
+      void activeView.webContents.loadURL(targetUrl).catch(() => undefined)
+    }
+
+    if (resolvedWorkspace && !this.restoredSessionWorkspaces.has(resolvedWorkspace.id)) {
+      void this.ensureSessionCookiesRestored(resolvedWorkspace).finally(performLoad)
+      return
+    }
+    performLoad()
   }
 
   goBack(tabId: TabId): void {
@@ -1369,13 +1553,334 @@ export class BrowserWindowManager
   }
 
   async clearWorkspaceData(workspaceId: WorkspaceId): Promise<void> {
+    const timer = this.sessionCookieSaveTimers.get(workspaceId)
+    if (timer) {
+      clearTimeout(timer)
+      this.sessionCookieSaveTimers.delete(workspaceId)
+    }
+    this.restoredSessionWorkspaces.delete(workspaceId)
+    this.clearPendingPasswordPromptsForWorkspace(workspaceId)
     const ses = this.getWorkspaceSession(workspaceId)
     await Promise.allSettled([
       ses.closeAllConnections(),
       ses.clearStorageData(),
       ses.clearCache(),
       ses.clearAuthCache(),
+      this.sessionCookieStore.clearWorkspace(workspaceId),
     ])
+  }
+
+  private broadcastPasswordPrompt(): void {
+    const now = Date.now()
+    let latest: PasswordSavePrompt | null = null
+    for (const [id, item] of [...this.pendingPasswordPrompts.entries()]) {
+      if (now > item.expiresAt) {
+        clearTimeout(item.timer)
+        this.pendingPasswordPrompts.delete(id)
+        continue
+      }
+      latest = item.prompt
+    }
+    for (const win of this.windows.values()) {
+      if (!win.chromeView.webContents.isDestroyed()) {
+        win.chromeView.webContents.send(IPC_CHANNELS.PASSWORD_PROMPT_UPDATED, latest)
+      }
+    }
+  }
+
+  private clearPendingPasswordPromptsForTab(tabId: TabId): void {
+    let changed = false
+    for (const [id, item] of [...this.pendingPasswordPrompts.entries()]) {
+      if (item.prompt.tabId === tabId) {
+        clearTimeout(item.timer)
+        this.pendingPasswordPrompts.delete(id)
+        changed = true
+      }
+    }
+    if (changed) this.broadcastPasswordPrompt()
+  }
+
+  private clearPendingPasswordPromptsForWorkspace(workspaceId: WorkspaceId): void {
+    let changed = false
+    for (const [id, item] of [...this.pendingPasswordPrompts.entries()]) {
+      if (item.prompt.workspaceId === workspaceId) {
+        clearTimeout(item.timer)
+        this.pendingPasswordPrompts.delete(id)
+        changed = true
+      }
+    }
+    if (changed) this.broadcastPasswordPrompt()
+  }
+
+  private clearAllPendingPasswordPrompts(): void {
+    for (const item of this.pendingPasswordPrompts.values()) {
+      clearTimeout(item.timer)
+    }
+    this.pendingPasswordPrompts.clear()
+  }
+
+  async handleTabPasswordCandidate(
+    sender: WebContents,
+    senderFrame: WebFrameMain | null,
+    payload: unknown,
+  ): Promise<void> {
+    if (sender.isDestroyed()) return
+    if (!senderFrame || senderFrame !== sender.mainFrame) return
+    if (!this.passwordVault.isAvailable()) return
+
+    let matchedTabId: TabId | undefined
+    for (const [tId, view] of this.tabViews.entries()) {
+      if (view.webContents === sender) {
+        matchedTabId = tId
+        break
+      }
+    }
+    if (!matchedTabId) return
+
+    const workspaceId = this.tabIdToWorkspaceId.get(matchedTabId)
+    if (!workspaceId) return
+    if (this.pendingCertErrors.has(matchedTabId)) return
+
+    if (!payload || typeof payload !== 'object') return
+    const raw = payload as { username?: unknown; password?: unknown }
+    const username = typeof raw.username === 'string' ? raw.username.trim() : ''
+    const password = typeof raw.password === 'string' ? raw.password : ''
+    if (username.length > 256 || password.length < 1 || password.length > 1024) {
+      return
+    }
+
+    const norm = normalizeCredentialOrigin(sender.getURL())
+    if (!norm) return
+
+    const decision = await this.passwordVault.evaluateCandidate(
+      workspaceId,
+      norm.origin,
+      username,
+      password,
+    )
+    if (decision === 'ignored' || decision === 'exact-match') {
+      this.clearPendingPasswordPromptsForTab(matchedTabId)
+      return
+    }
+
+    for (const [id, item] of [...this.pendingPasswordPrompts.entries()]) {
+      if (item.prompt.tabId === matchedTabId) {
+        clearTimeout(item.timer)
+        this.pendingPasswordPrompts.delete(id)
+      }
+    }
+
+    const promptId = `pwp_${randomUUID()}`
+    const prompt: PasswordSavePrompt = {
+      promptId,
+      workspaceId,
+      tabId: matchedTabId,
+      origin: norm.origin,
+      host: norm.host,
+      username,
+      mode: decision === 'update' ? 'update' : 'save',
+      isInsecureHttp: norm.isInsecureHttp,
+    }
+    const expiresAt = Date.now() + 90_000
+    const timer = setTimeout(() => {
+      if (this.pendingPasswordPrompts.delete(promptId)) {
+        this.broadcastPasswordPrompt()
+      }
+    }, 90_000)
+
+    this.pendingPasswordPrompts.set(promptId, { prompt, password, expiresAt, timer })
+    this.broadcastPasswordPrompt()
+  }
+
+  async acceptPasswordPrompt(
+    promptId: string,
+    editedUsername?: string,
+  ): Promise<PasswordEntrySummary | null> {
+    const pending = this.pendingPasswordPrompts.get(promptId)
+    if (!pending) return null
+
+    clearTimeout(pending.timer)
+    this.pendingPasswordPrompts.delete(promptId)
+    this.broadcastPasswordPrompt()
+
+    if (Date.now() > pending.expiresAt) return null
+
+    const tab = this.tabLifecycle.getTab(pending.prompt.workspaceId, pending.prompt.tabId)
+    const username =
+      typeof editedUsername === 'string' ? editedUsername.trim() : pending.prompt.username
+
+    return this.passwordVault.saveCredential({
+      workspaceId: pending.prompt.workspaceId,
+      origin: pending.prompt.origin,
+      username,
+      password: pending.password,
+      title: tab?.title,
+    })
+  }
+
+  async dismissPasswordPrompt(promptId: string, neverForOrigin = false): Promise<void> {
+    const pending = this.pendingPasswordPrompts.get(promptId)
+    if (!pending) return
+
+    clearTimeout(pending.timer)
+    this.pendingPasswordPrompts.delete(promptId)
+    this.broadcastPasswordPrompt()
+
+    if (neverForOrigin) {
+      await this.passwordVault.addNeverSaveOrigin(pending.prompt.workspaceId, pending.prompt.origin)
+    }
+  }
+
+  async fillPasswordIntoTab(
+    workspaceId: WorkspaceId,
+    tabId: TabId,
+    entryId: string,
+  ): Promise<PasswordFillResult> {
+    if (this.tabIdToWorkspaceId.get(tabId) !== workspaceId) {
+      return {
+        ok: false,
+        filledUsername: false,
+        filledPassword: false,
+        error: '标签页不属于当前工作区，已拒绝填充',
+      }
+    }
+    const view = this.tabViews.get(tabId)
+    if (!view || view.webContents.isDestroyed()) {
+      return {
+        ok: false,
+        filledUsername: false,
+        filledPassword: false,
+        error: '当前标签页尚未打开网页或已销毁',
+      }
+    }
+    if (this.pendingCertErrors.has(tabId)) {
+      return {
+        ok: false,
+        filledUsername: false,
+        filledPassword: false,
+        error: '当前站点存在证书异常，出于安全限制已阻止填充密码',
+      }
+    }
+
+    const cred = await this.passwordVault.getDecryptedCredential(workspaceId, entryId)
+    if (!cred) {
+      return {
+        ok: false,
+        filledUsername: false,
+        filledPassword: false,
+        error: '未找到对应工作区的凭据记录',
+      }
+    }
+
+    const currentOrigin = normalizeCredentialOrigin(view.webContents.getURL())
+    if (!currentOrigin || currentOrigin.origin !== cred.entry.origin) {
+      return {
+        ok: false,
+        filledUsername: false,
+        filledPassword: false,
+        error: '当前页面域名与该凭据不匹配，出于安全限制已阻止填充',
+      }
+    }
+
+    const script = `((user, pass) => {
+      const isEditableVisible = (el) => {
+        if (!el || el.disabled || el.readOnly) return false;
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      const setNativeValue = (el, val) => {
+        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
+        el.focus();
+        if (setter) {
+          setter.call(el, val);
+        } else {
+          el.value = val;
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      };
+      const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isEditableVisible);
+      const pwEl = pwInputs[0];
+      if (!pwEl) {
+        return { ok: false, filledUsername: false, filledPassword: false, error: '当前页面未检测到可输入的密码框' };
+      }
+      let filledUsername = false;
+      if (user) {
+        const scope = pwEl.form || document;
+        const allInputs = Array.from(scope.querySelectorAll('input'));
+        const pwIdx = allInputs.indexOf(pwEl);
+        const candidates = [];
+        for (let i = 0; i < allInputs.length; i += 1) {
+          const inp = allInputs[i];
+          if (inp === pwEl) continue;
+          if (pwIdx >= 0 && i > pwIdx) continue;
+          if (!isEditableVisible(inp)) continue;
+          const t = (inp.getAttribute('type') || 'text').toLowerCase();
+          if (!['', 'text', 'email', 'tel', 'search'].includes(t)) continue;
+          const auto = (inp.getAttribute('autocomplete') || '').toLowerCase();
+          if (auto === 'one-time-code') continue;
+          const hint = [inp.name, inp.id, inp.placeholder, inp.getAttribute('aria-label') || '', auto].join(' ');
+          if (/otp|captcha|code|verify|sms|totp/i.test(hint)) continue;
+          candidates.push(inp);
+        }
+        const preferred = candidates.find((inp) => {
+          const auto = (inp.getAttribute('autocomplete') || '').toLowerCase();
+          const t = (inp.getAttribute('type') || '').toLowerCase();
+          return auto.includes('username') || auto.includes('email') || t === 'email';
+        });
+        const userEl = preferred || candidates[candidates.length - 1];
+        if (userEl) {
+          setNativeValue(userEl, user);
+          filledUsername = true;
+        }
+      }
+      setNativeValue(pwEl, pass);
+      return { ok: true, filledUsername, filledPassword: true };
+    })(${JSON.stringify(cred.entry.username)}, ${JSON.stringify(cred.password)})`
+
+    try {
+      const result = (await view.webContents.executeJavaScript(script, true)) as PasswordFillResult
+      if (result?.ok) {
+        await this.passwordVault.touchLastUsed(workspaceId, entryId)
+      }
+      return result ?? { ok: false, filledUsername: false, filledPassword: false }
+    } catch {
+      return {
+        ok: false,
+        filledUsername: false,
+        filledPassword: false,
+        error: '向页面填充凭据时发生异常',
+      }
+    }
+  }
+
+  async copyPasswordToClipboard(workspaceId: WorkspaceId, entryId: string): Promise<boolean> {
+    const cred = await this.passwordVault.getDecryptedCredential(workspaceId, entryId)
+    if (!cred) return false
+
+    clipboard.writeText(cred.password)
+    this.lastCopiedPassword = cred.password
+    if (this.clipboardClearTimer) {
+      clearTimeout(this.clipboardClearTimer)
+    }
+    this.clipboardClearTimer = setTimeout(() => {
+      if (this.lastCopiedPassword && clipboard.readText() === this.lastCopiedPassword) {
+        clipboard.clear()
+      }
+      this.lastCopiedPassword = null
+      this.clipboardClearTimer = null
+    }, 30_000)
+    return true
+  }
+
+  async revealPasswordCredential(
+    workspaceId: WorkspaceId,
+    entryId: string,
+  ): Promise<string | null> {
+    const cred = await this.passwordVault.getDecryptedCredential(workspaceId, entryId)
+    return cred ? cred.password : null
   }
 
   async captureTabPage(windowId: WindowId, tabId: TabId): Promise<CapturePageResult> {

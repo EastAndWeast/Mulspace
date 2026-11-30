@@ -43,6 +43,7 @@ export default defineConfig({
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/preload/index.ts'),
+          tab: resolve(__dirname, 'src/preload/tab.ts'),
         },
         output: {
           format: 'cjs',

@@ -115,6 +115,7 @@ export class WorkspaceService implements IKernelModule {
         acceptLanguage: input.isolation?.acceptLanguage?.trim() || undefined,
         timezone: input.isolation?.timezone?.trim() || undefined,
         webrtcPolicy: input.isolation?.webrtcPolicy ?? 'disable_non_proxied_udp',
+        persistSessionCookies: input.isolation?.persistSessionCookies ?? true,
       },
       proxy: {
         mode: input.proxy?.mode ?? 'system',

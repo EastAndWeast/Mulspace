@@ -11,9 +11,11 @@ import {
   type McpServerConfig,
   type MultabPrefsPatch,
   type MultabState,
+  type PasswordSavePrompt,
   type RunBatchJobInput,
   type SaveMultabCategoryInput,
   type SaveMultabItemInput,
+  type SavePasswordCredentialInput,
   type SkillDefinition,
   type TabId,
   type TranslatePageMode,
@@ -236,6 +238,37 @@ const api: BrowserApi = {
   removeDownloadRecord: (downloadId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_REMOVE, downloadId),
   clearCompletedDownloads: () => ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_CLEAR_COMPLETED),
+  // Password Vault (Workspace-isolated, explicit click-to-fill)
+  listPasswords: (workspaceId: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_LIST, workspaceId),
+  listPasswordsForOrigin: (workspaceId: WorkspaceId, url: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_LIST_FOR_ORIGIN, workspaceId, url),
+  savePasswordCredential: (input: SavePasswordCredentialInput) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_SAVE, input),
+  deletePasswordCredential: (workspaceId: WorkspaceId, entryId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_DELETE, workspaceId, entryId),
+  revealPasswordCredential: (workspaceId: WorkspaceId, entryId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_REVEAL, workspaceId, entryId),
+  copyPasswordCredential: (workspaceId: WorkspaceId, entryId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_COPY, workspaceId, entryId),
+  fillPasswordCredential: (workspaceId: WorkspaceId, tabId: TabId, entryId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_FILL_TAB, workspaceId, tabId, entryId),
+  onPasswordPromptUpdated: (listener) => {
+    const wrapped = (
+      _event: Electron.IpcRendererEvent,
+      prompt: PasswordSavePrompt | null,
+    ): void => {
+      listener(prompt)
+    }
+    ipcRenderer.on(IPC_CHANNELS.PASSWORD_PROMPT_UPDATED, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.PASSWORD_PROMPT_UPDATED, wrapped)
+  },
+  acceptPasswordPrompt: (promptId: string, username?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_PROMPT_ACCEPT, promptId, username),
+  dismissPasswordPrompt: (promptId: string, neverForOrigin?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_PROMPT_DISMISS, promptId, neverForOrigin),
+  removePasswordNeverSaveOrigin: (workspaceId: WorkspaceId, origin: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_REMOVE_NEVER_SAVE, workspaceId, origin),
 }
 
 contextBridge.exposeInMainWorld('browserApi', api)

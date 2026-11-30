@@ -44,6 +44,7 @@ export function SecurityGuardDialog({
   const [userAgent, setUserAgent] = useState('')
   const [acceptLanguage, setAcceptLanguage] = useState('')
   const [webrtcPolicy, setWebrtcPolicy] = useState<WebRtcPolicy>('disable_non_proxied_udp')
+  const [persistSessionCookies, setPersistSessionCookies] = useState(true)
   const [busy, setBusy] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -62,6 +63,7 @@ export function SecurityGuardDialog({
     setUserAgent(selectedWs.isolation.userAgent ?? '')
     setAcceptLanguage(selectedWs.isolation.acceptLanguage ?? '')
     setWebrtcPolicy(selectedWs.isolation.webrtcPolicy)
+    setPersistSessionCookies(selectedWs.isolation.persistSessionCookies !== false)
   }, [open, selectedWs])
 
   const handleSave = async (): Promise<void> => {
@@ -73,6 +75,7 @@ export function SecurityGuardDialog({
         userAgent: userAgent.trim() || undefined,
         acceptLanguage: acceptLanguage.trim() || undefined,
         webrtcPolicy,
+        persistSessionCookies,
       })
       setNotice(`已保存「${selectedWs.name}」的安全防控策略`)
     } catch (err) {
@@ -149,6 +152,9 @@ export function SecurityGuardDialog({
             <Badge tone={webrtcPolicy === 'disable_non_proxied_udp' ? 'primary' : 'neutral'}>
               {webrtcPolicy === 'disable_non_proxied_udp' ? 'WebRTC 已防泄露' : 'WebRTC 默认'}
             </Badge>
+            <Badge tone={persistSessionCookies ? 'primary' : 'neutral'}>
+              {persistSessionCookies ? '保留会话 Cookie' : '退出清会话'}
+            </Badge>
             <Badge>{userAgent.trim() ? '自定义 UA' : '默认 UA'}</Badge>
           </div>
         </div>
@@ -175,6 +181,15 @@ export function SecurityGuardDialog({
           }
         />
         <span>阻止 WebRTC 泄露真实 IP（disable_non_proxied_udp）</span>
+      </label>
+
+      <label className="wb-check-row">
+        <input
+          type="checkbox"
+          checked={persistSessionCookies}
+          onChange={(e) => setPersistSessionCookies(e.target.checked)}
+        />
+        <span>在本工作区内跨重启保留登录会话 Cookie（系统加密落盘，绝不跨空间共享）</span>
       </label>
 
       <label className="wb-field-label">

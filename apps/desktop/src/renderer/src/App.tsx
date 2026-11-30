@@ -19,6 +19,7 @@ import type {
   MultabSearchEngineId,
   MultabState,
   MultabViewMode,
+  PasswordSavePrompt,
   SaveMultabCategoryInput,
   SkillDefinition,
   Tab,
@@ -36,6 +37,7 @@ import {
   Download,
   ExternalLink,
   Globe,
+  KeyRound,
   Languages,
   Moon,
   Network,
@@ -84,6 +86,9 @@ const MultabItemDialog = lazy(() =>
 )
 const MultabSyncDialog = lazy(() =>
   import('./components/MultabSyncDialog.js').then((m) => ({ default: m.MultabSyncDialog })),
+)
+const PasswordsDialog = lazy(() =>
+  import('./components/PasswordsDialog.js').then((m) => ({ default: m.PasswordsDialog })),
 )
 const ProxyManagerDialog = lazy(() =>
   import('./components/ProxyManagerDialog.js').then((m) => ({ default: m.ProxyManagerDialog })),
@@ -171,6 +176,11 @@ export function App() {
   const [downloads, setDownloads] = useState<DownloadRecord[]>([])
   const [downloadsOpen, setDownloadsOpen] = useState(false)
   const [hasUnseenDownloadDone, setHasUnseenDownloadDone] = useState(false)
+  const [passwordsOpen, setPasswordsOpen] = useState(false)
+  const [originPasswordCount, setOriginPasswordCount] = useState(0)
+  const [pendingPasswordPrompt, setPendingPasswordPrompt] = useState<PasswordSavePrompt | null>(null)
+  const [promptUsername, setPromptUsername] = useState('')
+  const [passwordRefreshSeq, setPasswordRefreshSeq] = useState(0)
   const [chromeToast, setChromeToast] = useState<string | null>(null)
   const [recording, setRecording] = useState(false)
   const [recordingSeconds, setRecordingSeconds] = useState(0)
@@ -225,6 +235,10 @@ export function App() {
     })
     const offSnapshot = window.browserApi.onStateUpdated(setSnapshot)
     const offMultab = window.browserApi.onMultabUpdated(setMultabState)
+    const offPasswordPrompt = window.browserApi.onPasswordPromptUpdated((prompt) => {
+      setPendingPasswordPrompt(prompt)
+      setPromptUsername(prompt?.username ?? '')
+    })
     const offDownloads = window.browserApi.onDownloadsUpdated((nextDownloads) => {
       for (const item of nextDownloads) {
         if (!seenDownloadIdsRef.current.has(item.id)) {
@@ -246,6 +260,7 @@ export function App() {
     return () => {
       offSnapshot()
       offMultab()
+      offPasswordPrompt()
       offDownloads()
     }
   }, [])
@@ -280,6 +295,38 @@ export function App() {
     void window.browserApi.getAgentMessages(activeWorkspace.id).then(setAgentMessages)
     void window.browserApi.listSkills(activeWorkspace.id).then(setSkills)
   }, [activeWorkspace?.id, snapshot?.aiMessageSeq, aiSidebarOpen])
+
+  useEffect(() => {
+    const wsId = activeWorkspace?.id
+    const tabUrl = activeTab?.url
+    if (!wsId || !tabUrl || !/^https?:\/\//i.test(tabUrl)) {
+      setOriginPasswordCount(0)
+      return
+    }
+    let cancelled = false
+    void window.browserApi
+      .listPasswordsForOrigin(wsId, tabUrl)
+      .then((items) => {
+        if (!cancelled) setOriginPasswordCount(items.length)
+      })
+      .catch(() => {
+        if (!cancelled) setOriginPasswordCount(0)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [activeWorkspace?.id, activeTab?.url, passwordRefreshSeq])
+
+  const activePasswordPrompt = useMemo(() => {
+    if (!pendingPasswordPrompt || !activeWorkspace || !activeTab) return null
+    if (
+      pendingPasswordPrompt.workspaceId === activeWorkspace.id &&
+      pendingPasswordPrompt.tabId === activeTab.id
+    ) {
+      return pendingPasswordPrompt
+    }
+    return null
+  }, [pendingPasswordPrompt, activeWorkspace?.id, activeTab?.id])
 
   const handleNavigate = useCallback(
     (input: string): void => {
@@ -422,7 +469,12 @@ export function App() {
       observer.disconnect()
       window.removeEventListener('resize', syncViewportBounds)
     }
-  }, [syncViewportBounds, aiSidebarOpen, snapshot?.settings.themeId])
+  }, [
+    syncViewportBounds,
+    aiSidebarOpen,
+    snapshot?.settings.themeId,
+    Boolean(activePasswordPrompt),
+  ])
 
   useEffect(() => {
     dragCleanupRef.current?.()
@@ -655,6 +707,7 @@ export function App() {
     Boolean(cropImageDataUrl) ||
     translateDialogOpen ||
     downloadsOpen ||
+    passwordsOpen ||
     multabItemDialogOpen ||
     multabSyncOpen
 
@@ -1154,6 +1207,24 @@ export function App() {
                   {hasUnseenDownloadDone ? <span className="wb-dl-dot" aria-hidden="true" /> : null}
                 </IconButton>
               )}
+
+              <IconButton
+                className="wb-pw-trigger"
+                title={
+                  originPasswordCount > 0
+                    ? `工作区密码（当前站点有 ${originPasswordCount} 个已保存账号，点击选择填充）`
+                    : '工作区密码库'
+                }
+                active={passwordsOpen}
+                onClick={() => setPasswordsOpen(true)}
+              >
+                <KeyRound size={15} />
+                {originPasswordCount > 0 ? (
+                  <span className="wb-pw-badge">
+                    {originPasswordCount > 9 ? '9+' : originPasswordCount}
+                  </span>
+                ) : null}
+              </IconButton>
             </div>
 
             <div className="wb-toolbar__meta">
@@ -1233,6 +1304,72 @@ export function App() {
               </IconButton>
             </div>
           </div>
+
+          {activePasswordPrompt ? (
+            <div className="wb-pw-banner" role="region" aria-label="保存登录密码提示">
+              <div className="wb-pw-banner__lead">
+                <KeyRound size={14} />
+                <strong>
+                  {activePasswordPrompt.mode === 'update' ? '更新已保存密码' : '保存登录密码'}
+                </strong>
+                <span className="wb-pw-banner__scope">
+                  工作区「{activeWorkspace.name}」 · {activePasswordPrompt.host}
+                </span>
+                {activePasswordPrompt.isInsecureHttp ? (
+                  <span className="wb-pw-warn">HTTP 非加密连接</span>
+                ) : null}
+              </div>
+              <div className="wb-pw-banner__actions">
+                <input
+                  className="wb-pw-banner__user"
+                  value={promptUsername}
+                  onChange={(e) => setPromptUsername(e.target.value)}
+                  placeholder="账号 / 邮箱（可选）"
+                  aria-label="要保存的账号"
+                  spellCheck={false}
+                />
+                <Button
+                  variant="filled"
+                  onClick={async () => {
+                    const saved = await window.browserApi.acceptPasswordPrompt(
+                      activePasswordPrompt.promptId,
+                      promptUsername,
+                    )
+                    if (saved) {
+                      setPasswordRefreshSeq((n) => n + 1)
+                      showChromeToast(
+                        `已加密保存「${saved.username || saved.host}」到当前工作区`,
+                      )
+                    }
+                  }}
+                >
+                  {activePasswordPrompt.mode === 'update' ? '更新' : '保存'}
+                </Button>
+                <Button
+                  variant="tonal"
+                  onClick={() =>
+                    void window.browserApi.dismissPasswordPrompt(
+                      activePasswordPrompt.promptId,
+                      false,
+                    )
+                  }
+                >
+                  本次不保存
+                </Button>
+                <Button
+                  variant="text"
+                  onClick={() =>
+                    void window.browserApi.dismissPasswordPrompt(
+                      activePasswordPrompt.promptId,
+                      true,
+                    )
+                  }
+                >
+                  本站不再提示
+                </Button>
+              </div>
+            </div>
+          ) : null}
 
           <div className="wb-content-row">
             <div ref={viewportRef} className="wb-viewport-slot">
@@ -1613,6 +1750,34 @@ export function App() {
             onClearCompleted={async () => {
               await window.browserApi.clearCompletedDownloads()
             }}
+          />
+        ) : null}
+
+        {passwordsOpen ? (
+          <PasswordsDialog
+            open={passwordsOpen}
+            workspace={activeWorkspace}
+            activeTab={activeTab}
+            onClose={() => setPasswordsOpen(false)}
+            onFillEntry={async (entryId) => {
+              if (!activeTab) return
+              const res = await window.browserApi.fillPasswordCredential(
+                activeWorkspace.id,
+                activeTab.id,
+                entryId,
+              )
+              if (res.ok) {
+                setPasswordsOpen(false)
+                setPasswordRefreshSeq((n) => n + 1)
+                showChromeToast(
+                  res.filledUsername ? '已填充账号与密码' : '已填充密码',
+                )
+              } else {
+                showChromeToast(res.error || '当前页面无法填充密码')
+              }
+            }}
+            onChanged={() => setPasswordRefreshSeq((n) => n + 1)}
+            onToast={showChromeToast}
           />
         ) : null}
       </Suspense>
