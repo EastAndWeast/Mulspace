@@ -1,0 +1,130 @@
+function escapeRegex(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+export function buildCleanChromeUserAgent(rawUa: string, appName?: string): string {
+  let cleaned = rawUa
+    .replace(/\s*@wb\/desktop\/[^\s]+/gi, '')
+    .replace(/\s*Electron\/[^\s]+/gi, '')
+    .replace(/\s*Mulspace\/[^\s]+/gi, '')
+
+  const trimmedName = appName?.trim()
+  if (trimmedName) {
+    cleaned = cleaned.replace(new RegExp(`\\s*${escapeRegex(trimmedName)}\\/[^\\s]+`, 'gi'), '')
+  }
+
+  return cleaned
+    .replace(/Chrome\/(\d+)\.\d+\.\d+\.\d+/g, 'Chrome/$1.0.0.0')
+    .replace(/\s{2,}/g, ' ')
+    .trim()
+}
+
+function detectPlatformFromUa(ua: string): string | null {
+  if (/Windows NT/i.test(ua)) return '"Windows"'
+  if (/Macintosh|Mac OS X/i.test(ua)) return '"macOS"'
+  if (/Linux/i.test(ua)) return '"Linux"'
+  return null
+}
+
+function findHeaderKey(headers: Record<string, string>, lowerName: string): string | undefined {
+  return Object.keys(headers).find((k) => k.toLowerCase() === lowerName)
+}
+
+export function applyClientHintHeaders(
+  requestHeaders: Record<string, string>,
+  effectiveUa: string,
+): Record<string, string> {
+  const next: Record<string, string> = { ...requestHeaders }
+  const isFirefox = /Firefox\/\d+/i.test(effectiveUa) && !/Chrome\/|Edg\//i.test(effectiveUa)
+
+  if (isFirefox) {
+    for (const key of Object.keys(next)) {
+      if (key.toLowerCase().startsWith('sec-ch-ua')) {
+        delete next[key]
+      }
+    }
+    return next
+  }
+
+  const chromeMatch = effectiveUa.match(/Chrome\/(\d+)/i)
+  const edgeMatch = effectiveUa.match(/Edg\/(\d+)/i)
+  const chromeMajor = chromeMatch?.[1]
+
+  if (chromeMajor) {
+    const brandName = edgeMatch ? 'Microsoft Edge' : 'Google Chrome'
+    const brandMajor = edgeMatch?.[1] ?? chromeMajor
+    const secChUaKey = findHeaderKey(next, 'sec-ch-ua')
+    if (secChUaKey) {
+      next[secChUaKey] =
+        `"Chromium";v="${chromeMajor}", "${brandName}";v="${brandMajor}", "Not:A-Brand";v="24"`
+    }
+    const fullVerKey = findHeaderKey(next, 'sec-ch-ua-full-version-list')
+    if (fullVerKey) {
+      next[fullVerKey] =
+        `"Chromium";v="${chromeMajor}.0.0.0", "${brandName}";v="${brandMajor}.0.0.0", "Not:A-Brand";v="24.0.0.0"`
+    }
+  }
+
+  const platformValue = detectPlatformFromUa(effectiveUa)
+  if (platformValue) {
+    const platformKey = findHeaderKey(next, 'sec-ch-ua-platform')
+    if (platformKey) {
+      next[platformKey] = platformValue
+    }
+  }
+
+  return next
+}
+
+const AUTH_POPUP_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'appleid.apple.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+])
+
+function isKnownAuthUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+    const host = parsed.hostname.toLowerCase()
+    if (AUTH_POPUP_HOSTS.has(host)) return true
+    if (host === 'github.com' && parsed.pathname.startsWith('/login/oauth')) return true
+    return /oauth|authorize|signin/i.test(parsed.pathname)
+  } catch {
+    return false
+  }
+}
+
+function clampDimension(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const num = raw ? Number(raw) : NaN
+  if (!Number.isFinite(num)) return fallback
+  return Math.max(min, Math.min(max, Math.round(num)))
+}
+
+export function parseAuthPopupOptions(
+  url: string,
+  disposition: string,
+  features: string,
+): { isPopup: boolean; width: number; height: number } {
+  const hasPopupFeature = /\b(width|height|popup)\s*=/i.test(features)
+  const isAboutBlank = url === '' || url === 'about:blank'
+  const isHttp = /^https?:\/\//i.test(url)
+
+  const allow =
+    (hasPopupFeature && (isHttp || isAboutBlank)) ||
+    (disposition === 'new-window' && isHttp && isKnownAuthUrl(url))
+
+  if (!allow) {
+    return { isPopup: false, width: 520, height: 680 }
+  }
+
+  const widthMatch = features.match(/\bwidth\s*=\s*(\d+)/i)
+  const heightMatch = features.match(/\bheight\s*=\s*(\d+)/i)
+  return {
+    isPopup: true,
+    width: clampDimension(widthMatch?.[1], 520, 420, 960),
+    height: clampDimension(heightMatch?.[1], 680, 520, 860),
+  }
+}

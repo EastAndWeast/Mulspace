@@ -21,6 +21,14 @@ const UA_PRESETS: Array<{ label: string; value: string }> = [
     value:
       'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36 Edg/134.0.0.0',
   },
+  {
+    label: 'Firefox Mac',
+    value: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0',
+  },
+  {
+    label: 'Firefox Win',
+    value: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0',
+  },
 ]
 
 export interface SecurityGuardDialogProps {
@@ -211,6 +219,9 @@ export function SecurityGuardDialog({
             </Button>
           ))}
         </div>
+        <span style={{ fontSize: 11, color: 'var(--wb-sys-color-on-surface-variant)' }}>
+          提示：若此前曾提示「此浏览器或应用可能不安全」，Google 会在当前工作区写入拦截 Cookie，请先点击上方「清除该空间缓存与 Cookie」（必要时可切换为 Firefox 预设登录，成功后再恢复默认）。
+        </span>
       </label>
 
       <label className="wb-field-label">

@@ -37,10 +37,12 @@ import { MultabService } from './multab/multab-service.js'
 import { PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
+import { buildCleanChromeUserAgent } from './user-agent.js'
 import { BrowserWindowManager, normalizeNavigationInput } from './window-manager.js'
 
 // Allow web notification / alert sounds without requiring a prior gesture inside each tab
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
+app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.eastandweast.mulspace')
 }
@@ -49,9 +51,7 @@ let currentSettings: AppSettings = createDefaultAppSettings()
 let maintenanceTimer: ReturnType<typeof setInterval> | null = null
 
 async function bootstrap(): Promise<void> {
-  app.userAgentFallback = app.userAgentFallback
-    .replace(/\s*@wb\/desktop\/[^\s]+/g, '')
-    .replace(/\s*Electron\/[^\s]+/g, '')
+  app.userAgentFallback = buildCleanChromeUserAgent(app.userAgentFallback, app.getName())
 
   const isSmokeTest = process.env.WB_SMOKE_TEST === '1'
   const smokeDir = isSmokeTest ? await mkdtemp(join(tmpdir(), 'wb-smoke-')) : null

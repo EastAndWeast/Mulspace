@@ -51,6 +51,7 @@ import { DownloadManager } from './download-manager.js'
 import { buildLoadErrorHtml } from './error-page.js'
 import { normalizeCredentialOrigin, PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
+import { applyClientHintHeaders, parseAuthPopupOptions } from './user-agent.js'
 import {
   buildApplyTranslationsScript,
   EXTRACT_PAGE_TEXTS_SCRIPT,
@@ -1170,6 +1171,14 @@ export class BrowserWindowManager
       }
     })
 
+    ses.webRequest.onBeforeSendHeaders((details, callback) => {
+      const ws = this.workspaceService.get(workspaceId)
+      const effectiveUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
+      callback({
+        requestHeaders: applyClientHintHeaders(details.requestHeaders, effectiveUa),
+      })
+    })
+
     ses.setCertificateVerifyProc((request, callback) => {
       const allowed = this.allowedInsecureCertHosts.get(workspaceId)
       if (allowed && allowed.has(request.hostname.toLowerCase())) {
@@ -2013,12 +2022,50 @@ export class BrowserWindowManager
   private wireWebContentsEvents(tabId: TabId, workspaceId: WorkspaceId, view: WebContentsView): void {
     const wc = view.webContents
 
-    wc.setWindowOpenHandler(({ url }) => {
+    wc.setWindowOpenHandler(({ url, disposition, features }) => {
+      const popup = parseAuthPopupOptions(url, disposition, features)
+      if (popup.isPopup) {
+        const ses = this.getWorkspaceSession(workspaceId)
+        return {
+          action: 'allow',
+          overrideBrowserWindowOptions: {
+            width: popup.width,
+            height: popup.height,
+            autoHideMenuBar: true,
+            webPreferences: {
+              session: ses,
+              contextIsolation: true,
+              nodeIntegration: false,
+              sandbox: true,
+            },
+          },
+        }
+      }
+
       const targetWinId =
         [...this.windows.values()].find((w) => w.attachedTabId === tabId)?.id ??
         this.windows.keys().next().value
       void this.tabLifecycle.createTab({ workspaceId, url, activate: true }, targetWinId)
       return { action: 'deny' }
+    })
+
+    wc.on('did-create-window', (childWindow) => {
+      const ws = this.workspaceService.get(workspaceId)
+      const effectiveUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
+      const childWc = childWindow.webContents
+      if (!childWc.isDestroyed()) {
+        childWc.setUserAgent(effectiveUa)
+        if (ws?.isolation.webrtcPolicy) {
+          childWc.setWebRTCIPHandlingPolicy(ws.isolation.webrtcPolicy)
+        }
+        childWc.setWindowOpenHandler(({ url: nestedUrl }) => {
+          const targetWinId =
+            [...this.windows.values()].find((w) => w.attachedTabId === tabId)?.id ??
+            this.windows.keys().next().value
+          void this.tabLifecycle.createTab({ workspaceId, url: nestedUrl, activate: true }, targetWinId)
+          return { action: 'deny' }
+        })
+      }
     })
 
     const syncNav = (): void => {
