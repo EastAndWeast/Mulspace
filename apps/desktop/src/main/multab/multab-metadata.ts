@@ -31,11 +31,21 @@ function decodeBasicEntities(input: string): string {
     .replace(/&nbsp;/gi, ' ')
     .replace(/&#(\d+);/g, (_m, dec) => {
       const code = Number.parseInt(dec, 10)
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : ''
+      return Number.isFinite(code) &&
+        code > 0 &&
+        code <= 0x10ffff &&
+        (code < 0xd800 || code > 0xdfff)
+        ? String.fromCodePoint(code)
+        : ''
     })
     .replace(/&#x([0-9a-f]+);/gi, (_m, hex) => {
       const code = Number.parseInt(hex, 16)
-      return Number.isFinite(code) && code > 0 ? String.fromCodePoint(code) : ''
+      return Number.isFinite(code) &&
+        code > 0 &&
+        code <= 0x10ffff &&
+        (code < 0xd800 || code > 0xdfff)
+        ? String.fromCodePoint(code)
+        : ''
     })
 }
 
@@ -130,6 +140,46 @@ async function readHeadHtml(res: Response): Promise<string> {
  * Fetches page title and best favicon URL for a Multab bookmark candidate.
  * Never throws on network or parse errors — gracefully falls back to `/favicon.ico`.
  */
+function isAlwaysBlockedMetadataHost(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (
+    host === '0.0.0.0' ||
+    host === 'metadata.google.internal' ||
+    host.startsWith('fe80:')
+  ) {
+    return true
+  }
+  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
+  if (!m) return false
+  const a = Number(m[1])
+  const b = Number(m[2])
+  return a === 0 || (a === 169 && b === 254)
+}
+
+function isPrivateOrLocalHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (
+    host === 'localhost' ||
+    host === '0.0.0.0' ||
+    host === '::1' ||
+    host.endsWith('.local') ||
+    host.startsWith('fe80:') ||
+    host.startsWith('fc') ||
+    host.startsWith('fd')
+  ) {
+    return true
+  }
+  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
+  if (!m) return false
+  const a = Number(m[1])
+  const b = Number(m[2])
+  if (a === 127 || a === 10 || a === 0) return true
+  if (a === 169 && b === 254) return true
+  if (a === 192 && b === 168) return true
+  if (a === 172 && b >= 16 && b <= 31) return true
+  return false
+}
+
 export async function fetchSiteMetadata(
   rawUrl: string,
   fetchFn: typeof fetch = fetch,
@@ -137,23 +187,55 @@ export async function fetchSiteMetadata(
   const normalizedUrl = normalizeHttpUrl(rawUrl)
   const parsedInitial = new URL(normalizedUrl)
   const fallbackIcon = `${parsedInitial.origin}/favicon.ico`
+  if (isAlwaysBlockedMetadataHost(parsedInitial.hostname)) {
+    return { url: normalizedUrl, iconUrl: fallbackIcon }
+  }
+  const initialIsPrivate = isPrivateOrLocalHostname(parsedInitial.hostname)
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
 
   try {
-    const res = await fetchFn(normalizedUrl, {
-      method: 'GET',
-      redirect: 'follow',
-      signal: controller.signal,
-      headers: {
-        Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
-        'User-Agent':
-          'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-      },
-    })
+    let currentUrl = normalizedUrl
+    let res: Response | null = null
+    for (let hop = 0; hop <= 3; hop += 1) {
+      res = await fetchFn(currentUrl, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: controller.signal,
+        headers: {
+          Accept: 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+          'User-Agent':
+            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        },
+      })
 
-    const finalUrl = res.url || normalizedUrl
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location')
+        if (!location || hop === 3) {
+          return { url: normalizedUrl, iconUrl: fallbackIcon }
+        }
+        const nextParsed = new URL(location, currentUrl)
+        if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
+          return { url: normalizedUrl, iconUrl: fallbackIcon }
+        }
+        if (
+          isAlwaysBlockedMetadataHost(nextParsed.hostname) ||
+          (!initialIsPrivate && isPrivateOrLocalHostname(nextParsed.hostname))
+        ) {
+          return { url: normalizedUrl, iconUrl: fallbackIcon }
+        }
+        currentUrl = nextParsed.toString()
+        continue
+      }
+      break
+    }
+
+    if (!res) {
+      return { url: normalizedUrl, iconUrl: fallbackIcon }
+    }
+
+    const finalUrl = res.url || currentUrl
     let finalOrigin = parsedInitial.origin
     try {
       finalOrigin = new URL(finalUrl).origin

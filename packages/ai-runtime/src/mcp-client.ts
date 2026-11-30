@@ -10,9 +10,11 @@ export interface RemoteMcpTool {
 
 export class McpClientManager {
   private servers: McpServerConfig[] = []
+  private readonly discoveryCache = new Map<string, { expiresAt: number; tools: RemoteMcpTool[] }>()
 
   setServers(servers: McpServerConfig[]): void {
     this.servers = servers.map((s) => structuredClone(s))
+    this.discoveryCache.clear()
   }
 
   listServers(workspaceId?: WorkspaceId): McpServerConfig[] {
@@ -24,35 +26,46 @@ export class McpClientManager {
 
   async discoverTools(workspaceId: WorkspaceId): Promise<RemoteMcpTool[]> {
     const activeHttpServers = this.listServers(workspaceId).filter(
-      (s) => s.enabled && s.transport === 'http' && s.url,
+      (s) => s.enabled && s.transport === 'http' && s.url && /^https?:\/\//i.test(s.url),
     )
+    if (activeHttpServers.length === 0) return []
 
-    const tools: RemoteMcpTool[] = []
-    for (const srv of activeHttpServers) {
-      try {
+    const now = Date.now()
+    const results = await Promise.allSettled(
+      activeHttpServers.map(async (srv) => {
+        const cached = this.discoveryCache.get(srv.id)
+        if (cached && cached.expiresAt > now) {
+          return cached.tools
+        }
         const res = await fetch(srv.url!, {
           method: 'POST',
+          signal: AbortSignal.timeout(4000),
           headers: {
             'Content-Type': 'application/json',
             ...(srv.headers ?? {}),
           },
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
         })
-        if (!res.ok) continue
+        if (!res.ok) return []
         const json = (await res.json()) as {
           result?: { tools?: Array<{ name: string; description?: string; inputSchema?: Record<string, unknown> }> }
         }
-        for (const t of json.result?.tools ?? []) {
-          tools.push({
-            serverId: srv.id,
-            serverName: srv.name,
-            name: `mcp__${srv.id}__${t.name}`,
-            description: `[MCP:${srv.name}] ${t.description ?? t.name}`,
-            inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
-          })
-        }
-      } catch {
-        // Ignore unreachable external server during discovery
+        const discovered: RemoteMcpTool[] = (json.result?.tools ?? []).map((t) => ({
+          serverId: srv.id,
+          serverName: srv.name,
+          name: `mcp__${srv.id}__${t.name}`,
+          description: `[MCP:${srv.name}] ${t.description ?? t.name}`,
+          inputSchema: t.inputSchema ?? { type: 'object', properties: {} },
+        }))
+        this.discoveryCache.set(srv.id, { expiresAt: now + 60_000, tools: discovered })
+        return discovered
+      }),
+    )
+
+    const tools: RemoteMcpTool[] = []
+    for (const outcome of results) {
+      if (outcome.status === 'fulfilled') {
+        tools.push(...outcome.value)
       }
     }
     return tools
@@ -70,12 +83,13 @@ export class McpClientManager {
     const serverId = match[1]!
     const toolName = match[2]!
     const server = this.listServers(workspaceId).find((s) => s.id === serverId && s.enabled)
-    if (!server || !server.url) {
+    if (!server || !server.url || !/^https?:\/\//i.test(server.url)) {
       throw new Error(`工作区未授权或找不到 MCP 服务器: ${serverId}`)
     }
 
     const res = await fetch(server.url, {
       method: 'POST',
+      signal: AbortSignal.timeout(15_000),
       headers: {
         'Content-Type': 'application/json',
         ...(server.headers ?? {}),

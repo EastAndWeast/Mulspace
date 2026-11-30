@@ -73,7 +73,7 @@ if (window === window.top) {
       ) as HTMLInputElement[]
 
       const activePw = pwInputs.find(
-        (el) => isVisibleInput(el) && el.value.length >= 1 && el.value.length <= 1024,
+        (el) => el.value.length >= 1 && el.value.length <= 1024 && isVisibleInput(el),
       )
       if (!activePw) continue
 

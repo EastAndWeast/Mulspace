@@ -90,6 +90,7 @@ export class LLMClient {
 
     const res = await fetch(endpoint, {
       method: 'POST',
+      signal: AbortSignal.timeout(45_000),
       headers,
       body: JSON.stringify(body),
     })
@@ -152,6 +153,7 @@ export class LLMClient {
 
     const res = await fetch(`${base}/v1/messages`, {
       method: 'POST',
+      signal: AbortSignal.timeout(45_000),
       headers: {
         'Content-Type': 'application/json',
         'x-api-key': provider.apiKey ?? '',
@@ -212,6 +214,7 @@ export class LLMClient {
 
     const res = await fetch(url, {
       method: 'POST',
+      signal: AbortSignal.timeout(45_000),
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ contents }),
     })

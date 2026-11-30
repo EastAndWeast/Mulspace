@@ -61,6 +61,27 @@ function formatClockParts(date: Date): { time: string; dateLabel: string } {
   }
 }
 
+const ClockDisplay = memo(function ClockDisplay() {
+  const [parts, setParts] = useState(() => formatClockParts(new Date()))
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      const next = formatClockParts(new Date())
+      setParts((prev) =>
+        prev.time === next.time && prev.dateLabel === next.dateLabel ? prev : next,
+      )
+    }, 15_000)
+    return () => window.clearInterval(id)
+  }, [])
+
+  return (
+    <>
+      <div className="wb-multab__clock">{parts.time}</div>
+      <div className="wb-multab__date">{parts.dateLabel}</div>
+    </>
+  )
+})
+
 function looksLikeUrl(input: string): boolean {
   const trimmed = input.trim()
   if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) return true
@@ -367,7 +388,6 @@ export const NewTabPage = memo(function NewTabPage({
   onUpdatePrefs,
   onOpenSyncDialog,
 }: NewTabPageProps) {
-  const [clockNow, setClockNow] = useState(() => new Date())
   const [query, setQuery] = useState('')
   const [searchMode, setSearchMode] = useState<'bookmarks' | 'web'>('bookmarks')
   const [searchFocused, setSearchFocused] = useState(false)
@@ -412,11 +432,6 @@ export const NewTabPage = memo(function NewTabPage({
   const viewMode: MultabViewMode = multabState.viewMode ?? 'icons'
   const widgetsHidden = Boolean(multabState.widgetsHidden)
   const wallpaperEnabled = multabState.wallpaperEnabled ?? true
-
-  useEffect(() => {
-    const id = window.setInterval(() => setClockNow(new Date()), 15_000)
-    return () => window.clearInterval(id)
-  }, [])
 
   useEffect(() => {
     if (!notesDirtyRef.current) {
@@ -829,7 +844,6 @@ export const NewTabPage = memo(function NewTabPage({
     }
   }
 
-  const { time: clockTime, dateLabel: clockDate } = formatClockParts(clockNow)
   const dropdownVisible = searchFocused && query.trim().length > 0 && matchedBookmarks.length > 0
 
   return (
@@ -1016,8 +1030,7 @@ export const NewTabPage = memo(function NewTabPage({
 
           {/* Hero Clock & Date */}
           <div className={`wb-multab__hero ${focusMode ? 'wb-multab__hero--focus' : ''}`}>
-            <div className="wb-multab__clock">{clockTime}</div>
-            <div className="wb-multab__date">{clockDate}</div>
+            <ClockDisplay />
 
             {/* Translucent Search Pill */}
             <div

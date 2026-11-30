@@ -1,8 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { access, mkdir, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, rm, writeFile } from 'node:fs/promises'
 import { constants as fsConstants } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import type { ProxyNode } from '@wb/contracts'
 import { generateMihomoConfig, type WorkspaceListenerMapping } from './config-generator.js'
 import { findFreePort } from './port-allocator.js'
@@ -43,6 +43,9 @@ export class MihomoCoreAdapter {
   constructor(private readonly runtimeDir: string) {}
 
   async findBinary(customPath?: string, resourcesPath?: string): Promise<string | null> {
+    if (customPath && !/^(mihomo|clash-meta|clash)(\.exe)?$/i.test(basename(customPath.trim()))) {
+      throw new Error('自定义代理内核可执行文件名不合法，仅允许 mihomo / clash-meta / clash')
+    }
     const exeName = process.platform === 'win32' ? 'mihomo.exe' : 'mihomo'
     const platformTag = `${process.platform}-${process.arch}`
     this.binaryPath = await resolveMihomoBinary([
@@ -71,8 +74,13 @@ export class MihomoCoreAdapter {
     customBinaryPath?: string,
     resourcesPath?: string,
   ): Promise<void> {
+    if (workspaceMappings.length === 0) {
+      await this.stop()
+      return
+    }
+
     const bin = await this.findBinary(customBinaryPath, resourcesPath)
-    await mkdir(this.runtimeDir, { recursive: true })
+    await mkdir(this.runtimeDir, { recursive: true, mode: 0o700 })
 
     if (!this.controllerPort) {
       this.controllerPort = await findFreePort(19100, 19499, new Set())
@@ -86,12 +94,8 @@ export class MihomoCoreAdapter {
     })
 
     const configPath = join(this.runtimeDir, 'mihomo.yaml')
-    await writeFile(configPath, yamlText, 'utf8')
-
-    if (workspaceMappings.length === 0) {
-      await this.stop()
-      return
-    }
+    await writeFile(configPath, yamlText, { encoding: 'utf8', mode: 0o600 })
+    await chmod(configPath, 0o600).catch(() => undefined)
 
     if (!bin) {
       this.lastError =
@@ -147,11 +151,13 @@ export class MihomoCoreAdapter {
   }
 
   async stop(): Promise<void> {
-    if (!this.process) return
-    const proc = this.process
-    this.process = null
-    if (!proc.killed) {
-      proc.kill()
+    if (this.process) {
+      const proc = this.process
+      this.process = null
+      if (!proc.killed) {
+        proc.kill()
+      }
     }
+    await rm(join(this.runtimeDir, 'mihomo.yaml'), { force: true }).catch(() => undefined)
   }
 }

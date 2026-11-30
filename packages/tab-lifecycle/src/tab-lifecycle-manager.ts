@@ -19,6 +19,15 @@ import {
 
 export const TabLifecycleToken = createServiceToken<TabLifecycleManager>('TabLifecycleManager')
 
+const PERSISTED_TAB_META_KEYS = new Set<string>([
+  'url',
+  'title',
+  'faviconUrl',
+  'pinned',
+  'muted',
+  'lockedFromDiscard',
+])
+
 export interface ITabViewAdapter {
   createView(tab: Tab, workspace: Workspace): Promise<void> | void
   attachView(tabId: TabId, windowId: WindowId): Promise<void> | void
@@ -50,7 +59,7 @@ export class TabLifecycleManager implements IKernelModule {
   private readonly attachedWindowByTab = new Map<TabId, WindowId>()
   private readonly createdViews = new Set<TabId>()
   private readonly dirtyPersistWorkspaces = new Set<WorkspaceId>()
-  private persistScheduled = false
+  private persistTimer: ReturnType<typeof setTimeout> | null = null
   private pendingPersist: Promise<void> = Promise.resolve()
 
   constructor(
@@ -315,10 +324,14 @@ export class TabLifecycleManager implements IKernelModule {
     if (!tab) return undefined
 
     let changed = false
+    let persistedChanged = false
     for (const [key, value] of Object.entries(patch) as Array<[keyof typeof patch, unknown]>) {
       if (value !== undefined && tab[key] !== value) {
         ;(tab as unknown as Record<string, unknown>)[key] = value
         changed = true
+        if (PERSISTED_TAB_META_KEYS.has(key)) {
+          persistedChanged = true
+        }
       }
     }
     if (!changed) {
@@ -326,7 +339,9 @@ export class TabLifecycleManager implements IKernelModule {
     }
 
     this.ctx.events.emit('tab:updated', { tab: structuredClone(tab) })
-    this.schedulePersistWorkspaceTabs(workspaceId)
+    if (persistedChanged) {
+      this.schedulePersistWorkspaceTabs(workspaceId)
+    }
     return structuredClone(tab)
   }
 
@@ -381,8 +396,6 @@ export class TabLifecycleManager implements IKernelModule {
         const idleMs = now - tab.lastActiveAt
         if (tab.state === 'frozen' && idleMs >= settings.discardAfterMs && this.canDiscardTab(tab)) {
           await this.discardTab(wsId, tab.id)
-        } else if (tab.state === 'active' && !this.attachedWindowByTab.has(tab.id) && idleMs >= settings.freezeAfterMs) {
-          await this.transitionToFrozen(tab, undefined, now)
         }
       }
     }
@@ -499,27 +512,32 @@ export class TabLifecycleManager implements IKernelModule {
   }
 
   async flushPendingWrites(): Promise<void> {
-    if (this.persistScheduled) {
-      await Promise.resolve()
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer)
+      this.persistTimer = null
+      this.enqueueDirtyPersistWrites()
     }
     await this.pendingPersist
   }
 
+  private enqueueDirtyPersistWrites(): void {
+    const wsIds = [...this.dirtyPersistWorkspaces]
+    this.dirtyPersistWorkspaces.clear()
+    for (const wsId of wsIds) {
+      const snapshot = (this.tabsByWorkspace.get(wsId) ?? []).map((t) => structuredClone(t))
+      this.pendingPersist = this.pendingPersist
+        .then(() => this.storage.saveTabsForWorkspace(wsId, snapshot))
+        .catch(() => undefined)
+    }
+  }
+
   private schedulePersistWorkspaceTabs(workspaceId: WorkspaceId): void {
     this.dirtyPersistWorkspaces.add(workspaceId)
-    if (this.persistScheduled) return
-    this.persistScheduled = true
-    queueMicrotask(() => {
-      this.persistScheduled = false
-      const wsIds = [...this.dirtyPersistWorkspaces]
-      this.dirtyPersistWorkspaces.clear()
-      for (const wsId of wsIds) {
-        const snapshot = (this.tabsByWorkspace.get(wsId) ?? []).map((t) => structuredClone(t))
-        this.pendingPersist = this.pendingPersist
-          .then(() => this.storage.saveTabsForWorkspace(wsId, snapshot))
-          .catch(() => undefined)
-      }
-    })
+    if (this.persistTimer) return
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null
+      this.enqueueDirtyPersistWrites()
+    }, 350)
   }
 
   private scheduleSetWorkspaceActiveTab(workspaceId: WorkspaceId, tabId: TabId | null): void {

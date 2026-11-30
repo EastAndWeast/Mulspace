@@ -27,8 +27,9 @@ import { TabLifecycleManager } from '@wb/tab-lifecycle'
 import { defaultThemeRegistry } from '@wb/themes'
 import { UpdateService } from '@wb/updater'
 import { WorkspaceService } from '@wb/workspace-core'
-import { app, clipboard, desktopCapturer, dialog, ipcMain, nativeImage, safeStorage, session, shell } from 'electron'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { app, clipboard, desktopCapturer, dialog, ipcMain, nativeImage, safeStorage, session, shell, type IpcMainInvokeEvent } from 'electron'
+import { createHash } from 'node:crypto'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
@@ -37,6 +38,7 @@ import { MultabService } from './multab/multab-service.js'
 import { PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
+import { isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
 import { BrowserWindowManager, normalizeNavigationInput } from './window-manager.js'
 
@@ -178,8 +180,15 @@ async function bootstrap(): Promise<void> {
       if (webContents.session !== ses) continue
       const creds = windowManager.getProxyAuthForPartition(ws.partition)
       if (!creds) return
-      const key = `${ws.partition}|${authInfo.host}|${authInfo.port}|${creds.username}|${creds.password}`
+      if (creds.host && creds.host !== authInfo.host.toLowerCase()) return
+      if (creds.port && creds.port !== authInfo.port) return
+      const key = createHash('sha256')
+        .update(`${ws.partition}|${authInfo.host}|${authInfo.port}|${creds.username}|${creds.password}`)
+        .digest('hex')
       const now = Date.now()
+      for (const [k, v] of proxyAuthAttempts.entries()) {
+        if (now - v.ts >= 3000) proxyAuthAttempts.delete(k)
+      }
       const prev = proxyAuthAttempts.get(key)
       const count = prev && now - prev.ts < 3000 ? prev.count + 1 : 1
       proxyAuthAttempts.set(key, { count, ts: now })
@@ -315,45 +324,58 @@ function registerIpcHandlers(deps: {
     windowManager,
   } = deps
 
-  ipcMain.handle(IPC_CHANNELS.STATE_GET, (event) => {
+  const rawHandle = ipcMain.handle.bind(ipcMain)
+  const safeIpcHandle = <Args extends unknown[], R>(
+    channel: string,
+    handler: (event: IpcMainInvokeEvent, ...args: Args) => R,
+  ): void => {
+    rawHandle(channel, (event, ...args) => {
+      if (!windowManager.isTrustedChromeSender(event.sender, event.senderFrame)) {
+        throw new Error('Unauthorized IPC sender')
+      }
+      return handler(event, ...(args as Args))
+    })
+  }
+
+  safeIpcHandle(IPC_CHANNELS.STATE_GET, (event) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     return windowManager.getSnapshot(winId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_CREATE, async (event, input: CreateWorkspaceInput) => {
+  safeIpcHandle(IPC_CHANNELS.WORKSPACE_CREATE, async (event, input: CreateWorkspaceInput) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     const ws = await workspaceService.create(input)
     await windowManager.switchWorkspace(winId, ws.id)
     return ws
   })
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.WORKSPACE_UPDATE,
     async (_event, workspaceId: WorkspaceId, patch: UpdateWorkspaceInput) => {
       return workspaceService.update(workspaceId, patch)
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_DELETE, async (_event, workspaceId: WorkspaceId) => {
+  safeIpcHandle(IPC_CHANNELS.WORKSPACE_DELETE, async (_event, workspaceId: WorkspaceId) => {
     await workspaceService.delete(workspaceId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_SWITCH, async (event, workspaceId: WorkspaceId) => {
+  safeIpcHandle(IPC_CHANNELS.WORKSPACE_SWITCH, async (event, workspaceId: WorkspaceId) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     await windowManager.switchWorkspace(winId, workspaceId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_OPEN_WINDOW, async (_event, workspaceId: WorkspaceId) => {
+  safeIpcHandle(IPC_CHANNELS.WORKSPACE_OPEN_WINDOW, async (_event, workspaceId: WorkspaceId) => {
     return windowManager.createBrowserWindow(workspaceId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.WORKSPACE_CLEAR_DATA, async (_event, workspaceId: WorkspaceId) => {
+  safeIpcHandle(IPC_CHANNELS.WORKSPACE_CLEAR_DATA, async (_event, workspaceId: WorkspaceId) => {
     await windowManager.clearWorkspaceData(workspaceId)
   })
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TAB_CREATE,
-    async (event, workspaceId: WorkspaceId, url?: string, activate = true) => {
+    async (event, workspaceId: WorkspaceId, url?: string, activate: boolean = true) => {
       const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
       return tabLifecycle.createTab(
         {
@@ -366,12 +388,12 @@ function registerIpcHandlers(deps: {
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.TAB_ACTIVATE, async (event, workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_ACTIVATE, async (event, workspaceId: WorkspaceId, tabId: TabId) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     await tabLifecycle.activateTab(workspaceId, tabId, winId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.TAB_CLOSE, async (event, workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_CLOSE, async (event, workspaceId: WorkspaceId, tabId: TabId) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     const next = await tabLifecycle.closeTab(workspaceId, tabId, winId)
     if (!next) {
@@ -379,14 +401,14 @@ function registerIpcHandlers(deps: {
     }
   })
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TAB_REORDER,
     async (_event, workspaceId: WorkspaceId, tabId: TabId, toIndex: number) => {
       await tabLifecycle.reorderTab(workspaceId, tabId, toIndex)
     },
   )
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TAB_NAVIGATE,
     async (event, workspaceId: WorkspaceId, tabId: TabId, urlOrQuery: string) => {
       const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
@@ -402,36 +424,36 @@ function registerIpcHandlers(deps: {
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.TAB_BACK, (_event, _workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_BACK, (_event, _workspaceId: WorkspaceId, tabId: TabId) => {
     windowManager.goBack(tabId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.TAB_FORWARD, (_event, _workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_FORWARD, (_event, _workspaceId: WorkspaceId, tabId: TabId) => {
     windowManager.goForward(tabId)
   })
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TAB_RELOAD,
     (_event, _workspaceId: WorkspaceId, tabId: TabId, ignoreCache?: boolean) => {
       windowManager.reload(tabId, Boolean(ignoreCache))
     },
   )
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TAB_CLEAR_CACHE_AND_RELOAD,
     async (_event, workspaceId: WorkspaceId, tabId: TabId) => {
       await windowManager.clearCacheAndReload(workspaceId, tabId)
     },
   )
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TAB_TOGGLE_MUTE,
     async (_event, workspaceId: WorkspaceId, tabId: TabId) => {
       await windowManager.toggleMute(workspaceId, tabId)
     },
   )
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TAB_SHOW_CONTEXT_MENU,
     (event, workspaceId: WorkspaceId, tabId: TabId) => {
       const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
@@ -439,7 +461,7 @@ function registerIpcHandlers(deps: {
     },
   )
 
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TOOLBAR_SHOW_RELOAD_MENU,
     (event, workspaceId: WorkspaceId, tabId: TabId) => {
       const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
@@ -447,72 +469,72 @@ function registerIpcHandlers(deps: {
     },
   )
 
-  ipcMain.handle(IPC_CHANNELS.TAB_PIN, async (_event, workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_PIN, async (_event, workspaceId: WorkspaceId, tabId: TabId) => {
     const tab = tabLifecycle.getTab(workspaceId, tabId)
     if (!tab) return
     await tabLifecycle.updateTabMeta(workspaceId, tabId, { pinned: !tab.pinned })
   })
 
-  ipcMain.handle(IPC_CHANNELS.TAB_DISCARD, async (_event, workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_DISCARD, async (_event, workspaceId: WorkspaceId, tabId: TabId) => {
     await tabLifecycle.discardTab(workspaceId, tabId, true)
   })
 
-  ipcMain.handle(IPC_CHANNELS.TAB_RESTORE, async (event, workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_RESTORE, async (event, workspaceId: WorkspaceId, tabId: TabId) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     await tabLifecycle.activateTab(workspaceId, tabId, winId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.TAB_OPEN_DEVTOOLS, (event, _workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_OPEN_DEVTOOLS, (event, _workspaceId: WorkspaceId, tabId: TabId) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     windowManager.openDevTools(tabId, winId)
   })
 
-  ipcMain.handle(IPC_CHANNELS.TAB_SWEEP_MEMORY, async () => {
+  safeIpcHandle(IPC_CHANNELS.TAB_SWEEP_MEMORY, async () => {
     return tabLifecycle.discardAllBackgroundTabs()
   })
 
-  ipcMain.handle(IPC_CHANNELS.VIEWPORT_SET_BOUNDS, (event, bounds: ViewportBounds) => {
+  safeIpcHandle(IPC_CHANNELS.VIEWPORT_SET_BOUNDS, (event, bounds: ViewportBounds) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     windowManager.setViewportBounds(winId, bounds)
   })
 
-  ipcMain.handle(IPC_CHANNELS.WINDOW_SET_OVERLAY_OPEN, (event, open: boolean) => {
+  safeIpcHandle(IPC_CHANNELS.WINDOW_SET_OVERLAY_OPEN, (event, open: boolean) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     windowManager.setOverlayOpen(winId, open)
   })
 
-  ipcMain.handle(IPC_CHANNELS.SETTINGS_GET, () => currentSettings)
+  safeIpcHandle(IPC_CHANNELS.SETTINGS_GET, () => currentSettings)
 
-  ipcMain.handle(IPC_CHANNELS.SETTINGS_UPDATE, async (_event, patch: Partial<AppSettings>) => {
+  safeIpcHandle(IPC_CHANNELS.SETTINGS_UPDATE, async (_event, patch: Partial<AppSettings>) => {
     currentSettings = { ...currentSettings, ...patch }
     await storage.saveSettings(currentSettings)
     kernel.events.emit('settings:updated', { settings: currentSettings })
     return currentSettings
   })
 
-  ipcMain.handle(IPC_CHANNELS.MEMORY_SUMMARY_GET, () => tabLifecycle.getMemorySummary())
+  safeIpcHandle(IPC_CHANNELS.MEMORY_SUMMARY_GET, () => tabLifecycle.getMemorySummary())
 
   // Phase 2: Proxy
-  ipcMain.handle(IPC_CHANNELS.PROXY_IMPORT_SUBSCRIPTION, (_e, input: ImportProxySubscriptionInput) =>
+  safeIpcHandle(IPC_CHANNELS.PROXY_IMPORT_SUBSCRIPTION, (_e, input: ImportProxySubscriptionInput) =>
     proxyService.importSubscription(input),
   )
-  ipcMain.handle(IPC_CHANNELS.PROXY_DELETE_SUBSCRIPTION, (_e, subId: string) =>
+  safeIpcHandle(IPC_CHANNELS.PROXY_DELETE_SUBSCRIPTION, (_e, subId: string) =>
     proxyService.deleteSubscription(subId),
   )
-  ipcMain.handle(IPC_CHANNELS.PROXY_TEST_LATENCY, (_e, nodeId: string) =>
+  safeIpcHandle(IPC_CHANNELS.PROXY_TEST_LATENCY, (_e, nodeId: string) =>
     proxyService.testNodeLatency(nodeId),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PROXY_SET_WORKSPACE,
     (_e, workspaceId: WorkspaceId, binding: WorkspaceProxyBinding) =>
       proxyService.setWorkspaceProxy(workspaceId, binding),
   )
-  ipcMain.handle(IPC_CHANNELS.PROXY_GET_STATUS, () => proxyService.getStatus())
-  ipcMain.handle(IPC_CHANNELS.PROXY_GET_DATA, () => ({
+  safeIpcHandle(IPC_CHANNELS.PROXY_GET_STATUS, () => proxyService.getStatus())
+  safeIpcHandle(IPC_CHANNELS.PROXY_GET_DATA, () => ({
     subscriptions: proxyService.listSubscriptions(),
     nodes: proxyService.listNodeSummaries(),
   }))
-  ipcMain.handle(IPC_CHANNELS.PROXY_SET_BINARY_PATH, async (_e, binaryPath: string) => {
+  safeIpcHandle(IPC_CHANNELS.PROXY_SET_BINARY_PATH, async (_e, binaryPath: string) => {
     currentSettings = { ...currentSettings, proxyCoreBinaryPath: binaryPath.trim() || undefined }
     await storage.saveSettings(currentSettings)
     kernel.events.emit('settings:updated', { settings: currentSettings })
@@ -520,53 +542,53 @@ function registerIpcHandlers(deps: {
   })
 
   // Phase 3: AI / Skills / MCP / Batch
-  ipcMain.handle(IPC_CHANNELS.AI_SEND_MESSAGE, (_e, workspaceId: WorkspaceId, prompt: string) =>
+  safeIpcHandle(IPC_CHANNELS.AI_SEND_MESSAGE, (_e, workspaceId: WorkspaceId, prompt: string) =>
     agentService.sendMessage(workspaceId, prompt),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_GET_MESSAGES, (_e, workspaceId: WorkspaceId) =>
+  safeIpcHandle(IPC_CHANNELS.AI_GET_MESSAGES, (_e, workspaceId: WorkspaceId) =>
     agentService.getMessages(workspaceId),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_CLEAR_MESSAGES, (_e, workspaceId: WorkspaceId) =>
+  safeIpcHandle(IPC_CHANNELS.AI_CLEAR_MESSAGES, (_e, workspaceId: WorkspaceId) =>
     agentService.clearMessages(workspaceId),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_LIST_SKILLS, (_e, workspaceId?: WorkspaceId) =>
+  safeIpcHandle(IPC_CHANNELS.AI_LIST_SKILLS, (_e, workspaceId?: WorkspaceId) =>
     agentService.listSkills(workspaceId),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_SAVE_SKILL, (_e, skill: SkillDefinition) =>
+  safeIpcHandle(IPC_CHANNELS.AI_SAVE_SKILL, (_e, skill: SkillDefinition) =>
     agentService.saveSkill(skill),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_DELETE_SKILL, (_e, skillId: string) =>
+  safeIpcHandle(IPC_CHANNELS.AI_DELETE_SKILL, (_e, skillId: string) =>
     agentService.deleteSkill(skillId),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_RUN_SKILL, (_e, workspaceId: WorkspaceId, skillId: string) =>
+  safeIpcHandle(IPC_CHANNELS.AI_RUN_SKILL, (_e, workspaceId: WorkspaceId, skillId: string) =>
     agentService.runSkill(workspaceId, skillId),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_LIST_MCP_SERVERS, (_e, workspaceId?: WorkspaceId) =>
+  safeIpcHandle(IPC_CHANNELS.AI_LIST_MCP_SERVERS, (_e, workspaceId?: WorkspaceId) =>
     agentService.listMcpServers(workspaceId),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_SAVE_MCP_SERVER, (_e, server: McpServerConfig) =>
+  safeIpcHandle(IPC_CHANNELS.AI_SAVE_MCP_SERVER, (_e, server: McpServerConfig) =>
     agentService.saveMcpServer(server),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_DELETE_MCP_SERVER, (_e, serverId: string) =>
+  safeIpcHandle(IPC_CHANNELS.AI_DELETE_MCP_SERVER, (_e, serverId: string) =>
     agentService.deleteMcpServer(serverId),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_GET_MCP_HOST_STATUS, () => agentService.getMcpHostStatus())
-  ipcMain.handle(IPC_CHANNELS.AI_UPDATE_MCP_HOST_CONFIG, (_e, patch: Partial<McpHostConfig>) =>
+  safeIpcHandle(IPC_CHANNELS.AI_GET_MCP_HOST_STATUS, () => agentService.getMcpHostStatus())
+  safeIpcHandle(IPC_CHANNELS.AI_UPDATE_MCP_HOST_CONFIG, (_e, patch: Partial<McpHostConfig>) =>
     agentService.updateMcpHostConfig(patch),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_RUN_BATCH_JOB, (_e, input: RunBatchJobInput) =>
+  safeIpcHandle(IPC_CHANNELS.AI_RUN_BATCH_JOB, (_e, input: RunBatchJobInput) =>
     agentService.runBatchJob(input),
   )
-  ipcMain.handle(IPC_CHANNELS.AI_LIST_BATCH_JOBS, () => agentService.listBatchJobs())
+  safeIpcHandle(IPC_CHANNELS.AI_LIST_BATCH_JOBS, () => agentService.listBatchJobs())
 
   // Phase 4: Extensions
-  ipcMain.handle(IPC_CHANNELS.EXT_LIST, () => extensionService.list())
-  ipcMain.handle(IPC_CHANNELS.EXT_PICK_FOLDER, async () => {
+  safeIpcHandle(IPC_CHANNELS.EXT_LIST, () => extensionService.list())
+  safeIpcHandle(IPC_CHANNELS.EXT_PICK_FOLDER, async () => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] })
     return res.canceled ? null : (res.filePaths[0] ?? null)
   })
-  ipcMain.handle(IPC_CHANNELS.EXT_PICK_CRX, async () => {
+  safeIpcHandle(IPC_CHANNELS.EXT_PICK_CRX, async () => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showOpenDialog(win!, {
       properties: ['openFile'],
@@ -574,24 +596,24 @@ function registerIpcHandlers(deps: {
     })
     return res.canceled ? null : (res.filePaths[0] ?? null)
   })
-  ipcMain.handle(IPC_CHANNELS.EXT_INSTALL_FOLDER, (_e, folderPath: string) =>
+  safeIpcHandle(IPC_CHANNELS.EXT_INSTALL_FOLDER, (_e, folderPath: string) =>
     extensionService.installFromFolder(folderPath),
   )
-  ipcMain.handle(IPC_CHANNELS.EXT_INSTALL_CRX, (_e, crxPath: string) =>
+  safeIpcHandle(IPC_CHANNELS.EXT_INSTALL_CRX, (_e, crxPath: string) =>
     extensionService.installFromCrx(crxPath),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.EXT_TOGGLE_WORKSPACE,
     (_e, extensionId: string, workspaceId: WorkspaceId, enabled: boolean) =>
       extensionService.toggleForWorkspace(extensionId, workspaceId, enabled),
   )
-  ipcMain.handle(IPC_CHANNELS.EXT_REMOVE, (_e, extensionId: string) =>
+  safeIpcHandle(IPC_CHANNELS.EXT_REMOVE, (_e, extensionId: string) =>
     extensionService.remove(extensionId),
   )
-  ipcMain.handle(IPC_CHANNELS.EXT_OPEN_POPUP, (_e, workspaceId: WorkspaceId, extensionId: string) =>
+  safeIpcHandle(IPC_CHANNELS.EXT_OPEN_POPUP, (_e, workspaceId: WorkspaceId, extensionId: string) =>
     windowManager.openExtensionPopup(workspaceId, extensionId),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.EXT_INSTALL_FROM_STORE,
     async (_e, workspaceId: WorkspaceId, urlOrId: string) => {
       const extId = extractChromeExtensionId(urlOrId)
@@ -604,17 +626,17 @@ function registerIpcHandlers(deps: {
   )
 
   // Capture & Translation
-  ipcMain.handle(IPC_CHANNELS.CAPTURE_PAGE, async (event, _workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_PAGE, async (event, _workspaceId: WorkspaceId, tabId: TabId) => {
     const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
     return windowManager.captureTabPage(winId, tabId)
   })
-  ipcMain.handle(IPC_CHANNELS.CAPTURE_COPY_IMAGE, (_e, dataUrl: string) => {
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_COPY_IMAGE, (_e, dataUrl: string) => {
     const image = nativeImage.createFromDataURL(dataUrl)
     if (image.isEmpty()) return false
     clipboard.writeImage(image)
     return true
   })
-  ipcMain.handle(IPC_CHANNELS.CAPTURE_SAVE_IMAGE, async (_e, dataUrl: string, suggestedName?: string) => {
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_SAVE_IMAGE, async (_e, dataUrl: string, suggestedName?: string) => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showSaveDialog(win!, {
       defaultPath: suggestedName || `mulspace-screenshot-${Date.now()}.png`,
@@ -625,7 +647,7 @@ function registerIpcHandlers(deps: {
     await writeFile(res.filePath, image.toPNG())
     return res.filePath
   })
-  ipcMain.handle(IPC_CHANNELS.CAPTURE_LIST_SOURCES, async () => {
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_LIST_SOURCES, async () => {
     const sources = await desktopCapturer.getSources({
       types: ['window', 'screen'],
       thumbnailSize: { width: 320, height: 180 },
@@ -638,7 +660,7 @@ function registerIpcHandlers(deps: {
       thumbnailDataUrl: src.thumbnail.toDataURL(),
     }))
   })
-  ipcMain.handle(IPC_CHANNELS.CAPTURE_SAVE_VIDEO, async (_e, bytes: Uint8Array, suggestedName?: string) => {
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_SAVE_VIDEO, async (_e, bytes: Uint8Array, suggestedName?: string) => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showSaveDialog(win!, {
       defaultPath: suggestedName || `mulspace-recording-${Date.now()}.webm`,
@@ -648,101 +670,101 @@ function registerIpcHandlers(deps: {
     await writeFile(res.filePath, Buffer.from(bytes))
     return res.filePath
   })
-  ipcMain.handle(IPC_CHANNELS.TRANSLATE_TEXT, async (_e, workspaceId: WorkspaceId, text: string, targetLang: string) => {
+  safeIpcHandle(IPC_CHANNELS.TRANSLATE_TEXT, async (_e, workspaceId: WorkspaceId, text: string, targetLang: string) => {
     const ses = windowManager.getWorkspaceSession(workspaceId)
     return translateSingleText(text, targetLang, (url, init) => ses.fetch(url, init))
   })
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.TRANSLATE_PAGE,
     async (_e, workspaceId: WorkspaceId, tabId: TabId, targetLang: string, mode: TranslatePageMode) => {
       return windowManager.translateTabPage(workspaceId, tabId, targetLang, mode)
     },
   )
-  ipcMain.handle(IPC_CHANNELS.TRANSLATE_RESTORE_PAGE, async (_e, _workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TRANSLATE_RESTORE_PAGE, async (_e, _workspaceId: WorkspaceId, tabId: TabId) => {
     await windowManager.restoreTabPageTranslation(tabId)
   })
-  ipcMain.handle(IPC_CHANNELS.TAB_GET_SELECTION, async (_e, _workspaceId: WorkspaceId, tabId: TabId) => {
+  safeIpcHandle(IPC_CHANNELS.TAB_GET_SELECTION, async (_e, _workspaceId: WorkspaceId, tabId: TabId) => {
     return windowManager.getTabSelectionText(tabId)
   })
 
   // Downloads Manager
   const downloadManager = windowManager.getDownloadManager()
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_LIST, () => downloadManager.list())
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_PAUSE, (_e, downloadId: string) => {
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_LIST, () => downloadManager.list())
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_PAUSE, (_e, downloadId: string) => {
     downloadManager.pause(downloadId)
   })
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_RESUME, (_e, downloadId: string) => {
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_RESUME, (_e, downloadId: string) => {
     downloadManager.resume(downloadId)
   })
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_CANCEL, (_e, downloadId: string) => {
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_CANCEL, (_e, downloadId: string) => {
     downloadManager.cancel(downloadId)
   })
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_RETRY, (_e, downloadId: string) => {
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_RETRY, (_e, downloadId: string) => {
     downloadManager.retry(downloadId)
   })
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_OPEN_FILE, (_e, downloadId: string) =>
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_OPEN_FILE, (_e, downloadId: string) =>
     downloadManager.openFile(downloadId),
   )
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_SHOW_IN_FOLDER, (_e, downloadId: string) => {
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_SHOW_IN_FOLDER, (_e, downloadId: string) => {
     downloadManager.showInFolder(downloadId)
   })
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_REMOVE, (_e, downloadId: string) =>
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_REMOVE, (_e, downloadId: string) =>
     downloadManager.remove(downloadId),
   )
-  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_CLEAR_COMPLETED, () => downloadManager.clearCompleted())
+  safeIpcHandle(IPC_CHANNELS.DOWNLOAD_CLEAR_COMPLETED, () => downloadManager.clearCompleted())
 
   // Password Vault (Workspace-isolated, explicit click-to-fill)
   const passwordVault = windowManager.getPasswordVault()
   ipcMain.on(IPC_CHANNELS.TAB_PASSWORD_CANDIDATE, (event, payload: unknown) => {
     void windowManager.handleTabPasswordCandidate(event.sender, event.senderFrame, payload)
   })
-  ipcMain.handle(IPC_CHANNELS.PASSWORD_LIST, (_e, workspaceId: WorkspaceId) =>
+  safeIpcHandle(IPC_CHANNELS.PASSWORD_LIST, (_e, workspaceId: WorkspaceId) =>
     passwordVault.listStatus(workspaceId),
   )
-  ipcMain.handle(IPC_CHANNELS.PASSWORD_LIST_FOR_ORIGIN, (_e, workspaceId: WorkspaceId, url: string) =>
+  safeIpcHandle(IPC_CHANNELS.PASSWORD_LIST_FOR_ORIGIN, (_e, workspaceId: WorkspaceId, url: string) =>
     passwordVault.listForOrigin(workspaceId, url),
   )
-  ipcMain.handle(IPC_CHANNELS.PASSWORD_SAVE, (_e, input: SavePasswordCredentialInput) =>
+  safeIpcHandle(IPC_CHANNELS.PASSWORD_SAVE, (_e, input: SavePasswordCredentialInput) =>
     passwordVault.saveCredential(input),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PASSWORD_DELETE,
     (_e, workspaceId: WorkspaceId, entryId: string) =>
       passwordVault.deleteCredential(workspaceId, entryId),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PASSWORD_REVEAL,
     (_e, workspaceId: WorkspaceId, entryId: string) =>
       windowManager.revealPasswordCredential(workspaceId, entryId),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PASSWORD_COPY,
     (_e, workspaceId: WorkspaceId, entryId: string) =>
       windowManager.copyPasswordToClipboard(workspaceId, entryId),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PASSWORD_FILL_TAB,
     (_e, workspaceId: WorkspaceId, tabId: TabId, entryId: string) =>
       windowManager.fillPasswordIntoTab(workspaceId, tabId, entryId),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PASSWORD_PROMPT_ACCEPT,
     (_e, promptId: string, username?: string) =>
       windowManager.acceptPasswordPrompt(promptId, username),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PASSWORD_PROMPT_DISMISS,
     (_e, promptId: string, neverForOrigin?: boolean) =>
       windowManager.dismissPasswordPrompt(promptId, neverForOrigin),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.PASSWORD_REMOVE_NEVER_SAVE,
     (_e, workspaceId: WorkspaceId, origin: string) =>
       passwordVault.removeNeverSaveOrigin(workspaceId, origin),
   )
 
   // Phase 5: Custom Themes
-  ipcMain.handle(IPC_CHANNELS.THEME_IMPORT_JSON, async (_e, jsonStr: string) => {
+  safeIpcHandle(IPC_CHANNELS.THEME_IMPORT_JSON, async (_e, jsonStr: string) => {
     const imported = defaultThemeRegistry.importFromJson(jsonStr)
     const state = await storage.loadState()
     const nextCustom = state.customThemes.filter((t) => t.id !== imported.id)
@@ -752,10 +774,10 @@ function registerIpcHandlers(deps: {
     kernel.events.emit('themes:updated', { themes: list })
     return list
   })
-  ipcMain.handle(IPC_CHANNELS.THEME_EXPORT_JSON, (_e, themeId: string) =>
+  safeIpcHandle(IPC_CHANNELS.THEME_EXPORT_JSON, (_e, themeId: string) =>
     defaultThemeRegistry.exportToJson(themeId),
   )
-  ipcMain.handle(IPC_CHANNELS.THEME_DELETE_CUSTOM, async (_e, themeId: string) => {
+  safeIpcHandle(IPC_CHANNELS.THEME_DELETE_CUSTOM, async (_e, themeId: string) => {
     defaultThemeRegistry.remove(themeId)
     const state = await storage.loadState()
     const nextCustom = state.customThemes.filter((t) => t.id !== themeId)
@@ -766,72 +788,83 @@ function registerIpcHandlers(deps: {
   })
 
   // Phase 5: Auto-Update
-  ipcMain.handle(IPC_CHANNELS.UPDATE_GET_STATE, () => updateService.getState())
-  ipcMain.handle(IPC_CHANNELS.UPDATE_CHECK_NOW, () => updateService.checkForUpdates())
-  ipcMain.handle(IPC_CHANNELS.UPDATE_OPEN_DOWNLOAD, async () => {
+  safeIpcHandle(IPC_CHANNELS.UPDATE_GET_STATE, () => updateService.getState())
+  safeIpcHandle(IPC_CHANNELS.UPDATE_CHECK_NOW, () => updateService.checkForUpdates())
+  safeIpcHandle(IPC_CHANNELS.UPDATE_OPEN_DOWNLOAD, async () => {
     const st = updateService.getState()
     const targetUrl =
       st.matchedAsset?.downloadUrl ??
       st.releaseUrl ??
       'https://github.com/EastAndWeast/Mulspace/releases'
+    if (!isSafeExternalReleaseUrl(targetUrl)) {
+      throw new Error('更新链接域名不在安全白名单中')
+    }
     await shell.openExternal(targetUrl)
   })
 
   // Multab Website Workbench & 6-Digit Sync
-  ipcMain.handle(IPC_CHANNELS.MULTAB_GET_STATE, () => multabService.getState())
-  ipcMain.handle(IPC_CHANNELS.MULTAB_SAVE_CATEGORY, (_e, input: SaveMultabCategoryInput) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_GET_STATE, () => multabService.getState())
+  safeIpcHandle(IPC_CHANNELS.MULTAB_SAVE_CATEGORY, (_e, input: SaveMultabCategoryInput) =>
     multabService.saveCategory(input),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_DELETE_CATEGORY, (_e, categoryId: string) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_DELETE_CATEGORY, (_e, categoryId: string) =>
     multabService.deleteCategory(categoryId),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_REORDER_CATEGORIES, (_e, orderedIds: string[]) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_REORDER_CATEGORIES, (_e, orderedIds: string[]) =>
     multabService.reorderCategories(orderedIds),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_SAVE_ITEM, (_e, input: SaveMultabItemInput) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_SAVE_ITEM, (_e, input: SaveMultabItemInput) =>
     multabService.saveItem(input),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_DELETE_ITEM, (_e, itemId: string) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_DELETE_ITEM, (_e, itemId: string) =>
     multabService.deleteItem(itemId),
   )
-  ipcMain.handle(
+  safeIpcHandle(
     IPC_CHANNELS.MULTAB_REORDER_ITEMS,
     (_e, categoryId: string, orderedIds: string[]) =>
       multabService.reorderItems(categoryId, orderedIds),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_UPDATE_PREFS, (_e, patch: MultabPrefsPatch) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_UPDATE_PREFS, (_e, patch: MultabPrefsPatch) =>
     multabService.updatePrefs(patch),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_TEST_RELAY, (_e, relayUrl: string) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_TEST_RELAY, (_e, relayUrl: string) =>
     multabService.testSyncRelay(relayUrl),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_SYNC_PUSH, (_e, relayUrl?: string) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_SYNC_PUSH, (_e, relayUrl?: string) =>
     multabService.pushSyncCode(relayUrl),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_SYNC_PULL, (_e, code: string, relayUrl?: string) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_SYNC_PULL, (_e, code: string, relayUrl?: string) =>
     multabService.pullSyncCode(code, relayUrl),
   )
-  ipcMain.handle(IPC_CHANNELS.MULTAB_IMPORT_HTML_FILE, async () => {
+  safeIpcHandle(IPC_CHANNELS.MULTAB_IMPORT_HTML_FILE, async () => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showOpenDialog(win!, {
       properties: ['openFile'],
       filters: [{ name: 'HTML Bookmarks', extensions: ['html', 'htm'] }],
     })
     if (res.canceled || !res.filePaths[0]) return null
+    const info = await stat(res.filePaths[0])
+    if (info.size > 10 * 1024 * 1024) {
+      throw new Error('导入的书签文件不能超过 10 MB')
+    }
     const html = await readFile(res.filePaths[0], 'utf8')
     return multabService.importChromeHtml(html)
   })
-  ipcMain.handle(IPC_CHANNELS.MULTAB_IMPORT_JSON_FILE, async () => {
+  safeIpcHandle(IPC_CHANNELS.MULTAB_IMPORT_JSON_FILE, async () => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showOpenDialog(win!, {
       properties: ['openFile'],
       filters: [{ name: 'Multab JSON', extensions: ['json'] }],
     })
     if (res.canceled || !res.filePaths[0]) return null
+    const info = await stat(res.filePaths[0])
+    if (info.size > 10 * 1024 * 1024) {
+      throw new Error('导入的 JSON 文件不能超过 10 MB')
+    }
     const json = await readFile(res.filePaths[0], 'utf8')
     return multabService.importJson(json)
   })
-  ipcMain.handle(IPC_CHANNELS.MULTAB_EXPORT_JSON_FILE, async () => {
+  safeIpcHandle(IPC_CHANNELS.MULTAB_EXPORT_JSON_FILE, async () => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showSaveDialog(win!, {
       defaultPath: 'multab-bookmarks.json',
@@ -841,7 +874,7 @@ function registerIpcHandlers(deps: {
     await writeFile(res.filePath, multabService.exportJson(), 'utf8')
     return true
   })
-  ipcMain.handle(IPC_CHANNELS.MULTAB_FETCH_SITE_META, (_e, url: string) =>
+  safeIpcHandle(IPC_CHANNELS.MULTAB_FETCH_SITE_META, (_e, url: string) =>
     multabService.fetchSiteMeta(url),
   )
 }

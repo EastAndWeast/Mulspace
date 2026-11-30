@@ -183,6 +183,24 @@ export interface MultabServiceOptions {
   fetchFn?: typeof fetch
 }
 
+function sanitizeMultabIconUrl(raw?: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed)
+      return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.toString() : undefined
+    } catch {
+      return undefined
+    }
+  }
+  if (/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i.test(trimmed) && trimmed.length <= 131072) {
+    return trimmed
+  }
+  return undefined
+}
+
 export class MultabService implements IKernelModule {
   readonly id = 'multab'
 
@@ -791,28 +809,57 @@ export class MultabService implements IKernelModule {
 
     for (const rc of remote.categories) {
       if (!rc || typeof rc.id !== 'string' || typeof rc.name !== 'string') continue
-      const lc = localCatsById.get(rc.id)
+      const safeCat: MultabCategory = {
+        id: rc.id.slice(0, 64),
+        name: rc.name.trim().slice(0, 60) || '未命名分组',
+        icon: typeof rc.icon === 'string' ? rc.icon.slice(0, 32) : 'folder',
+        order: typeof rc.order === 'number' && Number.isFinite(rc.order) ? rc.order : 0,
+        createdAt: typeof rc.createdAt === 'number' ? rc.createdAt : Date.now(),
+        updatedAt: typeof rc.updatedAt === 'number' ? rc.updatedAt : Date.now(),
+        ...(typeof rc.deletedAt === 'number' ? { deletedAt: rc.deletedAt } : {}),
+      }
+      const lc = localCatsById.get(safeCat.id)
       if (!lc) {
-        const clone = structuredClone(rc)
-        this.state.categories.push(clone)
-        localCatsById.set(clone.id, clone)
-        if (!clone.deletedAt) addedCategories++
-      } else if ((rc.updatedAt ?? 0) > (lc.updatedAt ?? 0)) {
-        Object.assign(lc, structuredClone(rc))
+        this.state.categories.push(safeCat)
+        localCatsById.set(safeCat.id, safeCat)
+        if (!safeCat.deletedAt) addedCategories++
+      } else if (safeCat.updatedAt > (lc.updatedAt ?? 0)) {
+        Object.assign(lc, safeCat)
         updatedCategories++
       }
     }
 
     for (const ri of remote.items) {
       if (!ri || typeof ri.id !== 'string' || typeof ri.url !== 'string') continue
-      const li = localItemsById.get(ri.id)
+      let safeUrl: string
+      try {
+        safeUrl = normalizeHttpUrl(ri.url)
+      } catch {
+        continue
+      }
+      const safeIcon = sanitizeMultabIconUrl(ri.iconUrl)
+      const safeItem: MultabItem = {
+        id: ri.id.slice(0, 64),
+        categoryId: typeof ri.categoryId === 'string' ? ri.categoryId.slice(0, 64) : 'default',
+        title: (typeof ri.title === 'string' ? ri.title.trim() : safeUrl).slice(0, 120) || safeUrl,
+        url: safeUrl,
+        ...(safeIcon ? { iconUrl: safeIcon } : {}),
+        ...(typeof ri.iconBg === 'string' && /^#[0-9a-fA-F]{3,8}$/.test(ri.iconBg)
+          ? { iconBg: ri.iconBg }
+          : {}),
+        pinned: Boolean(ri.pinned),
+        order: typeof ri.order === 'number' && Number.isFinite(ri.order) ? ri.order : 0,
+        createdAt: typeof ri.createdAt === 'number' ? ri.createdAt : Date.now(),
+        updatedAt: typeof ri.updatedAt === 'number' ? ri.updatedAt : Date.now(),
+        ...(typeof ri.deletedAt === 'number' ? { deletedAt: ri.deletedAt } : {}),
+      }
+      const li = localItemsById.get(safeItem.id)
       if (!li) {
-        const clone = structuredClone(ri)
-        this.state.items.push(clone)
-        localItemsById.set(clone.id, clone)
-        if (!clone.deletedAt) addedItems++
-      } else if ((ri.updatedAt ?? 0) > (li.updatedAt ?? 0)) {
-        Object.assign(li, structuredClone(ri))
+        this.state.items.push(safeItem)
+        localItemsById.set(safeItem.id, safeItem)
+        if (!safeItem.deletedAt) addedItems++
+      } else if (safeItem.updatedAt > (li.updatedAt ?? 0)) {
+        Object.assign(li, safeItem)
         updatedItems++
       }
     }

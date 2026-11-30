@@ -201,13 +201,30 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     if (!skill) {
       throw new Error(`Skill not found: ${skillId}`)
     }
-    return this.sendMessage(workspaceId, `[Skill: ${skill.name}]\n${skill.promptTemplate}`)
+    const allowedSet =
+      Array.isArray(skill.allowedTools) && skill.allowedTools.length > 0
+        ? new Set(skill.allowedTools)
+        : undefined
+    return this.sendMessage(
+      workspaceId,
+      `[Skill: ${skill.name}]\n${skill.promptTemplate}`,
+      undefined,
+      allowedSet,
+    )
   }
 
-  async sendMessage(workspaceId: WorkspaceId, prompt: string, taskId?: string): Promise<AgentMessage[]> {
+  async sendMessage(
+    workspaceId: WorkspaceId,
+    prompt: string,
+    taskId?: string,
+    allowedToolSet?: Set<string>,
+  ): Promise<AgentMessage[]> {
     const ws = this.options.getWorkspace(workspaceId)
     if (!ws) {
       throw new Error(`Workspace not found: ${workspaceId}`)
+    }
+    if (ws.agentPolicy && !ws.agentPolicy.enabled) {
+      throw new Error(`工作区「${ws.name}」的 AI 助手策略已禁用`)
     }
 
     const history = this.messagesByWorkspace.get(workspaceId) ?? []
@@ -218,6 +235,9 @@ export class AgentService implements IKernelModule, IAgentRuntime {
       content: prompt,
       createdAt: Date.now(),
     })
+    if (history.length > 100) {
+      history.splice(0, history.length - 100)
+    }
     this.messagesByWorkspace.set(workspaceId, history)
     this.ctx.events.emit('ai:message', { workspaceId })
 
@@ -276,8 +296,15 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         return this.getMessages(workspaceId)
       }
 
-      const remoteTools = await this.mcpClient.discoverTools(workspaceId)
-      const allToolDecls: LLMToolDeclaration[] = [
+      const discoveredRemoteTools = await this.mcpClient.discoverTools(workspaceId)
+      const allowedMcpIds =
+        ws.agentPolicy?.enabledMcpServerIds && ws.agentPolicy.enabledMcpServerIds.length > 0
+          ? new Set(ws.agentPolicy.enabledMcpServerIds)
+          : null
+      const remoteTools = allowedMcpIds
+        ? discoveredRemoteTools.filter((rt) => allowedMcpIds.has(rt.serverId))
+        : discoveredRemoteTools
+      const rawToolDecls: LLMToolDeclaration[] = [
         ...BUILTIN_BROWSER_TOOLS,
         ...remoteTools.map((rt) => ({
           name: rt.name,
@@ -285,6 +312,9 @@ export class AgentService implements IKernelModule, IAgentRuntime {
           parameters: rt.inputSchema,
         })),
       ]
+      const allToolDecls = allowedToolSet
+        ? rawToolDecls.filter((t) => allowedToolSet.has(t.name))
+        : rawToolDecls
 
       const llmMessages: LLMChatMessage[] = [
         {
@@ -318,6 +348,14 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         })
 
         for (const call of res.toolCalls) {
+          if (allowedToolSet && !allowedToolSet.has(call.name)) {
+            llmMessages.push({
+              role: 'tool',
+              toolCallId: call.id,
+              content: `安全护栏拦截：当前 Skill 未授权使用工具 ${call.name}`,
+            })
+            continue
+          }
           const toolResult = await this.executeAgentTool(workspaceId, call.name, call.arguments)
           if (call.name === 'get_page_snapshot') {
             const card = detectHumanTakeoverNeeded(toolResult)
@@ -380,6 +418,9 @@ export class AgentService implements IKernelModule, IAgentRuntime {
       job.results[wsId] = { workspaceId: wsId, status: 'pending' }
     }
     this.batchJobs.unshift(job)
+    if (this.batchJobs.length > 50) {
+      this.batchJobs.length = 50
+    }
     this.ctx.events.emit('ai:batch-updated', { job: structuredClone(job) })
 
     // Run isolated per-workspace tasks with bounded concurrency (max 3)
@@ -450,9 +491,10 @@ export class AgentService implements IKernelModule, IAgentRuntime {
       return '当前工作区暂无活动标签页'
     }
     const ownerWs = this.options.bridge.getTabWorkspaceId(tabId)
-    if (ownerWs) {
-      this.guard.assertSameWorkspace(agentWorkspaceId, ownerWs)
+    if (!ownerWs) {
+      throw new Error('无法验证目标标签页所属工作区，已拒绝访问')
     }
+    this.guard.assertSameWorkspace(agentWorkspaceId, ownerWs)
 
     if (name === 'get_page_snapshot') {
       const snap = await this.options.bridge.getAccessibilitySnapshot(tabId)

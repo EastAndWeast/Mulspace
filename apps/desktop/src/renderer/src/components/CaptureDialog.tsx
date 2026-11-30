@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import type { CaptureSourceItem } from '@wb/contracts'
 import { Button, Dialog } from '@wb/ui-kit'
 import { Camera, Check, Copy, Crop, Download, RefreshCw, Video, X } from 'lucide-react'
+import { formatRecDuration } from '../utils/format-duration.js'
 import { formatIpcError } from '../utils/format-error.js'
 
 export interface CaptureDialogProps {
@@ -15,11 +16,7 @@ export interface CaptureDialogProps {
   onStopRecording: () => Promise<void>
 }
 
-export function formatRecDuration(seconds: number): string {
-  const mm = String(Math.floor(seconds / 60)).padStart(2, '0')
-  const ss = String(seconds % 60).padStart(2, '0')
-  return `${mm}:${ss}`
-}
+export { formatRecDuration }
 
 export function CaptureDialog({
   open,

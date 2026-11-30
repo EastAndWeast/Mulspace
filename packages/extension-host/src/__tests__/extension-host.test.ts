@@ -44,6 +44,8 @@ describe('extension-host', () => {
   it('unpacks CRX3 archives safely and rejects Zip Slip traversal paths', async () => {
     expect(() => assertSafeArchiveRelativePath('../../etc/passwd')).toThrow(/Zip Slip/)
     expect(() => assertSafeArchiveRelativePath('/abs/path')).toThrow(/不安全/)
+    expect(() => assertSafeArchiveRelativePath('foo\0bar.js')).toThrow(/不安全/)
+    expect(() => assertSafeArchiveRelativePath('C:evil.js')).toThrow(/不安全/)
 
     const dir = await makeTempDir()
     const crx = buildSyntheticCrx3({

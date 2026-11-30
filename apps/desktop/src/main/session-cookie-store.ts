@@ -1,5 +1,6 @@
 import type { Cookie, CookiesSetDetails, Session } from 'electron'
 import type { WorkspaceId } from '@wb/contracts'
+import { createHash } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
@@ -48,6 +49,8 @@ export function buildCookieSetDetails(cookie: StoredSessionCookie): CookiesSetDe
 }
 
 export class SessionCookieStore {
+  private readonly lastCapturedHashByWorkspace = new Map<WorkspaceId, string>()
+
   constructor(
     private readonly vaultDir: string,
     private readonly cipher?: VaultCipher,
@@ -80,8 +83,15 @@ export class SessionCookieStore {
 
     const filePath = this.getFilePath(workspaceId)
     if (sessionCookies.length === 0) {
+      this.lastCapturedHashByWorkspace.delete(workspaceId)
       await rm(filePath, { force: true }).catch(() => undefined)
       return 0
+    }
+
+    const cookiesJson = JSON.stringify(sessionCookies)
+    const contentHash = createHash('sha256').update(cookiesJson).digest('hex')
+    if (this.lastCapturedHashByWorkspace.get(workspaceId) === contentHash) {
+      return sessionCookies.length
     }
 
     const payload: PersistedSessionCookieFile = {
@@ -97,6 +107,7 @@ export class SessionCookieStore {
     await writeFile(tmpPath, encrypted, { encoding: 'utf8', mode: 0o600 })
     await chmod(tmpPath, 0o600).catch(() => undefined)
     await rename(tmpPath, filePath)
+    this.lastCapturedHashByWorkspace.set(workspaceId, contentHash)
     return sessionCookies.length
   }
 
@@ -129,24 +140,28 @@ export class SessionCookieStore {
       existingKeys.add(`${c.domain ?? ''}|${normPath}|${c.name}`)
     }
 
-    let restored = 0
+    const toRestore: StoredSessionCookie[] = []
     for (const cookie of parsed.cookies) {
       if (!cookie?.name || !cookie?.domain) continue
       const normPath = cookie.path && cookie.path.startsWith('/') ? cookie.path : `/${cookie.path ?? ''}`
       const key = `${cookie.domain}|${normPath}|${cookie.name}`
       if (existingKeys.has(key)) continue
-      try {
-        await ses.cookies.set(buildCookieSetDetails(cookie))
-        existingKeys.add(key)
-        restored += 1
-      } catch {
-        // Ignore individual invalid/rejected cookies without blocking remaining restores
-      }
+      existingKeys.add(key)
+      toRestore.push(cookie)
+    }
+
+    let restored = 0
+    const outcomes = await Promise.allSettled(
+      toRestore.map((cookie) => ses.cookies.set(buildCookieSetDetails(cookie))),
+    )
+    for (const o of outcomes) {
+      if (o.status === 'fulfilled') restored += 1
     }
     return restored
   }
 
   async clearWorkspace(workspaceId: WorkspaceId): Promise<void> {
+    this.lastCapturedHashByWorkspace.delete(workspaceId)
     await rm(this.getFilePath(workspaceId), { force: true }).catch(() => undefined)
   }
 }

@@ -162,6 +162,16 @@ function createInitialSeedState(now = Date.now()): PersistedBrowserState {
 }
 
 const ENC_PREFIX = 'enc:v1:'
+const PROXY_SECRET_KEYS = new Set([
+  'password',
+  'uuid',
+  'psk',
+  'private-key',
+  'short-id',
+  'token',
+  'auth',
+  'username',
+])
 
 export interface StorageSecretCipher {
   encrypt(plain: string): string
@@ -170,6 +180,7 @@ export interface StorageSecretCipher {
 
 export class JsonStorageRepository implements IStorageRepository {
   private readonly filePath: string
+  private dirEnsured = false
   private state: PersistedBrowserState | null = null
   private writeInFlight: Promise<void> | null = null
   private pendingFlushResolvers: Array<{ resolve: () => void; reject: (err: unknown) => void }> = []
@@ -232,6 +243,34 @@ export class JsonStorageRepository implements IStorageRepository {
           : state.settings.llmProviders,
       }
     }
+    if (Array.isArray(state.proxySubscriptions) && state.proxySubscriptions.length > 0) {
+      copy.proxySubscriptions = state.proxySubscriptions.map((sub) =>
+        sub.url ? { ...sub, url: this.encryptSecret(sub.url) } : sub,
+      )
+    }
+    if (Array.isArray(state.proxyNodes) && state.proxyNodes.length > 0) {
+      copy.proxyNodes = state.proxyNodes.map((node) => {
+        if (!node.rawConfig) return node
+        const nextRaw: Record<string, unknown> = { ...node.rawConfig }
+        for (const k of PROXY_SECRET_KEYS) {
+          const val = nextRaw[k]
+          if (typeof val === 'string' && val) {
+            nextRaw[k] = this.encryptSecret(val)
+          }
+        }
+        return { ...node, rawConfig: nextRaw }
+      })
+    }
+    if (Array.isArray(state.mcpServers) && state.mcpServers.length > 0) {
+      copy.mcpServers = state.mcpServers.map((srv) => {
+        if (!srv.headers) return srv
+        const nextHeaders: Record<string, string> = {}
+        for (const [hk, hv] of Object.entries(srv.headers)) {
+          nextHeaders[hk] = hv ? this.encryptSecret(hv) : hv
+        }
+        return { ...srv, headers: nextHeaders }
+      })
+    }
     return copy
   }
 
@@ -252,6 +291,34 @@ export class JsonStorageRepository implements IStorageRepository {
       state.settings.llmProviders = state.settings.llmProviders.map((p) =>
         p.apiKey?.startsWith(ENC_PREFIX) ? { ...p, apiKey: this.decryptSecret(p.apiKey) } : p,
       )
+    }
+    if (Array.isArray(state.proxySubscriptions)) {
+      state.proxySubscriptions = state.proxySubscriptions.map((sub) =>
+        sub.url?.startsWith(ENC_PREFIX) ? { ...sub, url: this.decryptSecret(sub.url) } : sub,
+      )
+    }
+    if (Array.isArray(state.proxyNodes)) {
+      state.proxyNodes = state.proxyNodes.map((node) => {
+        if (!node.rawConfig) return node
+        const nextRaw: Record<string, unknown> = { ...node.rawConfig }
+        for (const k of PROXY_SECRET_KEYS) {
+          const val = nextRaw[k]
+          if (typeof val === 'string' && val.startsWith(ENC_PREFIX)) {
+            nextRaw[k] = this.decryptSecret(val)
+          }
+        }
+        return { ...node, rawConfig: nextRaw }
+      })
+    }
+    if (Array.isArray(state.mcpServers)) {
+      state.mcpServers = state.mcpServers.map((srv) => {
+        if (!srv.headers) return srv
+        const nextHeaders: Record<string, string> = {}
+        for (const [hk, hv] of Object.entries(srv.headers)) {
+          nextHeaders[hk] = hv?.startsWith(ENC_PREFIX) ? this.decryptSecret(hv) : hv
+        }
+        return { ...srv, headers: nextHeaders }
+      })
     }
     return state
   }
@@ -413,7 +480,10 @@ export class JsonStorageRepository implements IStorageRepository {
         try {
           const diskState = this.transformSecretsForDisk(this.state)
           const payload = JSON.stringify(diskState)
-          await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
+          if (!this.dirEnsured) {
+            await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
+            this.dirEnsured = true
+          }
           const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`
           await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
           await chmod(tmpPath, 0o600).catch(() => undefined)

@@ -59,14 +59,10 @@ import {
   X,
 } from 'lucide-react'
 import { AddressBar } from './components/AddressBar.js'
-import {
-  CaptureCropOverlay,
-  CaptureDialog,
-  formatRecDuration,
-} from './components/CaptureDialog.js'
 import type { MultabItemDraft } from './components/MultabItemDialog.js'
 import { NewTabPage } from './components/NewTabPage.js'
 import { WorkspaceGlyph } from './components/WorkspaceGlyph.js'
+import { formatRecDuration } from './utils/format-duration.js'
 import brandIcon from '../../../build/icon.svg'
 
 const A2UISurface = lazy(() =>
@@ -74,6 +70,12 @@ const A2UISurface = lazy(() =>
 )
 const AiHubDialog = lazy(() =>
   import('./components/AiHubDialog.js').then((m) => ({ default: m.AiHubDialog })),
+)
+const CaptureCropOverlay = lazy(() =>
+  import('./components/CaptureDialog.js').then((m) => ({ default: m.CaptureCropOverlay })),
+)
+const CaptureDialog = lazy(() =>
+  import('./components/CaptureDialog.js').then((m) => ({ default: m.CaptureDialog })),
 )
 const DownloadsDialog = lazy(() =>
   import('./components/DownloadsDialog.js').then((m) => ({ default: m.DownloadsDialog })),
@@ -212,6 +214,8 @@ export function App() {
   const seenDownloadIdsRef = useRef<Set<string>>(new Set())
   const completedDownloadIdsRef = useRef<Set<string>>(new Set())
   const downloadsOpenRef = useRef(false)
+  const lastViewportBoundsRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null)
+  const viewportRafRef = useRef<number | null>(null)
 
   useEffect(() => {
     downloadsOpenRef.current = downloadsOpen
@@ -233,7 +237,27 @@ export function App() {
       }
       setDownloads(initialDownloads)
     })
-    const offSnapshot = window.browserApi.onStateUpdated(setSnapshot)
+    const offSnapshot = window.browserApi.onStateUpdated((next) => {
+      setSnapshot((prev) => {
+        if (!prev) return next
+        const sameWorkspaces =
+          prev.workspaces.length === next.workspaces.length &&
+          prev.workspaces.every(
+            (w, i) =>
+              w.id === next.workspaces[i]?.id &&
+              w.updatedAt === next.workspaces[i]?.updatedAt &&
+              w.activeTabId === next.workspaces[i]?.activeTabId,
+          )
+        const sameThemes =
+          prev.themes.length === next.themes.length &&
+          prev.themes.every((t, i) => t.id === next.themes[i]?.id && t.name === next.themes[i]?.name)
+        return {
+          ...next,
+          workspaces: sameWorkspaces ? prev.workspaces : next.workspaces,
+          themes: sameThemes ? prev.themes : next.themes,
+        }
+      })
+    })
     const offMultab = window.browserApi.onMultabUpdated(setMultabState)
     const offPasswordPrompt = window.browserApi.onPasswordPromptUpdated((prompt) => {
       setPendingPasswordPrompt(prompt)
@@ -447,14 +471,32 @@ export function App() {
   }, [])
 
   const syncViewportBounds = useCallback(() => {
-    const el = viewportRef.current
-    if (!el) return
-    const rect = el.getBoundingClientRect()
-    void window.browserApi.setViewportBounds({
-      x: Math.round(rect.left),
-      y: Math.round(rect.top),
-      width: Math.round(rect.width),
-      height: Math.round(rect.height),
+    if (viewportRafRef.current !== null) {
+      window.cancelAnimationFrame(viewportRafRef.current)
+    }
+    viewportRafRef.current = window.requestAnimationFrame(() => {
+      viewportRafRef.current = null
+      const el = viewportRef.current
+      if (!el) return
+      const rect = el.getBoundingClientRect()
+      const next = {
+        x: Math.round(rect.left),
+        y: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      }
+      const prev = lastViewportBoundsRef.current
+      if (
+        prev &&
+        prev.x === next.x &&
+        prev.y === next.y &&
+        prev.width === next.width &&
+        prev.height === next.height
+      ) {
+        return
+      }
+      lastViewportBoundsRef.current = next
+      void window.browserApi.setViewportBounds(next)
     })
   }, [])
 
@@ -464,10 +506,12 @@ export function App() {
     syncViewportBounds()
     const observer = new ResizeObserver(() => syncViewportBounds())
     observer.observe(el)
-    window.addEventListener('resize', syncViewportBounds)
     return () => {
       observer.disconnect()
-      window.removeEventListener('resize', syncViewportBounds)
+      if (viewportRafRef.current !== null) {
+        window.cancelAnimationFrame(viewportRafRef.current)
+        viewportRafRef.current = null
+      }
     }
   }, [
     syncViewportBounds,
@@ -649,6 +693,19 @@ export function App() {
     window.addEventListener('blur', finishDrag)
   }
 
+  const bookmarksByNormalizedUrl = useMemo(() => {
+    const map = new Map<string, MultabItem>()
+    for (const item of multabState.items) {
+      if (item.deletedAt) continue
+      try {
+        map.set(new URL(item.url).toString(), item)
+      } catch {
+        map.set(item.url, item)
+      }
+    }
+    return map
+  }, [multabState.items])
+
   const currentTabBookmark = useMemo(() => {
     const rawUrl = activeTab?.url
     if (!rawUrl || rawUrl === NEW_TAB_URL || !/^https?:\/\//i.test(rawUrl)) return null
@@ -658,14 +715,8 @@ export function App() {
     } catch {
       // Keep rawUrl
     }
-    return multabState.items.find((item) => {
-      try {
-        return new URL(item.url).toString() === normalized
-      } catch {
-        return item.url === rawUrl
-      }
-    }) ?? null
-  }, [activeTab?.url, multabState.items])
+    return bookmarksByNormalizedUrl.get(normalized) ?? bookmarksByNormalizedUrl.get(rawUrl) ?? null
+  }, [activeTab?.url, bookmarksByNormalizedUrl])
 
   const openBookmarkModal = useCallback((): void => {
     if (activeTab && activeTab.url !== NEW_TAB_URL && /^https?:\/\//i.test(activeTab.url)) {
@@ -1780,31 +1831,34 @@ export function App() {
             onToast={showChromeToast}
           />
         ) : null}
+        {captureDialogOpen ? (
+          <CaptureDialog
+            open={captureDialogOpen}
+            recording={recording}
+            recordingSeconds={recordingSeconds}
+            onClose={() => setCaptureDialogOpen(false)}
+            onCaptureFullPage={handleCaptureFullPage}
+            onStartRegionCapture={handleStartRegionCapture}
+            onStartRecording={handleStartRecording}
+            onStopRecording={handleStopRecording}
+          />
+        ) : null}
+
+        {cropImageDataUrl ? (
+          <CaptureCropOverlay
+            imageDataUrl={cropImageDataUrl}
+            onClose={() => setCropImageDataUrl(null)}
+            onCopyDataUrl={async (dataUrl) => {
+              await window.browserApi.copyCapturedImage(dataUrl)
+              showChromeToast('已复制选区截图到剪贴板')
+            }}
+            onSaveDataUrl={async (dataUrl) => {
+              const saved = await window.browserApi.saveCapturedImage(dataUrl)
+              if (saved) showChromeToast('选区截图已保存为 PNG')
+            }}
+          />
+        ) : null}
       </Suspense>
-
-      <CaptureDialog
-        open={captureDialogOpen}
-        recording={recording}
-        recordingSeconds={recordingSeconds}
-        onClose={() => setCaptureDialogOpen(false)}
-        onCaptureFullPage={handleCaptureFullPage}
-        onStartRegionCapture={handleStartRegionCapture}
-        onStartRecording={handleStartRecording}
-        onStopRecording={handleStopRecording}
-      />
-
-      <CaptureCropOverlay
-        imageDataUrl={cropImageDataUrl}
-        onClose={() => setCropImageDataUrl(null)}
-        onCopyDataUrl={async (dataUrl) => {
-          await window.browserApi.copyCapturedImage(dataUrl)
-          showChromeToast('已复制选区截图到剪贴板')
-        }}
-        onSaveDataUrl={async (dataUrl) => {
-          const saved = await window.browserApi.saveCapturedImage(dataUrl)
-          if (saved) showChromeToast('选区截图已保存为 PNG')
-        }}
-      />
 
       {chromeToast ? <div className="wb-chrome-toast">{chromeToast}</div> : null}
     </ThemeProvider>

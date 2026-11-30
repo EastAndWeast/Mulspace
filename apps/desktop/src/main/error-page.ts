@@ -101,6 +101,7 @@ export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>${escapeHtml(diag.title)}</title>
   <style>
@@ -234,7 +235,11 @@ export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
       }
     </div>
     <div class="actions">
-      <button class="primary" onclick="window.location.href=${escapeHtml(JSON.stringify(params.url))}">重新加载</button>
+      ${
+        /^https?:\/\//i.test(params.url)
+          ? `<button class="primary" onclick="window.location.href=${escapeHtml(JSON.stringify(params.url))}">重新加载</button>`
+          : ''
+      }
       ${
         hasProceedUnsafe
           ? `<button id="wb-proceed-unsafe" class="unsafe" onclick="window.location.href=${escapeHtml(JSON.stringify(params.proceedUnsafeUrl!))}">继续前往 ${safeHost}（不安全）</button>`

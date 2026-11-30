@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { McpHostConfig, McpHostStatus, Workspace, WorkspaceId } from '@wb/contracts'
 import type { ICdpAutomationBridge } from './cdp-automation.js'
@@ -177,17 +178,37 @@ export class BrowserMcpServer {
       throw new Error(`工作区 "${workspaceId}" 当前没有可用标签页`)
     }
     const ownerWs = this.deps.bridge.getTabWorkspaceId(resolved)
-    if (ownerWs) {
-      this.deps.guard.assertSameWorkspace(workspaceId, ownerWs)
+    if (!ownerWs) {
+      throw new Error('无法验证目标标签页所属工作区，已拒绝访问')
     }
+    this.deps.guard.assertSameWorkspace(workspaceId, ownerWs)
     return resolved
   }
 
   private async handleHttp(req: IncomingMessage, res: ServerResponse): Promise<void> {
     try {
+      if (req.headers.origin) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Forbidden: browser Origin not allowed' }))
+        return
+      }
+      const hostHeader = (req.headers.host ?? '').trim().toLowerCase()
+      if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(hostHeader)) {
+        res.writeHead(403, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Forbidden: invalid Host header' }))
+        return
+      }
+
       const cfg = this.deps.getConfig()
+      if (!cfg.authToken || cfg.authToken.length < 8) {
+        res.writeHead(401, { 'Content-Type': 'application/json' })
+        res.end(JSON.stringify({ error: 'Unauthorized: invalid MCP configuration' }))
+        return
+      }
       const authHeader = req.headers.authorization ?? ''
-      if (authHeader !== `Bearer ${cfg.authToken}`) {
+      const expectedDigest = createHash('sha256').update(`Bearer ${cfg.authToken}`).digest()
+      const actualDigest = createHash('sha256').update(authHeader).digest()
+      if (!timingSafeEqual(expectedDigest, actualDigest)) {
         res.writeHead(401, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'Unauthorized: invalid MCP Bearer token' }))
         return
@@ -213,9 +234,18 @@ export class BrowserMcpServer {
         return
       }
 
+      const MAX_BODY_BYTES = 1024 * 1024
+      let totalBytes = 0
       const chunks: Buffer[] = []
       for await (const chunk of req) {
-        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+        totalBytes += buf.byteLength
+        if (totalBytes > MAX_BODY_BYTES) {
+          res.writeHead(413, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: 'Payload Too Large' }))
+          return
+        }
+        chunks.push(buf)
       }
 
       let parsed: unknown

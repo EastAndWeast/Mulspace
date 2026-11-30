@@ -34,24 +34,10 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
   async getAccessibilitySnapshot(tabId: TabId): Promise<PageSnapshotResult> {
     const wc = this.requireWebContents(tabId)
     const url = wc.getURL()
-    if (url.toLowerCase().startsWith('file:')) {
-      throw new Error('安全护栏拦截：禁止 AI / MCP 读取本地 file:// 文件内容')
+    if (!/^https?:\/\//i.test(url)) {
+      throw new Error('安全护栏拦截：仅允许 AI / MCP 读取 http/https 网页内容')
     }
     const title = wc.getTitle()
-
-    // Use CDP Accessibility tree when possible, plus interactive DOM ref annotation for click/type
-    let cdpHintCount = 0
-    try {
-      if (!wc.debugger.isAttached()) {
-        wc.debugger.attach('1.3')
-      }
-      const ax = (await wc.debugger.sendCommand('Accessibility.getFullAXTree', { depth: 4 })) as {
-        nodes?: unknown[]
-      }
-      cdpHintCount = ax.nodes?.length ?? 0
-    } catch {
-      // Fallback safely to DOM evaluation if debugger is already attached by DevTools
-    }
 
     const domResult = (await wc.executeJavaScript(`
       (() => {
@@ -65,7 +51,13 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
           el.setAttribute('data-wb-ref', ref);
           const role = el.getAttribute('role') || el.tagName.toLowerCase();
           const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().slice(0, 80);
-          elements.push({ ref, role, name, value: 'value' in el ? String(el.value || '').slice(0, 60) : undefined });
+          const isSecret = el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'password';
+          elements.push({
+            ref,
+            role,
+            name,
+            value: !isSecret && 'value' in el ? String(el.value || '').slice(0, 60) : undefined,
+          });
         });
         const textExcerpt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1800);
         return { elements, textExcerpt };
@@ -75,13 +67,16 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
     return {
       tabId,
       url,
-      title: cdpHintCount > 0 ? title : title,
+      title,
       elements: domResult?.elements ?? [],
       textExcerpt: domResult?.textExcerpt ?? '',
     }
   }
 
   async clickRef(tabId: TabId, ref: string): Promise<string> {
+    if (!/^wb_\d+$/.test(ref)) {
+      throw new Error('非法的元素引用 ID')
+    }
     const wc = this.requireWebContents(tabId)
     const escaped = JSON.stringify(ref)
     const ok = (await wc.executeJavaScript(`
@@ -97,6 +92,9 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
   }
 
   async typeRef(tabId: TabId, ref: string, text: string, submit = false): Promise<string> {
+    if (!/^wb_\d+$/.test(ref)) {
+      throw new Error('非法的元素引用 ID')
+    }
     const wc = this.requireWebContents(tabId)
     const escapedRef = JSON.stringify(ref)
     const escapedText = JSON.stringify(text)

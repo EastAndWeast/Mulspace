@@ -26,54 +26,83 @@ function detectPlatformFromUa(ua: string): string | null {
   return null
 }
 
-function findHeaderKey(headers: Record<string, string>, lowerName: string): string | undefined {
-  return Object.keys(headers).find((k) => k.toLowerCase() === lowerName)
+export interface PrecomputedClientHints {
+  isFirefox: boolean
+  secChUa?: string
+  secChUaFullVersionList?: string
+  secChUaPlatform?: string
 }
 
-export function applyClientHintHeaders(
-  requestHeaders: Record<string, string>,
-  effectiveUa: string,
-): Record<string, string> {
-  const next: Record<string, string> = { ...requestHeaders }
+export function precomputeClientHints(effectiveUa: string): PrecomputedClientHints {
   const isFirefox = /Firefox\/\d+/i.test(effectiveUa) && !/Chrome\/|Edg\//i.test(effectiveUa)
-
   if (isFirefox) {
-    for (const key of Object.keys(next)) {
-      if (key.toLowerCase().startsWith('sec-ch-ua')) {
-        delete next[key]
-      }
-    }
-    return next
+    return { isFirefox: true }
   }
 
   const chromeMatch = effectiveUa.match(/Chrome\/(\d+)/i)
   const edgeMatch = effectiveUa.match(/Edg\/(\d+)/i)
   const chromeMajor = chromeMatch?.[1]
 
+  let secChUa: string | undefined
+  let secChUaFullVersionList: string | undefined
   if (chromeMajor) {
     const brandName = edgeMatch ? 'Microsoft Edge' : 'Google Chrome'
     const brandMajor = edgeMatch?.[1] ?? chromeMajor
-    const secChUaKey = findHeaderKey(next, 'sec-ch-ua')
-    if (secChUaKey) {
-      next[secChUaKey] =
-        `"Chromium";v="${chromeMajor}", "${brandName}";v="${brandMajor}", "Not:A-Brand";v="24"`
+    secChUa = `"Chromium";v="${chromeMajor}", "${brandName}";v="${brandMajor}", "Not:A-Brand";v="24"`
+    secChUaFullVersionList = `"Chromium";v="${chromeMajor}.0.0.0", "${brandName}";v="${brandMajor}.0.0.0", "Not:A-Brand";v="24.0.0.0"`
+  }
+
+  return {
+    isFirefox: false,
+    secChUa,
+    secChUaFullVersionList,
+    secChUaPlatform: detectPlatformFromUa(effectiveUa) ?? undefined,
+  }
+}
+
+export function applyClientHintHeaders(
+  requestHeaders: Record<string, string>,
+  effectiveUaOrHints: string | PrecomputedClientHints,
+): Record<string, string> {
+  const hints =
+    typeof effectiveUaOrHints === 'string'
+      ? precomputeClientHints(effectiveUaOrHints)
+      : effectiveUaOrHints
+
+  let next: Record<string, string> | null = null
+  const ensureCopy = (): Record<string, string> => {
+    if (!next) next = { ...requestHeaders }
+    return next
+  }
+
+  for (const key in requestHeaders) {
+    if (!Object.prototype.hasOwnProperty.call(requestHeaders, key)) continue
+    const lower = key.toLowerCase()
+    if (!lower.startsWith('sec-ch-ua')) continue
+
+    if (hints.isFirefox) {
+      delete ensureCopy()[key]
+      continue
     }
-    const fullVerKey = findHeaderKey(next, 'sec-ch-ua-full-version-list')
-    if (fullVerKey) {
-      next[fullVerKey] =
-        `"Chromium";v="${chromeMajor}.0.0.0", "${brandName}";v="${brandMajor}.0.0.0", "Not:A-Brand";v="24.0.0.0"`
+
+    if (lower === 'sec-ch-ua' && hints.secChUa && requestHeaders[key] !== hints.secChUa) {
+      ensureCopy()[key] = hints.secChUa
+    } else if (
+      lower === 'sec-ch-ua-full-version-list' &&
+      hints.secChUaFullVersionList &&
+      requestHeaders[key] !== hints.secChUaFullVersionList
+    ) {
+      ensureCopy()[key] = hints.secChUaFullVersionList
+    } else if (
+      lower === 'sec-ch-ua-platform' &&
+      hints.secChUaPlatform &&
+      requestHeaders[key] !== hints.secChUaPlatform
+    ) {
+      ensureCopy()[key] = hints.secChUaPlatform
     }
   }
 
-  const platformValue = detectPlatformFromUa(effectiveUa)
-  if (platformValue) {
-    const platformKey = findHeaderKey(next, 'sec-ch-ua-platform')
-    if (platformKey) {
-      next[platformKey] = platformValue
-    }
-  }
-
-  return next
+  return next ?? requestHeaders
 }
 
 const AUTH_POPUP_HOSTS = new Set([
