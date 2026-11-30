@@ -30,7 +30,7 @@ import type { ImportProxySubscriptionInput, ProxyEngineStatus, ProxyNode, ProxyS
 import type { AppSettings } from './storage.js'
 import type { Tab, TabMemorySummary } from './tab.js'
 import type { ThemeManifest } from './theme.js'
-import type { UpdateState } from './update.js'
+import type { UpdateInstallResult, UpdateState } from './update.js'
 import type {
   CreateWorkspaceInput,
   TabId,
@@ -169,6 +169,9 @@ export const IPC_CHANNELS = {
   UPDATE_GET_STATE: 'wb:update:get-state',
   UPDATE_CHECK_NOW: 'wb:update:check-now',
   UPDATE_OPEN_DOWNLOAD: 'wb:update:open-download',
+  UPDATE_DOWNLOAD_NOW: 'wb:update:download-now',
+  UPDATE_CANCEL_DOWNLOAD: 'wb:update:cancel-download',
+  UPDATE_INSTALL_NOW: 'wb:update:install-now',
   // Multab (Website Workbench, Bookmarks & 6-Digit Sync)
   MULTAB_GET_STATE: 'wb:multab:get-state',
   MULTAB_UPDATED: 'wb:multab:updated',
@@ -294,6 +297,9 @@ export interface BrowserApi {
   getUpdateState(): Promise<UpdateState>
   checkForUpdates(): Promise<UpdateState>
   openUpdateDownload(): Promise<void>
+  downloadUpdateNow(): Promise<UpdateState>
+  cancelUpdateDownload(): Promise<UpdateState>
+  installDownloadedUpdate(): Promise<UpdateInstallResult>
   // Multab
   onToggleBookmark(listener: () => void): () => void
   getMultabState(): Promise<MultabState>

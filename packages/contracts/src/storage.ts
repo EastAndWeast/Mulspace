@@ -16,6 +16,7 @@ export interface AppSettings {
   maxLiveTabs: number
   proxyCoreBinaryPath?: string
   autoCheckUpdates: boolean
+  autoDownloadUpdates: boolean
   mcpHost: McpHostConfig
   llmProviders: LLMProviderConfig[]
   activeLlmProviderId?: string

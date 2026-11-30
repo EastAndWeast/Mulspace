@@ -3,6 +3,7 @@ import type { AppSettings, TabMemorySummary, ThemeManifest, ThemeMode, UpdateSta
 import { Button, Dialog } from '@wb/ui-kit'
 import { Check } from 'lucide-react'
 import { formatIpcError } from '../utils/format-error.js'
+import { describeUpdateStatus } from '../utils/update-status.js'
 
 export interface SettingsDialogProps {
   open: boolean
@@ -14,7 +15,7 @@ export interface SettingsDialogProps {
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>
   onSweepMemory: () => Promise<void>
   onCheckForUpdates: () => Promise<void>
-  onOpenUpdateDownload: () => Promise<void>
+  onOpenUpdateCenter: () => void
   onOpenExtensions: () => void
   onOpenChromeWebStore: () => void
 }
@@ -29,23 +30,14 @@ export function SettingsDialog({
   onUpdateSettings,
   onSweepMemory,
   onCheckForUpdates,
-  onOpenUpdateDownload,
+  onOpenUpdateCenter,
   onOpenExtensions,
   onOpenChromeWebStore,
 }: SettingsDialogProps) {
   const [themeJsonText, setThemeJsonText] = useState('')
   const [themeMsg, setThemeMsg] = useState<string | null>(null)
 
-  const updateSummary =
-    updateState.status === 'available'
-      ? `发现新版本 v${updateState.latestVersion}`
-      : updateState.status === 'up-to-date'
-        ? '已是最新版本'
-        : updateState.status === 'checking'
-          ? '正在检查…'
-          : updateState.status === 'error'
-            ? `检查失败：${updateState.error ?? '未知错误'}`
-            : '尚未检查'
+  const updateSummary = describeUpdateStatus(updateState)
 
   return (
     <Dialog
@@ -228,34 +220,46 @@ export function SettingsDialog({
                 : ''}
             </div>
           </div>
-          <Button
-            variant="tonal"
-            disabled={updateState.status === 'checking'}
-            onClick={() => void onCheckForUpdates()}
-          >
-            {updateState.status === 'checking' ? '检查中…' : '检查更新'}
-          </Button>
+          <div className="wb-dialog-actions">
+            {!updateState.managedByStore ? (
+              <Button
+                variant="tonal"
+                disabled={updateState.status === 'checking' || updateState.status === 'downloading'}
+                onClick={() => void onCheckForUpdates()}
+              >
+                {updateState.status === 'checking' ? '检查中…' : '检查更新'}
+              </Button>
+            ) : null}
+            <Button
+              variant="filled"
+              onClick={() => {
+                onClose()
+                onOpenUpdateCenter()
+              }}
+            >
+              {updateState.status === 'downloaded' ? '重启安装更新' : '打开更新中心'}
+            </Button>
+          </div>
         </div>
 
-        <label className="wb-check-row">
-          <input
-            type="checkbox"
-            checked={settings.autoCheckUpdates}
-            onChange={(e) => void onUpdateSettings({ autoCheckUpdates: e.target.checked })}
-          />
-          <span>启动时及后台自动检查更新</span>
-        </label>
-
-        {updateState.status === 'available' ? (
+        {!updateState.managedByStore ? (
           <>
-            {updateState.releaseNotes ? (
-              <pre className="wb-update-notes">{updateState.releaseNotes}</pre>
-            ) : null}
-            <Button variant="filled" onClick={() => void onOpenUpdateDownload()}>
-              {updateState.matchedAsset
-                ? `下载新版本 (${updateState.matchedAsset.name})`
-                : '前往 Releases 下载新版本'}
-            </Button>
+            <label className="wb-check-row">
+              <input
+                type="checkbox"
+                checked={settings.autoCheckUpdates}
+                onChange={(e) => void onUpdateSettings({ autoCheckUpdates: e.target.checked })}
+              />
+              <span>启动时及后台自动检查更新</span>
+            </label>
+            <label className="wb-check-row">
+              <input
+                type="checkbox"
+                checked={settings.autoDownloadUpdates}
+                onChange={(e) => void onUpdateSettings({ autoDownloadUpdates: e.target.checked })}
+              />
+              <span>发现新版本时在后台静默下载</span>
+            </label>
           </>
         ) : null}
       </div>

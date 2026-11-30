@@ -29,7 +29,7 @@ import { Button, IconButton, ThemeProvider } from '@wb/ui-kit'
 import {
   ArrowLeft,
   ArrowRight,
-  ArrowUpRight,
+  ArrowUpCircle,
   Bot,
   Camera,
   Code2,
@@ -63,6 +63,7 @@ import type { MultabItemDraft } from './components/MultabItemDialog.js'
 import { NewTabPage } from './components/NewTabPage.js'
 import { WorkspaceGlyph } from './components/WorkspaceGlyph.js'
 import { formatRecDuration } from './utils/format-duration.js'
+import { describeUpdateStatus, hasUpdateIndicator } from './utils/update-status.js'
 import brandIcon from '../../../build/icon.svg'
 
 const A2UISurface = lazy(() =>
@@ -105,6 +106,9 @@ const SettingsDialog = lazy(() =>
 )
 const TranslateDialog = lazy(() =>
   import('./components/TranslateDialog.js').then((m) => ({ default: m.TranslateDialog })),
+)
+const UpdateDialog = lazy(() =>
+  import('./components/UpdateDialog.js').then((m) => ({ default: m.UpdateDialog })),
 )
 const WorkspaceEditorDialog = lazy(() =>
   import('./components/WorkspaceEditorDialog.js').then((m) => ({
@@ -167,6 +171,7 @@ export function App() {
   const [wsDialogOpen, setWsDialogOpen] = useState(false)
   const [editingWorkspace, setEditingWorkspace] = useState<Workspace | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
+  const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false)
   const [securityDialogOpen, setSecurityDialogOpen] = useState(false)
   const [extDialogOpen, setExtDialogOpen] = useState(false)
@@ -750,6 +755,7 @@ export function App() {
   const anyModalOpen =
     wsDialogOpen ||
     settingsOpen ||
+    updateDialogOpen ||
     proxyDialogOpen ||
     securityDialogOpen ||
     extDialogOpen ||
@@ -1029,6 +1035,24 @@ export function App() {
             >
               <SlidersHorizontal size={16} />
             </IconButton>
+            <IconButton
+              className="wb-rail__update-btn"
+              title={`软件更新：${describeUpdateStatus(snapshot.updateState)}`}
+              active={updateDialogOpen}
+              onClick={() => setUpdateDialogOpen(true)}
+            >
+              <ArrowUpCircle size={16} />
+              {hasUpdateIndicator(snapshot.updateState) ? (
+                <span
+                  className={`wb-rail__update-dot ${
+                    snapshot.updateState.status === 'downloaded'
+                      ? 'wb-rail__update-dot--ready'
+                      : ''
+                  }`}
+                  aria-hidden="true"
+                />
+              ) : null}
+            </IconButton>
             <IconButton title="浏览器设置" onClick={() => setSettingsOpen(true)}>
               <Settings size={16} />
             </IconButton>
@@ -1298,18 +1322,6 @@ export function App() {
                 <Network size={13} strokeWidth={1.75} aria-hidden="true" />
                 <span>{proxyLabel}</span>
               </button>
-
-              {snapshot.updateState.status === 'available' ? (
-                <button
-                  type="button"
-                  className="wb-toolbar-update"
-                  title="查看新版本更新"
-                  onClick={() => setSettingsOpen(true)}
-                >
-                  <span>v{snapshot.updateState.latestVersion}</span>
-                  <ArrowUpRight size={12} strokeWidth={1.9} aria-hidden="true" />
-                </button>
-              ) : null}
 
               {activeWorkspaceExtensions.slice(0, 3).map((ext) => (
                 <IconButton
@@ -1709,9 +1721,7 @@ export function App() {
             onCheckForUpdates={async () => {
               await window.browserApi.checkForUpdates()
             }}
-            onOpenUpdateDownload={async () => {
-              await window.browserApi.openUpdateDownload()
-            }}
+            onOpenUpdateCenter={() => setUpdateDialogOpen(true)}
             onOpenExtensions={() => setExtDialogOpen(true)}
             onOpenChromeWebStore={() =>
               void window.browserApi.createTab(
@@ -1720,6 +1730,32 @@ export function App() {
                 true,
               )
             }
+          />
+        ) : null}
+
+        {updateDialogOpen ? (
+          <UpdateDialog
+            open={updateDialogOpen}
+            updateState={snapshot.updateState}
+            settings={snapshot.settings}
+            onClose={() => setUpdateDialogOpen(false)}
+            onUpdateSettings={async (patch) => {
+              await window.browserApi.updateSettings(patch)
+            }}
+            onCheckForUpdates={async () => {
+              await window.browserApi.checkForUpdates()
+            }}
+            onDownloadNow={async () => {
+              await window.browserApi.downloadUpdateNow()
+            }}
+            onCancelDownload={async () => {
+              await window.browserApi.cancelUpdateDownload()
+            }}
+            onInstallNow={async () => window.browserApi.installDownloadedUpdate()}
+            onOpenExternalDownload={async () => {
+              await window.browserApi.openUpdateDownload()
+            }}
+            onToast={showChromeToast}
           />
         ) : null}
 

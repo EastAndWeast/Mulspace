@@ -27,6 +27,7 @@ export function createDefaultAppSettings(): AppSettings {
     discardAfterMs: 20 * 60 * 1000,
     maxLiveTabs: 16,
     autoCheckUpdates: true,
+    autoDownloadUpdates: true,
     mcpHost: {
       enabled: true,
       port: 19789,

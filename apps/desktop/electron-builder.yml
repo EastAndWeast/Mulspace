@@ -47,8 +47,9 @@ win:
 nsis:
   oneClick: false
   perMachine: false
-  allowToChangeInstallationDirectory: true
-  createDesktopShortcut: true
+  allowToChangeInstallationDirectory: false
+  shortcutName: Mulspace
+  createDesktopShortcut: always
   createStartMenuShortcut: true
 appx:
   applicationId: Mulspace

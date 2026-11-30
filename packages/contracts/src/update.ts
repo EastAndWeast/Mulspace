@@ -1,4 +1,12 @@
-export type UpdateStatusKind = 'idle' | 'checking' | 'available' | 'up-to-date' | 'error'
+export type UpdateStatusKind =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'up-to-date'
+  | 'error'
 
 export interface UpdateAsset {
   name: string
@@ -18,4 +26,16 @@ export interface UpdateState {
   checkedAt?: number
   error?: string
   repoSlug: string
+  downloadProgress?: number
+  downloadedBytes?: number
+  totalBytes?: number
+  downloadedFilePath?: string | null
+  downloadedVersion?: string | null
+  managedByStore?: boolean
+}
+
+export interface UpdateInstallResult {
+  ok: boolean
+  mode: 'silent-relaunch' | 'opened-installer' | 'revealed'
+  message?: string
 }

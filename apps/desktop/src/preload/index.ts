@@ -176,6 +176,9 @@ const api: BrowserApi = {
   getUpdateState: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_GET_STATE),
   checkForUpdates: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_CHECK_NOW),
   openUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_OPEN_DOWNLOAD),
+  downloadUpdateNow: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_DOWNLOAD_NOW),
+  cancelUpdateDownload: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_CANCEL_DOWNLOAD),
+  installDownloadedUpdate: () => ipcRenderer.invoke(IPC_CHANNELS.UPDATE_INSTALL_NOW),
   // Multab
   onToggleBookmark: (listener) => {
     const wrapped = (): void => listener()

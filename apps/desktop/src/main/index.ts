@@ -38,6 +38,7 @@ import { MultabService } from './multab/multab-service.js'
 import { PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
+import { installDownloadedUpdate } from './update-installer.js'
 import { isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
 import { BrowserWindowManager, normalizeNavigationInput } from './window-manager.js'
@@ -143,11 +144,17 @@ async function bootstrap(): Promise<void> {
     bridge: cdpBridge,
   })
 
+  const updateDownloadDir = join(app.getPath('userData'), 'updates')
+  const isStoreManaged = Boolean((process as NodeJS.Process & { windowsStore?: boolean }).windowsStore)
   const updateService = new UpdateService({
     currentVersion: app.getVersion() || '0.1.0',
     repoSlug: 'EastAndWeast/Mulspace',
     getAutoCheckEnabled: () => currentSettings.autoCheckUpdates,
+    getAutoDownloadEnabled: () => currentSettings.autoDownloadUpdates,
     disableScheduler: isSmokeTest,
+    downloadDir: updateDownloadDir,
+    isStoreManaged,
+    isAllowedDownloadUrl: isSafeExternalReleaseUrl,
   })
   const multabService = new MultabService(storage)
 
@@ -250,6 +257,7 @@ async function bootstrap(): Promise<void> {
     extensionService,
     agentService,
     updateService,
+    updateDownloadDir,
     windowManager,
   })
 
@@ -309,6 +317,7 @@ function registerIpcHandlers(deps: {
   extensionService: ExtensionService
   agentService: AgentService
   updateService: UpdateService
+  updateDownloadDir: string
   windowManager: BrowserWindowManager
 }): void {
   const {
@@ -321,6 +330,7 @@ function registerIpcHandlers(deps: {
     extensionService,
     agentService,
     updateService,
+    updateDownloadDir,
     windowManager,
   } = deps
 
@@ -509,6 +519,9 @@ function registerIpcHandlers(deps: {
     currentSettings = { ...currentSettings, ...patch }
     await storage.saveSettings(currentSettings)
     kernel.events.emit('settings:updated', { settings: currentSettings })
+    if (patch.autoDownloadUpdates === true && updateService.getState().status === 'available') {
+      void updateService.downloadUpdate()
+    }
     return currentSettings
   })
 
@@ -790,6 +803,27 @@ function registerIpcHandlers(deps: {
   // Phase 5: Auto-Update
   safeIpcHandle(IPC_CHANNELS.UPDATE_GET_STATE, () => updateService.getState())
   safeIpcHandle(IPC_CHANNELS.UPDATE_CHECK_NOW, () => updateService.checkForUpdates())
+  safeIpcHandle(IPC_CHANNELS.UPDATE_DOWNLOAD_NOW, () => updateService.downloadUpdate())
+  safeIpcHandle(IPC_CHANNELS.UPDATE_CANCEL_DOWNLOAD, () => updateService.cancelDownload())
+  safeIpcHandle(IPC_CHANNELS.UPDATE_INSTALL_NOW, async () => {
+    const st = updateService.getState()
+    if (!st.downloadedFilePath) {
+      throw new Error('尚未下载完成可用的更新包')
+    }
+    updateService.markInstalling()
+    try {
+      return await installDownloadedUpdate({
+        filePath: st.downloadedFilePath,
+        updatesDir: updateDownloadDir,
+        isPackaged: app.isPackaged,
+        execPath: process.execPath,
+        requestQuit: () => app.quit(),
+      })
+    } catch (err) {
+      await updateService.checkForUpdates().catch(() => undefined)
+      throw err
+    }
+  })
   safeIpcHandle(IPC_CHANNELS.UPDATE_OPEN_DOWNLOAD, async () => {
     const st = updateService.getState()
     const targetUrl =
