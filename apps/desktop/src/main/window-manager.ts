@@ -31,6 +31,7 @@ import {
   clipboard,
   dialog,
   session,
+  shell,
   type WebContents,
 } from 'electron'
 import { randomUUID } from 'node:crypto'
@@ -42,6 +43,7 @@ import {
   buildReloadMenuTemplate,
   buildTabContextMenuTemplate,
 } from './context-menu.js'
+import { DownloadManager } from './download-manager.js'
 import { buildLoadErrorHtml } from './error-page.js'
 import {
   buildApplyTranslationsScript,
@@ -139,12 +141,50 @@ export class BrowserWindowManager
   private extensionService?: ExtensionService
   private agentService?: AgentService
   private updateService?: UpdateService
+  private readonly downloadManager: DownloadManager
 
   constructor(
     private readonly kernel: BrowserKernel,
     private readonly workspaceService: WorkspaceService,
     private readonly getSettings: () => AppSettings,
-  ) {}
+  ) {
+    this.downloadManager = new DownloadManager({
+      getDownloadsDir: () => app.getPath('downloads'),
+      onChange: (records) => {
+        for (const win of this.windows.values()) {
+          if (!win.chromeView.webContents.isDestroyed()) {
+            win.chromeView.webContents.send(IPC_CHANNELS.DOWNLOAD_UPDATED, records)
+          }
+        }
+      },
+      openPath: (filePath) => shell.openPath(filePath),
+      showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+      triggerRetryUrl: (workspaceId, url) => {
+        const win = this.getFocusedManagedWindow()
+        const targetTabId = win?.attachedTabId
+        const view = targetTabId ? this.tabViews.get(targetTabId) : undefined
+        if (view && !view.webContents.isDestroyed()) {
+          view.webContents.downloadURL(url)
+          return
+        }
+        for (const [tId, wsId] of this.tabIdToWorkspaceId.entries()) {
+          if (wsId !== workspaceId) continue
+          const v = this.tabViews.get(tId)
+          if (v && !v.webContents.isDestroyed()) {
+            v.webContents.downloadURL(url)
+            return
+          }
+        }
+        if (win && !win.chromeView.webContents.isDestroyed()) {
+          win.chromeView.webContents.downloadURL(url)
+        }
+      },
+    })
+  }
+
+  getDownloadManager(): DownloadManager {
+    return this.downloadManager
+  }
 
   attachServices(deps: {
     tabLifecycle: TabLifecycleManager
@@ -956,6 +996,10 @@ export class BrowserWindowManager
   ): void {
     if (this.configuredSessionPartitions.has(partition)) return
     this.configuredSessionPartitions.add(partition)
+
+    ses.on('will-download', (_event, item) => {
+      this.downloadManager.attachDownload(workspaceId, item)
+    })
 
     ses.setCertificateVerifyProc((request, callback) => {
       const allowed = this.allowedInsecureCertHosts.get(workspaceId)

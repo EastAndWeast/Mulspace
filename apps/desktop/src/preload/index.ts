@@ -5,6 +5,7 @@ import {
   type BrowserApi,
   type BrowserWindowSnapshot,
   type CreateWorkspaceInput,
+  type DownloadRecord,
   type ImportProxySubscriptionInput,
   type McpHostConfig,
   type McpServerConfig,
@@ -211,6 +212,30 @@ const api: BrowserApi = {
   importMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_JSON_FILE),
   exportMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_EXPORT_JSON_FILE),
   fetchMultabSiteMeta: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_FETCH_SITE_META, url),
+  // Downloads Manager
+  listDownloads: () => ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_LIST),
+  onDownloadsUpdated: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, records: DownloadRecord[]): void => {
+      listener(records)
+    }
+    ipcRenderer.on(IPC_CHANNELS.DOWNLOAD_UPDATED, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.DOWNLOAD_UPDATED, wrapped)
+  },
+  pauseDownload: (downloadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_PAUSE, downloadId),
+  resumeDownload: (downloadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_RESUME, downloadId),
+  cancelDownload: (downloadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_CANCEL, downloadId),
+  retryDownload: (downloadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_RETRY, downloadId),
+  openDownloadFile: (downloadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_OPEN_FILE, downloadId),
+  showDownloadInFolder: (downloadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_SHOW_IN_FOLDER, downloadId),
+  removeDownloadRecord: (downloadId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_REMOVE, downloadId),
+  clearCompletedDownloads: () => ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_CLEAR_COMPLETED),
 }
 
 contextBridge.exposeInMainWorld('browserApi', api)

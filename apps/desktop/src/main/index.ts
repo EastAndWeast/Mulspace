@@ -629,6 +629,32 @@ function registerIpcHandlers(deps: {
     return windowManager.getTabSelectionText(tabId)
   })
 
+  // Downloads Manager
+  const downloadManager = windowManager.getDownloadManager()
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_LIST, () => downloadManager.list())
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_PAUSE, (_e, downloadId: string) => {
+    downloadManager.pause(downloadId)
+  })
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_RESUME, (_e, downloadId: string) => {
+    downloadManager.resume(downloadId)
+  })
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_CANCEL, (_e, downloadId: string) => {
+    downloadManager.cancel(downloadId)
+  })
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_RETRY, (_e, downloadId: string) => {
+    downloadManager.retry(downloadId)
+  })
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_OPEN_FILE, (_e, downloadId: string) =>
+    downloadManager.openFile(downloadId),
+  )
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_SHOW_IN_FOLDER, (_e, downloadId: string) => {
+    downloadManager.showInFolder(downloadId)
+  })
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_REMOVE, (_e, downloadId: string) =>
+    downloadManager.remove(downloadId),
+  )
+  ipcMain.handle(IPC_CHANNELS.DOWNLOAD_CLEAR_COMPLETED, () => downloadManager.clearCompleted())
+
   // Phase 5: Custom Themes
   ipcMain.handle(IPC_CHANNELS.THEME_IMPORT_JSON, async (_e, jsonStr: string) => {
     const imported = defaultThemeRegistry.importFromJson(jsonStr)

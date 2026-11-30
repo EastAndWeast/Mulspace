@@ -8,6 +8,7 @@ import type {
   SkillDefinition,
 } from './ai.js'
 import type { InstalledExtension } from './extension.js'
+import type { DownloadRecord } from './download.js'
 import type {
   MultabImportResult,
   MultabPrefsPatch,
@@ -178,6 +179,17 @@ export const IPC_CHANNELS = {
   MULTAB_IMPORT_JSON_FILE: 'wb:multab:import-json-file',
   MULTAB_EXPORT_JSON_FILE: 'wb:multab:export-json-file',
   MULTAB_FETCH_SITE_META: 'wb:multab:fetch-site-meta',
+  // Downloads Manager
+  DOWNLOAD_LIST: 'wb:download:list',
+  DOWNLOAD_UPDATED: 'wb:download:updated',
+  DOWNLOAD_PAUSE: 'wb:download:pause',
+  DOWNLOAD_RESUME: 'wb:download:resume',
+  DOWNLOAD_CANCEL: 'wb:download:cancel',
+  DOWNLOAD_RETRY: 'wb:download:retry',
+  DOWNLOAD_OPEN_FILE: 'wb:download:open-file',
+  DOWNLOAD_SHOW_IN_FOLDER: 'wb:download:show-in-folder',
+  DOWNLOAD_REMOVE: 'wb:download:remove',
+  DOWNLOAD_CLEAR_COMPLETED: 'wb:download:clear-completed',
 } as const
 
 export interface BrowserApi {
@@ -280,4 +292,15 @@ export interface BrowserApi {
   importMultabJson(): Promise<MultabImportResult | null>
   exportMultabJson(): Promise<boolean>
   fetchMultabSiteMeta(url: string): Promise<MultabSiteMetadata>
+  // Downloads Manager
+  listDownloads(): Promise<DownloadRecord[]>
+  onDownloadsUpdated(listener: (downloads: DownloadRecord[]) => void): () => void
+  pauseDownload(downloadId: string): Promise<void>
+  resumeDownload(downloadId: string): Promise<void>
+  cancelDownload(downloadId: string): Promise<void>
+  retryDownload(downloadId: string): Promise<void>
+  openDownloadFile(downloadId: string): Promise<string>
+  showDownloadInFolder(downloadId: string): Promise<void>
+  removeDownloadRecord(downloadId: string): Promise<DownloadRecord[]>
+  clearCompletedDownloads(): Promise<DownloadRecord[]>
 }

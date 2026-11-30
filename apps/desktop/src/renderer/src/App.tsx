@@ -13,6 +13,7 @@ import { NEW_TAB_URL } from '@wb/contracts'
 import type {
   AgentMessage,
   BrowserWindowSnapshot,
+  DownloadRecord,
   MultabItem,
   MultabPrefsPatch,
   MultabSearchEngineId,
@@ -32,6 +33,7 @@ import {
   Camera,
   Code2,
   Compass,
+  Download,
   ExternalLink,
   Globe,
   Languages,
@@ -70,6 +72,9 @@ const A2UISurface = lazy(() =>
 )
 const AiHubDialog = lazy(() =>
   import('./components/AiHubDialog.js').then((m) => ({ default: m.AiHubDialog })),
+)
+const DownloadsDialog = lazy(() =>
+  import('./components/DownloadsDialog.js').then((m) => ({ default: m.DownloadsDialog })),
 )
 const ExtensionsDialog = lazy(() =>
   import('./components/ExtensionsDialog.js').then((m) => ({ default: m.ExtensionsDialog })),
@@ -163,6 +168,9 @@ export function App() {
   const [cropImageDataUrl, setCropImageDataUrl] = useState<string | null>(null)
   const [translateDialogOpen, setTranslateDialogOpen] = useState(false)
   const [translatedTabIds, setTranslatedTabIds] = useState<Record<string, boolean>>({})
+  const [downloads, setDownloads] = useState<DownloadRecord[]>([])
+  const [downloadsOpen, setDownloadsOpen] = useState(false)
+  const [hasUnseenDownloadDone, setHasUnseenDownloadDone] = useState(false)
   const [chromeToast, setChromeToast] = useState<string | null>(null)
   const [recording, setRecording] = useState(false)
   const [recordingSeconds, setRecordingSeconds] = useState(0)
@@ -191,6 +199,13 @@ export function App() {
   const micStreamRef = useRef<MediaStream | null>(null)
   const recordChunksRef = useRef<Blob[]>([])
   const recordTimerRef = useRef<number | null>(null)
+  const seenDownloadIdsRef = useRef<Set<string>>(new Set())
+  const completedDownloadIdsRef = useRef<Set<string>>(new Set())
+  const downloadsOpenRef = useRef(false)
+
+  useEffect(() => {
+    downloadsOpenRef.current = downloadsOpen
+  }, [downloadsOpen])
 
   useLayoutEffect(() => {
     renderEpochRef.current += 1
@@ -199,11 +214,39 @@ export function App() {
   useEffect(() => {
     void window.browserApi.getState().then(setSnapshot)
     void window.browserApi.getMultabState().then(setMultabState)
+    void window.browserApi.listDownloads().then((initialDownloads) => {
+      for (const item of initialDownloads) {
+        seenDownloadIdsRef.current.add(item.id)
+        if (item.status === 'completed') {
+          completedDownloadIdsRef.current.add(item.id)
+        }
+      }
+      setDownloads(initialDownloads)
+    })
     const offSnapshot = window.browserApi.onStateUpdated(setSnapshot)
     const offMultab = window.browserApi.onMultabUpdated(setMultabState)
+    const offDownloads = window.browserApi.onDownloadsUpdated((nextDownloads) => {
+      for (const item of nextDownloads) {
+        if (!seenDownloadIdsRef.current.has(item.id)) {
+          seenDownloadIdsRef.current.add(item.id)
+          if (item.status === 'progressing') {
+            showChromeToast(`开始下载：${item.fileName}`)
+          }
+        }
+        if (item.status === 'completed' && !completedDownloadIdsRef.current.has(item.id)) {
+          completedDownloadIdsRef.current.add(item.id)
+          if (!downloadsOpenRef.current) {
+            setHasUnseenDownloadDone(true)
+          }
+          showChromeToast(`下载完成：${item.fileName}`)
+        }
+      }
+      setDownloads(nextDownloads)
+    })
     return () => {
       offSnapshot()
       offMultab()
+      offDownloads()
     }
   }, [])
 
@@ -611,8 +654,22 @@ export function App() {
     captureDialogOpen ||
     Boolean(cropImageDataUrl) ||
     translateDialogOpen ||
+    downloadsOpen ||
     multabItemDialogOpen ||
     multabSyncOpen
+
+  const activeDownloads = useMemo(
+    () => downloads.filter((d) => d.status === 'progressing' || d.status === 'paused'),
+    [downloads],
+  )
+
+  const aggregateDownloadPct = useMemo(() => {
+    const knownTotal = activeDownloads.filter((d) => d.totalBytes > 0)
+    if (knownTotal.length === 0) return null
+    const received = knownTotal.reduce((acc, d) => acc + d.receivedBytes, 0)
+    const total = knownTotal.reduce((acc, d) => acc + d.totalBytes, 0)
+    return total > 0 ? Math.min(100, Math.round((received / total) * 100)) : null
+  }, [activeDownloads])
   useEffect(() => {
     void window.browserApi.setOverlayOpen(anyModalOpen)
   }, [anyModalOpen])
@@ -1052,6 +1109,51 @@ export function App() {
               >
                 <Languages size={15} />
               </IconButton>
+
+              {activeDownloads.length > 0 ? (
+                <button
+                  type="button"
+                  className="wb-dl-pill"
+                  title={`下载进度管理（${activeDownloads.length} 个任务进行中）`}
+                  onClick={() => {
+                    setHasUnseenDownloadDone(false)
+                    setDownloadsOpen(true)
+                  }}
+                >
+                  <svg className="wb-dl-ring" viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+                    <circle className="wb-dl-ring__track" cx="10" cy="10" r="7" />
+                    <circle
+                      className={`wb-dl-ring__fill ${aggregateDownloadPct === null ? 'wb-dl-ring__fill--spin' : ''}`}
+                      cx="10"
+                      cy="10"
+                      r="7"
+                      strokeDasharray={43.98}
+                      strokeDashoffset={
+                        aggregateDownloadPct === null
+                          ? 28
+                          : 43.98 * (1 - aggregateDownloadPct / 100)
+                      }
+                    />
+                  </svg>
+                  <span>
+                    {aggregateDownloadPct !== null ? `${aggregateDownloadPct}%` : '下载中'}
+                    {activeDownloads.length > 1 ? ` · ${activeDownloads.length}` : ''}
+                  </span>
+                </button>
+              ) : (
+                <IconButton
+                  className="wb-dl-trigger"
+                  title="下载进度管理"
+                  active={downloadsOpen}
+                  onClick={() => {
+                    setHasUnseenDownloadDone(false)
+                    setDownloadsOpen(true)
+                  }}
+                >
+                  <Download size={15} />
+                  {hasUnseenDownloadDone ? <span className="wb-dl-dot" aria-hidden="true" /> : null}
+                </IconButton>
+              )}
             </div>
 
             <div className="wb-toolbar__meta">
@@ -1477,6 +1579,40 @@ export function App() {
             open={multabSyncOpen}
             multabState={multabState}
             onClose={() => setMultabSyncOpen(false)}
+          />
+        ) : null}
+
+        {downloadsOpen ? (
+          <DownloadsDialog
+            open={downloadsOpen}
+            downloads={downloads}
+            workspaces={snapshot.workspaces}
+            onClose={() => setDownloadsOpen(false)}
+            onPause={async (id) => {
+              await window.browserApi.pauseDownload(id)
+            }}
+            onResume={async (id) => {
+              await window.browserApi.resumeDownload(id)
+            }}
+            onCancel={async (id) => {
+              await window.browserApi.cancelDownload(id)
+            }}
+            onRetry={async (id) => {
+              await window.browserApi.retryDownload(id)
+            }}
+            onOpenFile={async (id) => {
+              const errMsg = await window.browserApi.openDownloadFile(id)
+              if (errMsg) showChromeToast(`无法打开文件：${errMsg}`)
+            }}
+            onShowInFolder={async (id) => {
+              await window.browserApi.showDownloadInFolder(id)
+            }}
+            onRemove={async (id) => {
+              await window.browserApi.removeDownloadRecord(id)
+            }}
+            onClearCompleted={async () => {
+              await window.browserApi.clearCompletedDownloads()
+            }}
           />
         ) : null}
       </Suspense>

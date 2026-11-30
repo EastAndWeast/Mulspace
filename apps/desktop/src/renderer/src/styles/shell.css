@@ -1360,6 +1360,210 @@
   pointer-events: none;
 }
 
+/* ---- 1-to-Many Download Progress Manager ---- */
+
+.wb-dl-trigger {
+  position: relative;
+}
+
+.wb-dl-dot {
+  position: absolute;
+  top: 5px;
+  right: 5px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--wb-sys-color-primary);
+}
+
+.wb-dl-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid color-mix(in srgb, var(--wb-sys-color-primary) 40%, transparent);
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--wb-sys-color-primary) 12%, transparent);
+  color: var(--wb-sys-color-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.wb-dl-pill:hover {
+  background: color-mix(in srgb, var(--wb-sys-color-primary) 18%, transparent);
+}
+
+.wb-dl-ring {
+  flex: none;
+  transform: rotate(-90deg);
+}
+
+.wb-dl-ring__track {
+  fill: none;
+  stroke: color-mix(in srgb, var(--wb-sys-color-primary) 24%, transparent);
+  stroke-width: 2.3;
+}
+
+.wb-dl-ring__fill {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.3;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 180ms ease;
+}
+
+.wb-dl-ring__fill--spin {
+  transform-origin: center;
+  animation: wb-spin 950ms linear infinite;
+}
+
+.wb-dialog-backdrop--wide .wb-dialog {
+  width: min(460px, calc(100vw - 40px));
+}
+
+.wb-dl-tabs {
+  display: inline-flex;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  border: 1px solid var(--wb-sys-color-outline-variant);
+  background: var(--wb-chrome-well);
+}
+
+.wb-dl-tab {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wb-sys-color-on-surface-variant);
+  font-size: 11.5px;
+  font-weight: 520;
+  cursor: pointer;
+}
+
+.wb-dl-tab--active {
+  background: var(--wb-chrome-active);
+  color: var(--wb-sys-color-on-surface);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 8%);
+}
+
+.wb-dl-empty {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 28px 16px;
+  border-radius: 10px;
+  border: 1px dashed var(--wb-sys-color-outline-variant);
+  color: var(--wb-sys-color-on-surface-variant);
+  text-align: center;
+  font-size: 12px;
+}
+
+.wb-dl-empty strong {
+  color: var(--wb-sys-color-on-surface);
+  font-size: 13px;
+}
+
+.wb-dl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.wb-dl-item {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  border: 1px solid var(--wb-sys-color-outline-variant);
+  background: var(--wb-chrome-well);
+}
+
+[data-theme-scheme='dark'] .wb-dl-item {
+  background: var(--wb-sys-color-surface-container);
+}
+
+.wb-dl-item__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wb-dl-item__title-wrap {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.wb-dl-item__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--wb-sys-color-on-surface);
+}
+
+.wb-dl-item__badges,
+.wb-dl-item__actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.wb-dl-bar {
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--wb-sys-color-on-surface) 10%, transparent);
+  overflow: hidden;
+}
+
+.wb-dl-bar__fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--wb-sys-color-primary);
+  transition: width 180ms ease;
+}
+
+.wb-dl-bar__fill--paused {
+  background: #d97706;
+}
+
+.wb-dl-bar__fill--indeterminate {
+  width: 38%;
+  animation: wb-dl-indet 1.2s ease-in-out infinite;
+}
+
+@keyframes wb-dl-indet {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.wb-dl-item__meta {
+  font-size: 11px;
+  color: var(--wb-sys-color-on-surface-variant);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* ---- Narrow Desktop Window (< 1020px) ---- */
 
 @media (max-width: 1020px) {
