@@ -51,6 +51,7 @@ jobs:
             artifact_glob: |
               apps/desktop/release/*.exe
               apps/desktop/release/*.zip
+              apps/desktop/release/*.appx
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository

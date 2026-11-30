@@ -41,12 +41,25 @@ win:
     - target: zip
       arch:
         - x64
+    - target: appx
+      arch:
+        - x64
 nsis:
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
+appx:
+  applicationId: Mulspace
+  identityName: NewBeginning.Mulspace
+  publisher: "CN=A663C016-D2B2-41B6-9E49-340B98AFDACE"
+  publisherDisplayName: New Beginning
+  displayName: Mulspace
+  backgroundColor: "#141926"
+  languages:
+    - zh-CN
+    - en-US
 linux:
   icon: build/icon.png
   category: Network
