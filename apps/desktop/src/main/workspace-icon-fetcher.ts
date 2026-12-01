@@ -1,9 +1,9 @@
 import type { WorkspaceId } from '@wb/contracts'
 
-export const MAX_FAVICON_DATA_URL_BYTES = 12 * 1024
-export const MAX_FAVICON_DATA_URL_CHARS = 16_384
+export const MAX_FAVICON_DATA_URL_BYTES = 96 * 1024
+export const MAX_FAVICON_DATA_URL_CHARS = 131_072
 export const MAX_WALLPAPER_DATA_URL_BYTES = 3 * 1024 * 1024
-const DEFAULT_ICON_TIMEOUT_MS = 5000
+const DEFAULT_ICON_TIMEOUT_MS = 8000
 const ICON_CACHE_TTL_MS = 30 * 60 * 1000
 const MAX_ICON_CACHE_ENTRIES = 256
 

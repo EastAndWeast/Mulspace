@@ -14,8 +14,8 @@ import {
 } from '@wb/contracts'
 
 export const PAIRING_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-export const PAIRING_CODE_LENGTH = 20
-export const SLOT_ID_BYTES = 16
+export const PAIRING_CODE_LENGTH = 12
+export const SLOT_ID_BYTES = 32
 
 /**
  * Memory-hard KDF parameters aligned with OWASP interactive scrypt baseline (N=2^15, r=8, p=1)
@@ -74,7 +74,7 @@ export function formatPairingCode(raw: string): string {
 export function assertValidPairingCode(raw: string): string {
   const normalized = normalizePairingCode(raw)
   if (normalized.length !== PAIRING_CODE_LENGTH) {
-    throw new Error('请输入有效的 20 位 Base32 配对码')
+    throw new Error('请输入有效的 12 位配对码（格式：XXXX-XXXX-XXXX）')
   }
   for (let i = 0; i < normalized.length; i++) {
     if (!PAIRING_CODE_ALPHABET.includes(normalized[i]!)) {
@@ -94,31 +94,44 @@ export function generatePairingCode(): string {
   return formatPairingCode(raw)
 }
 
+export function deriveSyncSlotId(code: string): string {
+  const normalized = assertValidPairingCode(code)
+  return scryptSync(
+    normalized,
+    Buffer.from('mulspace-sync-slot-v2', 'utf8'),
+    SLOT_ID_BYTES,
+    {
+      ...SCRYPT_PARAMS,
+      maxmem: SCRYPT_MAXMEM_BYTES,
+    },
+  ).toString('hex')
+}
+
 export function generateSyncSlotId(): string {
   return randomBytes(SLOT_ID_BYTES).toString('hex')
 }
 
 export function assertValidSlotId(raw: string): string {
   const clean = raw.trim().toLowerCase()
-  if (!/^[a-f0-9]{32}$/.test(clean)) {
+  if (!/^[a-f0-9]{32,64}$/.test(clean)) {
     throw new Error('配对槽位 ID 格式无效，请重新生成配对口令')
   }
   return clean
 }
 
-export function formatPairingToken(slotId: string, code: string): string {
-  return `${assertValidSlotId(slotId)}.${formatPairingCode(code)}`
+export function formatPairingToken(_slotId: string, code: string): string {
+  return formatPairingCode(code)
 }
 
 export function parsePairingToken(raw: string): { slotId: string; code: string } {
   const trimmed = raw.trim()
-  const match = /^([a-fA-F0-9]{32})\s*[.:,\s]+\s*([a-zA-Z0-9\-\s]{20,})$/.exec(trimmed)
-  if (!match) {
-    throw new Error('请输入完整的配对口令（可从另一台设备直接点击“复制配对口令”）')
+  if (!trimmed) {
+    throw new Error('请输入完整的 12 位配对码（例如 XXXX-XXXX-XXXX）')
   }
+  const code = assertValidPairingCode(trimmed)
   return {
-    slotId: assertValidSlotId(match[1]!),
-    code: assertValidPairingCode(match[2]!),
+    slotId: deriveSyncSlotId(code),
+    code,
   }
 }
 

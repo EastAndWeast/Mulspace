@@ -22,9 +22,9 @@ function formatCountdown(expiresAt: number, now: number): string {
   return `${mm}:${ss}`
 }
 
-function hasCompletePairingToken(raw: string): boolean {
-  const trimmed = raw.trim()
-  return /^[a-fA-F0-9]{32}\s*[.:,\s]+\s*[a-zA-Z0-9\-\s]{20,}$/.test(trimmed)
+function hasCompletePairingCode(raw: string): boolean {
+  const normalized = raw.replace(/[\s-]+/g, '').toUpperCase()
+  return /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{12}$/.test(normalized)
 }
 
 export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialogProps) {
@@ -62,7 +62,7 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
       setPushResult(res)
       setNowTs(Date.now())
       setFeedback(
-        `已生成高强度一次性配对口令（含 ${res.categoryCount} 个分组、${res.itemCount} 个网站），请点击复制并在另一台设备粘贴`,
+        `已生成 12 位一次性配对码（含 ${res.categoryCount} 个分组、${res.itemCount} 个网站），在另一台设备输入即可配对`,
       )
     } catch (err) {
       setError(formatIpcError(err))
@@ -73,7 +73,7 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
 
   const handlePullCode = async (e?: React.FormEvent): Promise<void> => {
     e?.preventDefault()
-    if (!hasCompletePairingToken(pairingInput)) return
+    if (!hasCompletePairingCode(pairingInput)) return
     setBusy(true)
     setError(null)
     setFeedback(null)
@@ -224,18 +224,18 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
           <div>
-            <div className="wb-dialog-card__title">100 位 Base32 高强度一次性配对同步</div>
+            <div className="wb-dialog-card__title">12 位短码一次性配对同步</div>
             <div className="wb-dialog-card__sub">
               {multabState.syncPaired
-                ? '再生成一次配对口令，即可将新电脑快速加入当前自动同步组（无需注册账号）'
-                : '采用 20 位 Base32（5 组）+ 独立 128 位随机槽位，只需输入一次完成配对即可自动双向同步'}
+                ? '再生成一次 12 位配对码，即可将新电脑加入当前自动同步组（无需注册账号）'
+                : '只需输入一次 12 位配对码（XXXX-XXXX-XXXX，自动容错大小写和横线），配对后即自动双向同步'}
             </div>
           </div>
         </div>
 
         <div className="wb-multab-sync-grid">
           <div className="wb-multab-sync-box">
-            <strong>本机生成配对口令</strong>
+            <strong>本机生成配对码</strong>
             {pushResult && !codeExpired ? (
               <>
                 <div className="wb-multab-code-row">
@@ -243,46 +243,45 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
                   <Button
                     variant="text"
                     onClick={() => {
-                      void navigator.clipboard?.writeText(pushResult.pairingToken)
+                      void navigator.clipboard?.writeText(pushResult.code)
                       setCopied(true)
                     }}
                   >
                     {copied ? <Check size={14} /> : <Copy size={14} />}
-                    <span>{copied ? '已复制口令' : '复制口令'}</span>
+                    <span>{copied ? '已复制' : '复制'}</span>
                   </Button>
                 </div>
                 <span className="wb-dialog-card__sub">
-                  槽位 {pushResult.slotId.slice(0, 8)}… · 即焚剩余{' '}
-                  {formatCountdown(pushResult.expiresAt, nowTs)}
+                  读取后即焚 · 有效倒计时 {formatCountdown(pushResult.expiresAt, nowTs)}
                 </span>
               </>
             ) : (
               <span className="wb-dialog-card__sub">
                 {codeExpired
-                  ? '配对口令已过期或已被使用，请重新生成'
-                  : '生成后复制完整口令，在另一台设备粘贴即可配对'}
+                  ? '配对码已过期或已被使用，请重新生成'
+                  : '生成 12 位短码后，可在另一台设备直接输入或复制粘贴'}
               </span>
             )}
             <Button variant="tonal" disabled={busy} onClick={() => void handleGenerateCode()}>
-              <RefreshCw size={14} /> {pushResult && !codeExpired ? '重新生成配对口令' : '生成配对口令'}
+              <RefreshCw size={14} /> {pushResult && !codeExpired ? '重新生成配对码' : '生成配对码'}
             </Button>
           </div>
 
           <form className="wb-multab-sync-box" onSubmit={(e) => void handlePullCode(e)}>
-            <strong>粘贴另一台设备的配对口令</strong>
+            <strong>输入另一台设备的配对码</strong>
             <input
               type="text"
               autoComplete="one-time-code"
               className="wb-input wb-multab-code-input"
               value={pairingInput}
               onChange={(e) => setPairingInput(e.target.value)}
-              placeholder="粘贴完整口令 (slot.XXXX-XXXX-...)"
-              aria-label="输入配对口令"
+              placeholder="输入 12 位配对码（如 ABCD-EFGH-JKLM）"
+              aria-label="输入配对码"
             />
             <Button
               type="submit"
               variant="filled"
-              disabled={busy || !hasCompletePairingToken(pairingInput)}
+              disabled={busy || !hasCompletePairingCode(pairingInput)}
             >
               {multabState.syncPaired ? '合并同步组' : '配对并开启自动同步'}
             </Button>

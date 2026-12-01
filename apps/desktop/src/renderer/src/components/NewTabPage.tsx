@@ -18,6 +18,8 @@ import {
   ArrowUpRight,
   Bookmark,
   BriefcaseBusiness,
+  Check,
+  ChevronDown,
   ChevronRight,
   Clock,
   Copy,
@@ -42,7 +44,6 @@ import {
   X,
 } from 'lucide-react'
 import { MultabCategoryIcon, multabCategoryPickerIcons } from './MultabCategoryIcon.js'
-import { WorkspaceGlyph } from './WorkspaceGlyph.js'
 import { useWorkspaceIconUrl } from '../hooks/useWorkspaceIconUrl.js'
 import {
   getWallpaperRotationPool,
@@ -65,7 +66,17 @@ function formatClockParts(date: Date): { time: string; dateLabel: string } {
   }
 }
 
-const ClockDisplay = memo(function ClockDisplay() {
+const SEARCH_ENGINE_BADGE: Record<MultabSearchEngineId, { glyph: string; color: string }> = {
+  baidu: { glyph: '百', color: '#2932E1' },
+  bing: { glyph: 'B', color: '#008373' },
+  google: { glyph: 'G', color: '#4285F4' },
+  sogou: { glyph: '搜', color: '#FF6D00' },
+  so360: { glyph: '360', color: '#19B955' },
+  duckduckgo: { glyph: 'D', color: '#DE5833' },
+  github: { glyph: 'GH', color: '#24292F' },
+}
+
+const ClockDisplay = memo(function ClockDisplay({ onToggleFocus }: { onToggleFocus?: () => void }) {
   const [parts, setParts] = useState(() => formatClockParts(new Date()))
 
   useEffect(() => {
@@ -79,10 +90,26 @@ const ClockDisplay = memo(function ClockDisplay() {
   }, [])
 
   return (
-    <>
+    <div
+      className="wb-multab__clock-wrap"
+      role={onToggleFocus ? 'button' : undefined}
+      tabIndex={onToggleFocus ? 0 : undefined}
+      title={onToggleFocus ? '点击切换专注模式' : undefined}
+      onClick={onToggleFocus}
+      onKeyDown={
+        onToggleFocus
+          ? (e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault()
+                onToggleFocus()
+              }
+            }
+          : undefined
+      }
+    >
       <div className="wb-multab__clock">{parts.time}</div>
       <div className="wb-multab__date">{parts.dateLabel}</div>
-    </>
+    </div>
   )
 })
 
@@ -106,6 +133,18 @@ function getMonogram(title: string, url: string): string {
   const cleanTitle = title.trim()
   if (cleanTitle) return cleanTitle.slice(0, 1).toUpperCase()
   return getDisplayHost(url).slice(0, 1).toUpperCase() || 'W'
+}
+
+function deriveDefaultFaviconUrl(rawUrl: string): string | undefined {
+  try {
+    const parsed = new URL(rawUrl)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return `${parsed.origin}/favicon.ico`
+    }
+  } catch {
+    // Ignore malformed URLs
+  }
+  return undefined
 }
 
 interface MultabEntryProps {
@@ -138,7 +177,8 @@ function MultabEntry({
   const [iconLoaded, setIconLoaded] = useState(false)
   const [iconFailed, setIconFailed] = useState(false)
   const [iconFullBleed, setIconFullBleed] = useState(false)
-  const resolvedIconUrl = useWorkspaceIconUrl(workspaceId, item.iconUrl)
+  const targetIconUrl = item.iconUrl?.trim() || deriveDefaultFaviconUrl(item.url)
+  const resolvedIconUrl = useWorkspaceIconUrl(workspaceId, targetIconUrl)
   useEffect(() => {
     setIconLoaded(false)
     setIconFailed(false)
@@ -222,7 +262,7 @@ function MultabEntry({
         className={`wb-multab__tile ${isDragging ? 'wb-multab__card--dragging' : ''}`}
       >
         <div
-          className={`wb-multab__tile-box ${showFavicon ? 'wb-multab__tile-box--favicon' : ''} ${
+          className={`wb-multab__tile-box ${showFavicon ? 'wb-multab__tile-box--favicon' : 'wb-multab__tile-box--mono'} ${
             showFavicon && iconFullBleed ? 'wb-multab__tile-box--full' : ''
           }`}
           style={{ backgroundColor: showFavicon ? undefined : item.iconBg || '#1F5AE0' }}
@@ -240,8 +280,8 @@ function MultabEntry({
               style={showFavicon ? undefined : { position: 'absolute', opacity: 0, pointerEvents: 'none' }}
               onLoad={(e) => {
                 const { naturalWidth, naturalHeight } = e.currentTarget
-                if (naturalWidth > 1) {
-                  const isSvg = resolvedIconUrl.startsWith('data:image/svg+xml')
+                const isSvg = resolvedIconUrl.startsWith('data:image/svg+xml')
+                if (isSvg || naturalWidth > 1) {
                   const isSquareHiRes =
                     !isSvg &&
                     naturalWidth >= 64 &&
@@ -269,7 +309,7 @@ function MultabEntry({
     >
       {quickActions}
       <span
-        className={`wb-multab__card-icon ${showFavicon ? 'wb-multab__card-icon--favicon' : ''} ${
+        className={`wb-multab__card-icon ${showFavicon ? 'wb-multab__card-icon--favicon' : 'wb-multab__card-icon--mono'} ${
           showFavicon && iconFullBleed ? 'wb-multab__card-icon--full' : ''
         }`}
         style={!showFavicon ? { backgroundColor: item.iconBg || '#1F5AE0' } : undefined}
@@ -284,8 +324,8 @@ function MultabEntry({
             style={showFavicon ? undefined : { position: 'absolute', opacity: 0, pointerEvents: 'none' }}
             onLoad={(e) => {
               const { naturalWidth, naturalHeight } = e.currentTarget
-              if (naturalWidth > 1) {
-                const isSvg = resolvedIconUrl.startsWith('data:image/svg+xml')
+              const isSvg = resolvedIconUrl.startsWith('data:image/svg+xml')
+              if (isSvg || naturalWidth > 1) {
                 const isSquareHiRes =
                   !isSvg &&
                   naturalWidth >= 64 &&
@@ -313,7 +353,8 @@ function MultabEntry({
 function RecentItemBadge({ item, workspaceId }: { item: MultabItem; workspaceId: string }) {
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
-  const resolvedIconUrl = useWorkspaceIconUrl(workspaceId, item.iconUrl)
+  const targetIconUrl = item.iconUrl?.trim() || deriveDefaultFaviconUrl(item.url)
+  const resolvedIconUrl = useWorkspaceIconUrl(workspaceId, targetIconUrl)
   useEffect(() => {
     setLoaded(false)
     setFailed(false)
@@ -332,8 +373,11 @@ function RecentItemBadge({ item, workspaceId }: { item: MultabItem; workspaceId:
           alt=""
           style={showFavicon ? undefined : { position: 'absolute', opacity: 0, pointerEvents: 'none' }}
           onLoad={(e) => {
-            if (e.currentTarget.naturalWidth > 1) setLoaded(true)
-            else setFailed(true)
+            if (resolvedIconUrl.startsWith('data:image/svg+xml') || e.currentTarget.naturalWidth > 1) {
+              setLoaded(true)
+            } else {
+              setFailed(true)
+            }
           }}
           onError={() => setFailed(true)}
         />
@@ -377,14 +421,10 @@ interface NewTabPageProps {
 
 export const NewTabPage = memo(function NewTabPage({
   workspace,
-  workspaces,
-  tabCountsByWorkspace,
   proxyLabel,
   multabState,
   onNavigate,
   onOpenInNewTab,
-  onSwitchWorkspace,
-  onCreateWorkspace,
   onOpenAddItem,
   onEditItem,
   onDeleteItem,
@@ -405,6 +445,7 @@ export const NewTabPage = memo(function NewTabPage({
   const [query, setQuery] = useState('')
   const [searchMode, setSearchMode] = useState<'bookmarks' | 'web'>('bookmarks')
   const [searchFocused, setSearchFocused] = useState(false)
+  const [engineMenuOpen, setEngineMenuOpen] = useState(false)
   const [activeMatchIdx, setActiveMatchIdx] = useState(-1)
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>('home')
   const [focusMode, setFocusMode] = useState(false)
@@ -505,6 +546,7 @@ export const NewTabPage = memo(function NewTabPage({
     const onGlobalKeyDown = (e: KeyboardEvent): void => {
       if (e.key === 'Escape') {
         setContextMenu(null)
+        setEngineMenuOpen(false)
         setNewGroupPopOpen(false)
         setLibraryOpen(false)
         if (focusMode) setFocusMode(false)
@@ -513,6 +555,17 @@ export const NewTabPage = memo(function NewTabPage({
     window.addEventListener('keydown', onGlobalKeyDown)
     return () => window.removeEventListener('keydown', onGlobalKeyDown)
   }, [focusMode])
+
+  useEffect(() => {
+    if (!engineMenuOpen) return
+    const close = (): void => setEngineMenuOpen(false)
+    window.addEventListener('pointerdown', close)
+    window.addEventListener('resize', close)
+    return () => {
+      window.removeEventListener('pointerdown', close)
+      window.removeEventListener('resize', close)
+    }
+  }, [engineMenuOpen])
 
   useEffect(() => {
     if (!contextMenu) return
@@ -843,6 +896,14 @@ export const NewTabPage = memo(function NewTabPage({
   }
 
   const currentEngine = getSearchEngineOption(multabState.searchEngine)
+  const currentEngineBadge = SEARCH_ENGINE_BADGE[currentEngine.id]
+
+  const cycleSearchEngine = (): void => {
+    const idx = SEARCH_ENGINE_OPTIONS.findIndex((opt) => opt.id === currentEngine.id)
+    const next = SEARCH_ENGINE_OPTIONS[(idx + 1) % SEARCH_ENGINE_OPTIONS.length]!
+    onChangeSearchEngine(next.id)
+    showToast(`已切换搜索引擎：${next.shortLabel}`)
+  }
 
   const handleSearchSubmit = (event: React.FormEvent): void => {
     event.preventDefault()
@@ -865,8 +926,14 @@ export const NewTabPage = memo(function NewTabPage({
 
   const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>): void => {
     const showDropdown = searchFocused && query.trim().length > 0 && matchedBookmarks.length > 0
+    if (event.key === 'Tab' && !event.shiftKey && searchMode === 'web' && !showDropdown) {
+      event.preventDefault()
+      cycleSearchEngine()
+      return
+    }
     if (event.key === 'Escape') {
       setSearchFocused(false)
+      setEngineMenuOpen(false)
       setActiveMatchIdx(-1)
       return
     }
@@ -917,7 +984,10 @@ export const NewTabPage = memo(function NewTabPage({
       ) : null}
 
       {/* Left Narrow Bookmark Group Rail */}
-      <aside className="wb-multab-rail" aria-label="Multab 书签分组栏">
+      <aside
+        className={`wb-multab-rail ${focusMode ? 'wb-multab-rail--hidden' : ''}`}
+        aria-label="Multab 书签分组栏"
+      >
         <div className="wb-multab-rail__list" role="tablist" aria-orientation="vertical" aria-label="网站子分类">
           <button
             type="button"
@@ -1006,7 +1076,7 @@ export const NewTabPage = memo(function NewTabPage({
             type="button"
             className="wb-multab-rail__btn"
             onClick={onOpenSyncDialog}
-            title="6 位码跨设备同步 / 导入导出"
+            title="加密同步 / 导入导出"
           >
             <RefreshCw size={16} strokeWidth={1.75} />
             <span>同步</span>
@@ -1029,16 +1099,17 @@ export const NewTabPage = memo(function NewTabPage({
               <span>{proxyLabel}</span>
             </div>
 
-            <div className="wb-multab__top-actions">
+            <div className="wb-multab__top-capsule">
               {selectedCategoryId === 'home' && !focusMode ? (
                 <button
                   type="button"
                   data-multab-toggle-widgets="true"
                   className={`wb-multab__pill-btn ${widgetsHidden ? 'wb-multab__pill-btn--active' : ''}`}
                   onClick={() => onUpdatePrefs({ widgetsHidden: !widgetsHidden })}
+                  title={widgetsHidden ? '显示下方工作台组件' : '隐藏下方工作台组件'}
                 >
                   <PanelTopClose size={13} strokeWidth={1.8} />
-                  <span>{widgetsHidden ? '显示组件' : '隐藏组件'}</span>
+                  <span>{widgetsHidden ? '组件' : '收起'}</span>
                 </button>
               ) : null}
 
@@ -1067,14 +1138,16 @@ export const NewTabPage = memo(function NewTabPage({
                 </button>
               </div>
 
+              <span className="wb-multab__capsule-sep" aria-hidden="true" />
+
               <button
                 type="button"
-                className="wb-multab__pill-btn"
+                className="wb-multab__pill-btn wb-multab__pill-btn--icon"
                 onClick={onShuffleWallpaper}
                 title="随机切换壁纸"
+                aria-label="随机切换壁纸"
               >
                 <Shuffle size={13} />
-                <span>换一张</span>
               </button>
 
               <button
@@ -1094,14 +1167,14 @@ export const NewTabPage = memo(function NewTabPage({
                 title="专注模式（Esc 退出）"
               >
                 {focusMode ? <Minimize2 size={13} /> : <Maximize2 size={13} />}
-                <span>{focusMode ? '退出专注' : '专注模式'}</span>
+                <span>{focusMode ? '退出' : '专注'}</span>
               </button>
             </div>
           </header>
 
           {/* Hero Clock & Date */}
           <div className={`wb-multab__hero ${focusMode ? 'wb-multab__hero--focus' : ''}`}>
-            <ClockDisplay />
+            <ClockDisplay onToggleFocus={() => setFocusMode((prev) => !prev)} />
 
             {/* Translucent Search Pill */}
             <div
@@ -1109,11 +1182,35 @@ export const NewTabPage = memo(function NewTabPage({
               onBlur={(e) => {
                 if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
                   setSearchFocused(false)
+                  setEngineMenuOpen(false)
                 }
               }}
             >
               <form className="wb-start__search" onSubmit={handleSearchSubmit}>
-                <Search size={16} strokeWidth={1.8} aria-hidden="true" />
+                {searchMode === 'web' ? (
+                  <button
+                    type="button"
+                    className="wb-multab__engine-trigger"
+                    aria-haspopup="listbox"
+                    aria-expanded={engineMenuOpen}
+                    aria-label={`当前搜索引擎：${currentEngine.label}，点击切换`}
+                    title={`${currentEngine.label}（点击选择，或按 Tab 快速切换）`}
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => setEngineMenuOpen((prev) => !prev)}
+                  >
+                    <span
+                      className="wb-multab__engine-badge"
+                      style={{ backgroundColor: currentEngineBadge.color }}
+                    >
+                      {currentEngineBadge.glyph}
+                    </span>
+                    <ChevronDown size={12} strokeWidth={2} />
+                  </button>
+                ) : (
+                  <span className="wb-multab__search-lead" aria-hidden="true">
+                    <Search size={16} strokeWidth={1.85} />
+                  </span>
+                )}
                 <input
                   autoFocus
                   aria-label="搜索或输入网址"
@@ -1134,28 +1231,16 @@ export const NewTabPage = memo(function NewTabPage({
                   spellCheck={false}
                 />
 
-                {searchMode === 'web' ? (
-                  <select
-                    className="wb-multab__engine"
-                    aria-label="搜索引擎"
-                    value={currentEngine.id}
-                    onChange={(e) => onChangeSearchEngine(e.target.value as MultabSearchEngineId)}
-                  >
-                    {SEARCH_ENGINE_OPTIONS.map((engine) => (
-                      <option key={engine.id} value={engine.id}>
-                        {engine.shortLabel}
-                      </option>
-                    ))}
-                  </select>
-                ) : null}
-
                 <div className="wb-multab__search-switch" role="group" aria-label="搜索范围">
                   <button
                     type="button"
                     className={searchMode === 'bookmarks' ? 'is-active' : ''}
-                    onClick={() => setSearchMode('bookmarks')}
+                    onClick={() => {
+                      setSearchMode('bookmarks')
+                      setEngineMenuOpen(false)
+                    }}
                   >
-                    {selectedCategoryId === 'home' ? '搜书签' : '搜当前分组'}
+                    {selectedCategoryId === 'home' ? '搜书签' : '搜当前组'}
                   </button>
                   <button
                     type="button"
@@ -1170,6 +1255,45 @@ export const NewTabPage = memo(function NewTabPage({
                   <ArrowRight size={15} strokeWidth={1.9} />
                 </button>
               </form>
+
+              {searchMode === 'web' && engineMenuOpen ? (
+                <div
+                  className="wb-multab__engine-pop"
+                  role="listbox"
+                  aria-label="选择搜索引擎"
+                  onPointerDown={(e) => e.stopPropagation()}
+                >
+                  <div className="wb-multab__search-pop-label">搜索引擎（输入时按 Tab 可快速轮换）</div>
+                  <div className="wb-multab__engine-grid">
+                    {SEARCH_ENGINE_OPTIONS.map((engine) => {
+                      const badge = SEARCH_ENGINE_BADGE[engine.id]
+                      const selected = engine.id === currentEngine.id
+                      return (
+                        <button
+                          key={engine.id}
+                          type="button"
+                          role="option"
+                          aria-selected={selected}
+                          className={`wb-multab__engine-opt ${selected ? 'is-active' : ''}`}
+                          onClick={() => {
+                            onChangeSearchEngine(engine.id)
+                            setEngineMenuOpen(false)
+                          }}
+                        >
+                          <span
+                            className="wb-multab__engine-badge"
+                            style={{ backgroundColor: badge.color }}
+                          >
+                            {badge.glyph}
+                          </span>
+                          <span className="wb-multab__engine-opt-name">{engine.shortLabel}</span>
+                          {selected ? <Check size={12} strokeWidth={2.4} /> : null}
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              ) : null}
 
               {dropdownVisible ? (
                 <div className="wb-multab__search-pop" role="listbox" aria-label="匹配的 Multab 书签">
@@ -1209,102 +1333,6 @@ export const NewTabPage = memo(function NewTabPage({
 
           {!focusMode ? (
             <>
-              {/* Home Widgets Row */}
-              {selectedCategoryId === 'home' && !widgetsHidden ? (
-                <div className="wb-multab__widgets" data-multab-widgets="true">
-                  {/* Widget 1: Client / Group Quick Switch */}
-                  <section className="wb-multab__widget">
-                    <div className="wb-multab__widget-head">
-                      <span className="wb-multab__widget-title">
-                        <BriefcaseBusiness size={14} /> 客户分组
-                      </span>
-                      <button
-                        type="button"
-                        className="wb-multab__widget-btn"
-                        title="新建分组"
-                        onClick={() => {
-                          setNewGroupName('')
-                          setNewGroupPopOpen(true)
-                        }}
-                      >
-                        <Plus size={13} />
-                      </button>
-                    </div>
-                    <div className="wb-multab__widget-groups">
-                      {orderedCategories.slice(0, 4).map((cat) => (
-                        <button
-                          key={cat.id}
-                          type="button"
-                          className="wb-multab__mini-group"
-                          data-multab-widget-group={cat.id}
-                          onClick={() => setSelectedCategoryId(cat.id)}
-                        >
-                          <div className="wb-multab__mini-group-top">
-                            <MultabCategoryIcon name={cat.icon} size={15} />
-                            <ChevronRight size={13} />
-                          </div>
-                          <div>
-                            <div className="wb-multab__mini-group-name">{cat.name}</div>
-                            <div className="wb-multab__mini-group-count">
-                              {categoryCounts.get(cat.id) ?? 0} 个书签
-                            </div>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-
-                  {/* Widget 2: Recent Bookmarks */}
-                  <section className="wb-multab__widget">
-                    <div className="wb-multab__widget-head">
-                      <span className="wb-multab__widget-title">
-                        <Clock size={14} /> 最近收藏
-                      </span>
-                      <button
-                        type="button"
-                        className="wb-multab__widget-btn"
-                        title="打开书签库"
-                        onClick={() => setLibraryOpen(true)}
-                      >
-                        <ArrowUpRight size={13} />
-                      </button>
-                    </div>
-                    <div className="wb-multab__recent-list">
-                      {recentItems.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          className="wb-multab__recent-row"
-                          onClick={() => onNavigate(item.url)}
-                        >
-                          <RecentItemBadge item={item} workspaceId={workspace.id} />
-                          <span className="wb-multab__recent-title">{item.title}</span>
-                          <span className="wb-multab__recent-host">{getDisplayHost(item.url)}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-
-                  {/* Widget 3: Local Quick Note */}
-                  <section className="wb-multab__widget">
-                    <div className="wb-multab__widget-head">
-                      <span className="wb-multab__widget-title">
-                        <NotebookPen size={14} /> 速记
-                      </span>
-                      <span className="wb-multab__widget-hint">本地保存</span>
-                    </div>
-                    <textarea
-                      className="wb-multab__notes"
-                      aria-label="Multab 速记"
-                      placeholder="记录当前客户需求、评审时间或临时链接…"
-                      value={notesDraft}
-                      onChange={(e) => handleNotesChange(e.target.value)}
-                      onBlur={() => commitNotes(notesDraft)}
-                    />
-                  </section>
-                </div>
-              ) : null}
-
               {/* Category Header Banner when inside a group */}
               {activeCategory ? (
                 <div className="wb-multab__group-banner">
@@ -1456,35 +1484,101 @@ export const NewTabPage = memo(function NewTabPage({
                 )}
               </div>
 
-              {/* Compact Frosted Workspace Switcher Strip */}
-              <footer className="wb-multab__ws-footer">
-                <span className="wb-multab__ws-label">工作区</span>
-                <div className="wb-multab__ws-pills">
-                  {workspaces.slice(0, 6).map((item) => {
-                    const active = item.id === workspace.id
-                    const tabCount = tabCountsByWorkspace[item.id] ?? 0
-                    return (
+              {/* Home Bento Widgets Row */}
+              {selectedCategoryId === 'home' && !widgetsHidden ? (
+                <div className="wb-multab__widgets" data-multab-widgets="true">
+                  {/* Widget 1: Client / Group Quick Switch */}
+                  <section className="wb-multab__widget">
+                    <div className="wb-multab__widget-head">
+                      <span className="wb-multab__widget-title">
+                        <BriefcaseBusiness size={14} /> 客户分组
+                      </span>
                       <button
-                        key={item.id}
                         type="button"
-                        disabled={active}
-                        aria-current={active ? true : undefined}
-                        style={{ '--ws-accent': item.seedColor } as CSSProperties}
-                        className={`wb-multab__ws-pill ${active ? 'wb-multab__ws-pill--active' : ''}`}
-                        onClick={() => onSwitchWorkspace(item.id)}
-                        title={`${item.name}（${tabCount} 个标签）`}
+                        className="wb-multab__widget-btn"
+                        title="新建分组"
+                        onClick={() => {
+                          setNewGroupName('')
+                          setNewGroupPopOpen(true)
+                        }}
                       >
-                        <WorkspaceGlyph value={item.icon} size={13} />
-                        <span>{item.name}</span>
-                        <span className="wb-multab__ws-count">{tabCount}</span>
+                        <Plus size={13} />
                       </button>
-                    )
-                  })}
-                  <button type="button" className="wb-multab__ws-add" onClick={onCreateWorkspace}>
-                    <Plus size={13} /> 新建
-                  </button>
+                    </div>
+                    <div className="wb-multab__widget-groups">
+                      {orderedCategories.slice(0, 4).map((cat) => (
+                        <button
+                          key={cat.id}
+                          type="button"
+                          className="wb-multab__mini-group"
+                          data-multab-widget-group={cat.id}
+                          onClick={() => setSelectedCategoryId(cat.id)}
+                        >
+                          <div className="wb-multab__mini-group-top">
+                            <MultabCategoryIcon name={cat.icon} size={15} />
+                            <ChevronRight size={13} />
+                          </div>
+                          <div>
+                            <div className="wb-multab__mini-group-name">{cat.name}</div>
+                            <div className="wb-multab__mini-group-count">
+                              {categoryCounts.get(cat.id) ?? 0} 个书签
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+
+                  {/* Widget 2: Recent Bookmarks */}
+                  <section className="wb-multab__widget">
+                    <div className="wb-multab__widget-head">
+                      <span className="wb-multab__widget-title">
+                        <Clock size={14} /> 最近收藏
+                      </span>
+                      <button
+                        type="button"
+                        className="wb-multab__widget-btn"
+                        title="打开书签库"
+                        onClick={() => setLibraryOpen(true)}
+                      >
+                        <ArrowUpRight size={13} />
+                      </button>
+                    </div>
+                    <div className="wb-multab__recent-list">
+                      {recentItems.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          className="wb-multab__recent-row"
+                          onClick={() => onNavigate(item.url)}
+                        >
+                          <RecentItemBadge item={item} workspaceId={workspace.id} />
+                          <span className="wb-multab__recent-title">{item.title}</span>
+                          <span className="wb-multab__recent-host">{getDisplayHost(item.url)}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+
+                  {/* Widget 3: Local Quick Note */}
+                  <section className="wb-multab__widget">
+                    <div className="wb-multab__widget-head">
+                      <span className="wb-multab__widget-title">
+                        <NotebookPen size={14} /> 速记
+                      </span>
+                      <span className="wb-multab__widget-hint">本地保存</span>
+                    </div>
+                    <textarea
+                      className="wb-multab__notes"
+                      aria-label="Multab 速记"
+                      placeholder="记录当前客户需求、评审时间或临时链接…"
+                      value={notesDraft}
+                      onChange={(e) => handleNotesChange(e.target.value)}
+                      onBlur={() => commitNotes(notesDraft)}
+                    />
+                  </section>
                 </div>
-              </footer>
+              ) : null}
             </>
           ) : null}
         </div>
@@ -1843,7 +1937,7 @@ export const NewTabPage = memo(function NewTabPage({
                   onOpenSyncDialog()
                 }}
               >
-                <RefreshCw size={13} /> 6 位码同步 / 导入
+                <RefreshCw size={13} /> 加密同步 / 导入
               </button>
             </>
           ) : null}

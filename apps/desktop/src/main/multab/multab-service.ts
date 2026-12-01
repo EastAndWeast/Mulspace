@@ -24,11 +24,11 @@ import {
 import {
   decryptPairingPayload,
   decryptVaultPayload,
+  deriveSyncSlotId,
   encryptPairingPayload,
   encryptVaultPayload,
   formatPairingToken,
   generatePairingCode,
-  generateSyncSlotId,
   generateVaultCredentials,
   deriveVaultAuthToken,
   parsePairingToken,
@@ -61,11 +61,11 @@ const STARTER_ICON_URLS: Record<string, string> = {
   item_feishu: 'https://www.feishu.cn/favicon.ico',
   item_notion: 'https://www.notion.so/images/favicon.ico',
   item_gmail: 'https://ssl.gstatic.com/ui/v1/icons/mail/rfr/gmail.ico',
-  item_github: 'https://github.githubassets.com/favicons/favicon.svg',
+  item_github: 'https://github.githubassets.com/favicons/favicon.png',
   item_cf: 'https://dash.cloudflare.com/favicon.ico',
   item_juejin: 'https://lf-web-assets.juejin.cn/obj/juejin-web/xitu_juejin_web/static/favicons/favicon-32x32.png',
-  item_deepseek: 'https://chat.deepseek.com/favicon.svg',
-  item_chatgpt: 'https://chatgpt.com/favicon.ico',
+  item_deepseek: 'https://cdn.deepseek.com/chat/icon.png',
+  item_chatgpt: 'https://openai.com/favicon.ico',
   item_claude: 'https://claude.ai/favicon.ico',
 }
 
@@ -267,7 +267,10 @@ function sanitizeMultabIconUrl(raw?: unknown): string | undefined {
       return undefined
     }
   }
-  if (/^data:image\/(png|jpeg|jpg|webp|gif|svg\+xml);base64,/i.test(trimmed) && trimmed.length <= 131072) {
+  if (
+    /^data:image\/(png|jpeg|jpg|webp|gif|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,/i.test(trimmed) &&
+    trimmed.length <= 131072
+  ) {
     return trimmed
   }
   return undefined
@@ -305,8 +308,17 @@ export class MultabService implements IKernelModule {
     if (persisted.multab && persisted.multab.schemaVersion === 1) {
       let hydrated = false
       const items = Array.isArray(persisted.multab.items) ? persisted.multab.items : []
+      const deadStarterUrls = new Set([
+        'https://chatgpt.com/favicon.ico',
+        'https://chat.deepseek.com/favicon.svg',
+        'https://github.githubassets.com/favicons/favicon.svg',
+      ])
       for (const item of items) {
-        if (!item.deletedAt && item.iconUrl === undefined && STARTER_ICON_URLS[item.id]) {
+        if (
+          !item.deletedAt &&
+          STARTER_ICON_URLS[item.id] &&
+          (item.iconUrl === undefined || deadStarterUrls.has(item.iconUrl))
+        ) {
           item.iconUrl = STARTER_ICON_URLS[item.id]
           hydrated = true
         }
@@ -838,7 +850,7 @@ export class MultabService implements IKernelModule {
     await this.pushVaultEnvelopeWithFailover(endpoints, vault).catch(() => undefined)
 
     const code = generatePairingCode()
-    const slotId = generateSyncSlotId()
+    const slotId = deriveSyncSlotId(code)
     const pairingToken = formatPairingToken(slotId, code)
     const envelope = encryptPairingPayload(code, vault, this.state, slotId)
 

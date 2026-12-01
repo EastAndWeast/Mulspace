@@ -5,10 +5,10 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   decryptPairingPayload,
+  deriveSyncSlotId,
   encryptPairingPayload,
   formatPairingToken,
   generatePairingCode,
-  generateSyncSlotId,
   generateVaultCredentials,
   PAIRING_CODE_ALPHABET,
   parsePairingToken,
@@ -31,9 +31,9 @@ afterEach(async () => {
 })
 
 describe('Stage 2 pairing crypto and snapshot validation', () => {
-  it('generates 20-char Base32 pairing codes in 5 groups + independent 128-bit slot IDs and uses scrypt + slot AAD', () => {
+  it('generates 12-char Base32 pairing codes in 3 groups + scrypt-derived 64-hex slot IDs and uses scrypt + slot AAD', () => {
     const code = generatePairingCode()
-    expect(code.split('-')).toHaveLength(5)
+    expect(code.split('-')).toHaveLength(3)
     for (const group of code.split('-')) {
       expect(group).toHaveLength(4)
       for (const ch of group) {
@@ -41,13 +41,19 @@ describe('Stage 2 pairing crypto and snapshot validation', () => {
       }
     }
 
-    const slotA = generateSyncSlotId()
-    const slotB = generateSyncSlotId()
-    expect(slotA).toMatch(/^[a-f0-9]{32}$/)
+    const slotA = deriveSyncSlotId(code)
+    const slotB = deriveSyncSlotId(generatePairingCode())
+    expect(slotA).toMatch(/^[a-f0-9]{64}$/)
+    expect(slotA).toBe(deriveSyncSlotId(code.toLowerCase().replace(/-/g, ' ')))
     expect(slotA).not.toBe(slotB)
 
     const token = formatPairingToken(slotA, code)
-    expect(parsePairingToken(token)).toEqual({
+    expect(token).toBe(code)
+    expect(parsePairingToken(code)).toEqual({
+      slotId: slotA,
+      code: code.replace(/-/g, ''),
+    })
+    expect(parsePairingToken(` ${code.toLowerCase().replace(/-/g, ' ')} `)).toEqual({
       slotId: slotA,
       code: code.replace(/-/g, ''),
     })
@@ -82,7 +88,7 @@ describe('Stage 2 pairing crypto and snapshot validation', () => {
     const decrypted = decryptPairingPayload(code, env, slotA)
     expect(decrypted.vaultId).toBe(vault.vaultId)
     expect(() => decryptPairingPayload(code, env, slotB)).toThrow(/同步码错误/)
-    expect(() => decryptPairingPayload('123456', env, slotA)).toThrow(/20 位 Base32/)
+    expect(() => decryptPairingPayload('123456', env, slotA)).toThrow(/12 位配对码/)
 
     // Rejects legacy v1 envelope shape
     expect(() =>

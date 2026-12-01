@@ -44,6 +44,27 @@ describe('workspace-icon-fetcher', () => {
     expect(await fetchImageAsDataUrl('file:///etc/passwd', okFetch)).toBeNull()
     expect(calls).toHaveLength(1)
 
+    // Official 32 KB ICO/PNG icon passes default 96 KB cap; >96 KB is rejected
+    const official32KbIco = Buffer.concat([
+      Buffer.from([0x00, 0x00, 0x01, 0x00, 0x01, 0x00]),
+      Buffer.alloc(32 * 1024, 0x11),
+    ])
+    const officialFetch = (async () =>
+      new Response(official32KbIco, {
+        status: 200,
+        headers: { 'content-type': 'image/vnd.microsoft.icon' },
+      })) as unknown as typeof fetch
+    const officialDataUrl = await fetchImageAsDataUrl('https://notion.so/images/favicon.ico', officialFetch)
+    expect(officialDataUrl).toMatch(/^data:image\/x-icon;base64,/)
+    expect(isSafeImageDataUrl(officialDataUrl!)).toBe(true)
+
+    const tooLargeFetch = (async () =>
+      new Response(Buffer.concat([PNG_1X1, Buffer.alloc(100 * 1024, 0x22)]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' },
+      })) as unknown as typeof fetch
+    expect(await fetchImageAsDataUrl('https://example.com/100kb.png', tooLargeFetch)).toBeNull()
+
     // Oversized image rejected
     const oversizedFetch = (async () =>
       new Response(Buffer.alloc(200, 0x89), {

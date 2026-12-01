@@ -1,4 +1,4 @@
-/* ---- Multab v2 Stage: Full-Bleed Blue-Violet Harbor Backdrop + Narrow Rail + Frosted Widgets ---- */
+/* ---- Multab Stage: iTab-Grade Frosted Glass + Floating Rail + Luminous Icon Grid ---- */
 
 .wb-start {
   position: relative;
@@ -7,22 +7,26 @@
   height: 100%;
   overflow: hidden;
   background: #0b1121;
-  color: #eef2fb;
-  --mt-glass: rgba(16, 24, 43, 0.62);
-  --mt-glass-strong: rgba(14, 21, 39, 0.88);
-  --mt-glass-border: rgba(255, 255, 255, 0.13);
-  --mt-text: #eef2fb;
-  --mt-text-sub: rgba(220, 228, 246, 0.74);
-  --mt-text-muted: rgba(188, 199, 226, 0.54);
-  --mt-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.09);
+  color: #f3f6fc;
+  --mt-glass: rgba(18, 26, 46, 0.36);
+  --mt-glass-hover: rgba(25, 36, 62, 0.54);
+  --mt-glass-strong: rgba(15, 22, 40, 0.84);
+  --mt-glass-border: rgba(255, 255, 255, 0.16);
+  --mt-blur: blur(22px) saturate(155%);
+  --mt-text: #f3f6fc;
+  --mt-text-sub: rgba(235, 241, 252, 0.78);
+  --mt-text-muted: rgba(205, 216, 240, 0.58);
+  --mt-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.14);
 }
 
 .wb-start--plain {
   background: var(--wb-sys-color-background);
   color: var(--wb-sys-color-on-surface);
   --mt-glass: var(--wb-sys-color-surface-container-low);
+  --mt-glass-hover: var(--wb-sys-color-surface-container);
   --mt-glass-strong: var(--wb-sys-color-surface-container);
   --mt-glass-border: var(--wb-sys-color-outline-variant);
+  --mt-blur: blur(12px);
   --mt-text: var(--wb-sys-color-on-surface);
   --mt-text-sub: var(--wb-sys-color-on-surface-variant);
   --mt-text-muted: var(--wb-sys-color-on-surface-variant);
@@ -45,29 +49,54 @@
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(ellipse 68% 48% at 52% 28%, rgba(8, 12, 24, 0.34) 0%, rgba(8, 12, 24, 0.08) 72%, rgba(8, 12, 24, 0.32) 100%),
-    linear-gradient(180deg, rgba(8, 12, 24, 0.22) 0%, rgba(8, 12, 24, 0.06) 44%, rgba(8, 12, 24, 0.32) 100%);
+    radial-gradient(ellipse 76% 52% at 50% 24%, rgba(8, 12, 24, 0.24) 0%, rgba(8, 12, 24, 0.06) 72%, rgba(8, 12, 24, 0.3) 100%),
+    linear-gradient(180deg, rgba(6, 10, 20, 0.24) 0%, rgba(6, 10, 20, 0.04) 40%, rgba(6, 10, 20, 0.34) 100%);
 }
 
-/* ---- Left Narrow Bookmark Group Rail ---- */
+/* ---- Floating Left Translucent Group Rail ---- */
 
 .wb-multab-rail {
-  width: 68px;
+  width: 58px;
   flex: none;
   position: relative;
   z-index: 12;
-  background: rgba(11, 17, 31, 0.9);
-  border-right: 1px solid rgba(255, 255, 255, 0.09);
+  margin: 12px 0 12px 12px;
+  border-radius: 18px;
+  background: rgba(14, 20, 36, 0.34);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 12px 32px rgba(4, 8, 18, 0.28), var(--mt-highlight);
   display: flex;
   flex-direction: column;
   align-items: center;
-  padding: 12px 5px;
+  padding: 10px 4px;
   gap: 6px;
+  transition:
+    opacity 220ms ease,
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    width 220ms ease,
+    margin 220ms ease,
+    padding 220ms ease,
+    border-width 220ms ease;
+}
+
+.wb-multab-rail--hidden {
+  width: 0;
+  margin: 12px 0;
+  padding: 10px 0;
+  border-width: 0;
+  opacity: 0;
+  overflow: hidden;
+  pointer-events: none;
+  transform: translateX(-16px);
 }
 
 .wb-start--plain .wb-multab-rail {
   background: var(--wb-sys-color-surface-container-low);
-  border-right-color: var(--wb-sys-color-outline-variant);
+  backdrop-filter: none;
+  border-color: var(--wb-sys-color-outline-variant);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.06);
 }
 
 .wb-multab-rail__list {
@@ -94,10 +123,10 @@
 
 .wb-multab-rail__btn {
   position: relative;
-  width: 58px;
-  padding: 7px 3px 6px;
+  width: 48px;
+  padding: 7px 2px 6px;
   border: 1px solid transparent;
-  border-radius: 11px;
+  border-radius: 12px;
   background: transparent;
   color: var(--mt-text-sub);
   display: flex;
@@ -105,50 +134,57 @@
   align-items: center;
   gap: 4px;
   cursor: pointer;
-  transition: background 130ms ease, color 130ms ease, border-color 130ms ease;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease, transform 140ms ease;
 }
 
 .wb-multab-rail__btn span {
-  max-width: 54px;
+  max-width: 46px;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10.5px;
-  font-weight: 510;
+  font-size: 10px;
+  font-weight: 500;
   line-height: 1.15;
 }
 
 .wb-multab-rail__btn:hover {
-  background: rgba(255, 255, 255, 0.08);
-  color: var(--mt-text);
+  background: rgba(255, 255, 255, 0.11);
+  color: #ffffff;
 }
 
 .wb-start--plain .wb-multab-rail__btn:hover {
   background: color-mix(in srgb, var(--wb-sys-color-on-surface) 6%, transparent);
+  color: var(--wb-sys-color-on-surface);
 }
 
 .wb-multab-rail__btn--active {
-  background: rgba(77, 134, 255, 0.2);
-  border-color: rgba(117, 164, 255, 0.3);
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.24);
   color: #ffffff;
+  box-shadow: 0 4px 12px rgba(4, 8, 18, 0.2);
 }
 
 .wb-start--plain .wb-multab-rail__btn--active {
   background: color-mix(in srgb, var(--wb-sys-color-primary) 12%, transparent);
   border-color: var(--wb-sys-color-primary);
   color: var(--wb-sys-color-primary);
+  box-shadow: none;
 }
 
 .wb-multab-rail__btn--active::before {
   content: '';
   position: absolute;
-  left: -5px;
+  left: -4px;
   top: 50%;
   transform: translateY(-50%);
   width: 3px;
-  height: 20px;
+  height: 18px;
   border-radius: 0 3px 3px 0;
-  background: #73a2ff;
+  background: #8fb4ff;
+}
+
+.wb-start--plain .wb-multab-rail__btn--active::before {
+  background: var(--wb-sys-color-primary);
 }
 
 .wb-multab-rail__btn--add {
@@ -173,18 +209,19 @@
   min-width: 0;
   position: relative;
   z-index: 4;
+  container-type: inline-size;
   overflow-y: auto;
   overflow-x: hidden;
-  padding: 16px 36px 26px;
+  padding: 14px 36px 36px;
 }
 
 .wb-start__inner {
   width: 100%;
-  max-width: 900px;
+  max-width: 980px;
   margin: 0 auto;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 22px;
 }
 
 .wb-multab__topbar {
@@ -200,18 +237,28 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 10px;
+  height: 28px;
+  padding: 0 11px;
   border-radius: 999px;
-  border: 1px solid var(--mt-glass-border);
-  background: rgba(14, 21, 38, 0.8);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(14, 21, 38, 0.34);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
   font-size: 11.5px;
   font-weight: 500;
   color: var(--mt-text-sub);
+  opacity: 0.85;
+  transition: opacity 150ms ease;
+}
+
+.wb-start__context:hover {
+  opacity: 1;
 }
 
 .wb-start--plain .wb-start__context {
   background: var(--wb-sys-color-surface-container-low);
+  backdrop-filter: none;
+  border-color: var(--wb-sys-color-outline-variant);
 }
 
 .wb-start__context-dot {
@@ -226,36 +273,71 @@
   opacity: 0.5;
 }
 
-.wb-multab__top-actions {
+.wb-multab__top-capsule {
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(14, 21, 38, 0.34);
+  backdrop-filter: blur(18px) saturate(150%);
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  box-shadow: 0 8px 24px rgba(4, 8, 18, 0.2), var(--mt-highlight);
+  opacity: 0.84;
+  transition: opacity 150ms ease, background 150ms ease;
+}
+
+.wb-multab__top-capsule:hover,
+.wb-multab__top-capsule:focus-within {
+  opacity: 1;
+  background: rgba(14, 21, 38, 0.48);
+}
+
+.wb-start--plain .wb-multab__top-capsule {
+  background: var(--wb-sys-color-surface-container-low);
+  backdrop-filter: none;
+  border-color: var(--wb-sys-color-outline-variant);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
+  opacity: 1;
+}
+
+.wb-multab__capsule-sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 2px;
+  background: rgba(255, 255, 255, 0.15);
+}
+
+.wb-start--plain .wb-multab__capsule-sep {
+  background: var(--wb-sys-color-outline-variant);
 }
 
 .wb-multab__pill-btn {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 8px;
-  border: 1px solid var(--mt-glass-border);
-  background: rgba(14, 21, 38, 0.8);
+  gap: 4px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
   color: var(--mt-text-sub);
   font-size: 11.5px;
-  font-weight: 520;
+  font-weight: 500;
   cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
 }
 
-.wb-start--plain .wb-multab__pill-btn {
-  background: var(--wb-sys-color-surface-container-low);
+.wb-multab__pill-btn--icon {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
 }
 
 .wb-multab__pill-btn:hover,
 .wb-multab__pill-btn--active {
-  background: rgba(25, 38, 66, 0.9);
-  border-color: rgba(255, 255, 255, 0.26);
+  background: rgba(255, 255, 255, 0.16);
   color: #ffffff;
 }
 
@@ -263,41 +345,40 @@
 .wb-start--plain .wb-multab__pill-btn--active {
   background: var(--wb-sys-color-surface-container);
   color: var(--wb-sys-color-on-surface);
-  border-color: var(--wb-sys-color-primary);
 }
 
 .wb-multab__view-switch {
   display: inline-flex;
   align-items: center;
-  height: 28px;
+  height: 24px;
   padding: 2px;
-  border-radius: 8px;
-  border: 1px solid var(--mt-glass-border);
-  background: rgba(14, 21, 38, 0.8);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
   gap: 2px;
 }
 
 .wb-start--plain .wb-multab__view-switch {
-  background: var(--wb-sys-color-surface-container-low);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-multab__view-btn {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  height: 22px;
+  height: 20px;
   padding: 0 8px;
   border: 0;
-  border-radius: 6px;
+  border-radius: 999px;
   background: transparent;
   color: var(--mt-text-muted);
-  font-size: 11.5px;
-  font-weight: 520;
+  font-size: 11px;
+  font-weight: 510;
   cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
 }
 
 .wb-multab__view-btn--active {
-  background: rgba(77, 134, 255, 0.28);
+  background: rgba(255, 255, 255, 0.22);
   color: #ffffff;
   font-weight: 600;
 }
@@ -313,23 +394,37 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  margin-top: 2px;
+  margin-top: clamp(16px, 4vh, 42px);
   margin-bottom: 4px;
-  transition: margin 220ms ease;
+  transition: margin 260ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .wb-multab__hero--focus {
-  margin-top: clamp(70px, 16vh, 140px);
+  margin-top: clamp(90px, 20vh, 170px);
+}
+
+.wb-multab__clock-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  cursor: pointer;
+  user-select: none;
+  outline: none;
+  transition: transform 160ms ease, opacity 160ms ease;
+}
+
+.wb-multab__clock-wrap:hover {
+  transform: scale(1.015);
 }
 
 .wb-multab__clock {
-  font-size: clamp(48px, 6.5vw, 66px);
-  font-weight: 300;
-  line-height: 1;
-  letter-spacing: -0.03em;
+  font-size: clamp(54px, 6.8vw, 76px);
+  font-weight: 280;
+  line-height: 0.98;
+  letter-spacing: -0.025em;
   font-variant-numeric: tabular-nums;
   color: var(--mt-text);
-  text-shadow: 0 6px 26px rgba(4, 8, 18, 0.52);
+  text-shadow: 0 8px 32px rgba(4, 8, 18, 0.45);
 }
 
 .wb-start--plain .wb-multab__clock {
@@ -337,12 +432,12 @@
 }
 
 .wb-multab__date {
-  margin-top: 7px;
+  margin-top: 9px;
   font-size: 13px;
-  font-weight: 460;
-  letter-spacing: 0.03em;
+  font-weight: 450;
+  letter-spacing: 0.05em;
   color: var(--mt-text-sub);
-  text-shadow: 0 2px 12px rgba(4, 8, 18, 0.45);
+  text-shadow: 0 2px 12px rgba(4, 8, 18, 0.4);
 }
 
 .wb-start--plain .wb-multab__date {
@@ -351,39 +446,93 @@
 
 .wb-start__search-wrap {
   position: relative;
-  width: min(580px, 100%);
-  margin-top: 18px;
-  z-index: 20;
+  width: min(620px, 100%);
+  margin-top: 22px;
+  z-index: 25;
 }
 
 .wb-start__search {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 46px;
-  padding: 4px 6px 4px 14px;
+  height: 52px;
+  padding: 5px 7px 5px 9px;
   border-radius: 999px;
-  background: rgba(17, 26, 46, 0.84);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 12px 32px rgba(4, 8, 18, 0.34), var(--mt-highlight);
+  background: rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(26px) saturate(170%);
+  -webkit-backdrop-filter: blur(26px) saturate(170%);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  box-shadow: 0 14px 38px rgba(4, 8, 18, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.22);
   color: var(--mt-text-sub);
-  transition: border-color 130ms ease, background 130ms ease;
+  transition: border-color 150ms ease, background 150ms ease, box-shadow 150ms ease;
 }
 
 .wb-start--plain .wb-start__search {
   background: var(--wb-sys-color-surface-container-lowest);
+  backdrop-filter: none;
   border-color: var(--wb-sys-color-outline-variant);
-  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.07);
 }
 
 .wb-start__search:focus-within {
-  border-color: rgba(120, 166, 255, 0.58);
-  background: rgba(17, 26, 46, 0.8);
+  border-color: rgba(255, 255, 255, 0.46);
+  background: rgba(255, 255, 255, 0.22);
+  box-shadow: 0 18px 44px rgba(4, 8, 18, 0.4), 0 0 0 3px rgba(117, 164, 255, 0.22);
 }
 
 .wb-start--plain .wb-start__search:focus-within {
   background: var(--wb-sys-color-surface-container-lowest);
   border-color: var(--wb-sys-color-primary);
+  box-shadow: 0 6px 22px rgba(31, 90, 224, 0.12);
+}
+
+.wb-multab__search-lead {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: var(--mt-text-sub);
+}
+
+.wb-multab__engine-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 36px;
+  padding: 0 9px 0 6px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  border-radius: 999px;
+  background: rgba(10, 16, 30, 0.26);
+  color: var(--mt-text);
+  cursor: pointer;
+  flex: none;
+  transition: background 130ms ease, border-color 130ms ease;
+}
+
+.wb-multab__engine-trigger:hover {
+  background: rgba(10, 16, 30, 0.42);
+  border-color: rgba(255, 255, 255, 0.3);
+}
+
+.wb-start--plain .wb-multab__engine-trigger {
+  background: var(--wb-sys-color-surface-container-low);
+  border-color: var(--wb-sys-color-outline-variant);
+}
+
+.wb-multab__engine-badge {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  display: grid;
+  place-items: center;
+  flex: none;
+  color: #ffffff;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25), inset 0 1px 0 rgba(255, 255, 255, 0.28);
 }
 
 .wb-start__search input {
@@ -393,24 +542,16 @@
   outline: none;
   background: transparent;
   color: var(--mt-text);
-  font-size: 13px;
+  font-size: 13.5px;
   user-select: text;
 }
 
 .wb-start__search input::placeholder {
-  color: var(--mt-text-muted);
+  color: rgba(235, 241, 252, 0.65);
 }
 
-.wb-multab__engine {
-  height: 26px;
-  padding: 0 7px;
-  border: 1px solid var(--mt-glass-border);
-  border-radius: 999px;
-  background: rgba(9, 14, 26, 0.48);
-  color: var(--mt-text);
-  font-size: 11.5px;
-  outline: none;
-  cursor: pointer;
+.wb-start--plain .wb-start__search input::placeholder {
+  color: var(--mt-text-muted);
 }
 
 .wb-multab__search-switch {
@@ -418,9 +559,10 @@
   align-items: center;
   padding: 2px;
   border-radius: 999px;
-  background: rgba(9, 14, 26, 0.52);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  background: rgba(9, 14, 26, 0.32);
+  border: 1px solid rgba(255, 255, 255, 0.1);
   gap: 2px;
+  flex: none;
 }
 
 .wb-start--plain .wb-multab__search-switch {
@@ -429,19 +571,20 @@
 }
 
 .wb-multab__search-switch button {
-  height: 24px;
-  padding: 0 9px;
+  height: 26px;
+  padding: 0 10px;
   border: 0;
   border-radius: 999px;
   background: transparent;
-  color: var(--mt-text-muted);
+  color: var(--mt-text-sub);
   font-size: 11px;
   font-weight: 520;
   cursor: pointer;
+  transition: background 130ms ease, color 130ms ease;
 }
 
 .wb-multab__search-switch button.is-active {
-  background: rgba(77, 134, 255, 0.32);
+  background: rgba(255, 255, 255, 0.24);
   color: #ffffff;
 }
 
@@ -454,33 +597,98 @@
   display: grid;
   place-items: center;
   flex: none;
-  width: 32px;
-  height: 32px;
+  width: 36px;
+  height: 36px;
   border: 0;
   border-radius: 999px;
-  background: rgba(77, 134, 255, 0.85);
+  background: rgba(77, 134, 255, 0.9);
   color: #ffffff;
   cursor: pointer;
+  transition: background 130ms ease, transform 130ms ease, opacity 130ms ease;
+}
+
+.wb-multab__search-go:hover:not(:disabled) {
+  background: #3b76ff;
+  transform: scale(1.04);
 }
 
 .wb-multab__search-go:disabled {
-  opacity: 0.32;
+  opacity: 0.3;
   cursor: default;
 }
 
+.wb-multab__engine-pop,
 .wb-multab__search-pop {
   position: absolute;
-  top: calc(100% + 7px);
+  top: calc(100% + 9px);
   left: 0;
   right: 0;
-  padding: 6px;
-  border-radius: 13px;
+  padding: 8px;
+  border-radius: 16px;
   border: 1px solid var(--mt-glass-border);
   background: var(--mt-glass-strong);
-  backdrop-filter: blur(8px);
-  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.38);
+  backdrop-filter: blur(24px) saturate(160%);
+  -webkit-backdrop-filter: blur(24px) saturate(160%);
+  box-shadow: 0 22px 50px rgba(0, 0, 0, 0.42), var(--mt-highlight);
   display: grid;
-  gap: 2px;
+  gap: 3px;
+}
+
+.wb-start--plain .wb-multab__engine-pop,
+.wb-start--plain .wb-multab__search-pop {
+  background: var(--wb-sys-color-surface-container-lowest);
+  backdrop-filter: none;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
+}
+
+.wb-multab__engine-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  padding: 2px;
+}
+
+.wb-multab__engine-opt {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--mt-text);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.wb-start--plain .wb-multab__engine-opt {
+  background: var(--wb-sys-color-surface-container-low);
+}
+
+.wb-multab__engine-opt:hover {
+  background: rgba(77, 134, 255, 0.2);
+}
+
+.wb-multab__engine-opt.is-active {
+  background: rgba(77, 134, 255, 0.28);
+  border-color: rgba(135, 178, 255, 0.48);
+}
+
+.wb-start--plain .wb-multab__engine-opt.is-active {
+  background: color-mix(in srgb, var(--wb-sys-color-primary) 14%, transparent);
+  border-color: var(--wb-sys-color-primary);
+  color: var(--wb-sys-color-primary);
+}
+
+.wb-multab__engine-opt-name {
+  flex: 1;
+  text-align: left;
+  font-weight: 540;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .wb-multab__search-pop-label {
@@ -496,7 +704,7 @@
   height: 36px;
   padding: 0 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: 9px;
   background: transparent;
   color: var(--mt-text);
   font-size: 12.5px;
@@ -534,239 +742,41 @@
   flex: none;
 }
 
-/* ---- 3 Frosted Widgets Row ---- */
-
-.wb-multab__widgets {
-  display: grid;
-  grid-template-columns: 1.18fr 1.05fr 0.92fr;
-  gap: 13px;
-}
-
-.wb-multab__widget {
-  background: rgba(16, 24, 43, 0.82);
-  border: 1px solid var(--mt-glass-border);
-  box-shadow: 0 12px 28px rgba(4, 8, 18, 0.24), var(--mt-highlight);
-  border-radius: 15px;
-  padding: 12px 14px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 152px;
-  contain: layout style paint;
-}
-
-.wb-start--plain .wb-multab__widget {
-  box-shadow: none;
-}
-
-.wb-multab__widget-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  font-size: 12px;
-  font-weight: 560;
-  color: var(--mt-text);
-}
-
-.wb-multab__widget-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.wb-multab__widget-title svg {
-  color: #85aeff;
-}
-
-.wb-multab__widget-hint {
-  font-size: 11px;
-  font-weight: 450;
-  color: var(--mt-text-muted);
-}
-
-.wb-multab__widget-btn {
-  width: 22px;
-  height: 22px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--mt-text-muted);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-}
-
-.wb-multab__widget-btn:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: var(--mt-text);
-}
-
-.wb-multab__widget-groups {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 8px;
-  flex: 1;
-}
-
-.wb-multab__mini-group {
-  padding: 9px 10px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.05);
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  gap: 6px;
-  text-align: left;
-  color: var(--mt-text);
-  cursor: pointer;
-  transition: background 130ms ease, border-color 130ms ease;
-}
-
-.wb-start--plain .wb-multab__mini-group {
-  background: var(--wb-sys-color-surface-container-lowest);
-  border-color: var(--wb-sys-color-outline-variant);
-}
-
-.wb-multab__mini-group:hover {
-  background: rgba(77, 134, 255, 0.16);
-  border-color: rgba(120, 166, 255, 0.36);
-}
-
-.wb-multab__mini-group-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  color: #93b4ff;
-}
-
-.wb-multab__mini-group-name {
-  font-size: 12.5px;
-  font-weight: 580;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.wb-multab__mini-group-count {
-  font-size: 10.5px;
-  color: var(--mt-text-muted);
-}
-
-.wb-multab__recent-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.wb-multab__recent-row {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 6px 8px;
-  border-radius: 9px;
-  border: 0;
-  background: rgba(255, 255, 255, 0.045);
-  color: var(--mt-text);
-  font-size: 12px;
-  text-align: left;
-  cursor: pointer;
-}
-
-.wb-start--plain .wb-multab__recent-row {
-  background: var(--wb-sys-color-surface-container-lowest);
-}
-
-.wb-multab__recent-row:hover {
-  background: rgba(255, 255, 255, 0.11);
-}
-
-.wb-multab__recent-badge {
-  width: 22px;
-  height: 22px;
-  flex: none;
-  border-radius: 6px;
-  display: grid;
-  place-items: center;
-  color: #ffffff;
-  font-size: 11px;
-  font-weight: 650;
-  overflow: hidden;
-  background: rgba(255, 255, 255, 0.9);
-}
-
-.wb-multab__recent-badge img {
-  width: 15px;
-  height: 15px;
-  object-fit: contain;
-}
-
-.wb-multab__recent-title {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: 520;
-}
-
-.wb-multab__recent-host {
-  font-size: 11px;
-  color: var(--mt-text-muted);
-}
-
-.wb-multab__notes {
-  flex: 1;
-  width: 100%;
-  resize: none;
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  border-radius: 9px;
-  background: rgba(8, 13, 25, 0.42);
-  padding: 8px 10px;
-  color: var(--mt-text);
-  font-family: inherit;
-  font-size: 12px;
-  line-height: 1.55;
-  outline: none;
-  user-select: text;
-}
-
-.wb-start--plain .wb-multab__notes {
-  background: var(--wb-sys-color-surface-container-lowest);
-  border-color: var(--wb-sys-color-outline-variant);
-}
-
-.wb-multab__notes:focus {
-  border-color: rgba(117, 164, 255, 0.45);
-}
-
 /* ---- Group Banner & Section Heading ---- */
 
 .wb-multab__section-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: -4px;
+  margin-top: 4px;
+  margin-bottom: -6px;
 }
 
 .wb-multab__section-title {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 540;
   color: var(--mt-text-sub);
+  text-shadow: 0 1px 8px rgba(4, 8, 18, 0.45);
+}
+
+.wb-start--plain .wb-multab__section-title {
+  text-shadow: none;
 }
 
 .wb-multab__section-action {
   border: 0;
   background: transparent;
-  color: var(--mt-text-muted);
+  color: var(--mt-text-sub);
   font-size: 11.5px;
   cursor: pointer;
+  opacity: 0.78;
 }
 
 .wb-multab__section-action:hover {
+  opacity: 1;
   color: var(--mt-text);
 }
 
@@ -787,23 +797,31 @@
 .wb-multab__group-badge {
   width: 38px;
   height: 38px;
-  border-radius: 11px;
-  background: rgba(77, 134, 255, 0.26);
-  border: 1px solid rgba(128, 170, 255, 0.34);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.16);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.22);
   display: grid;
   place-items: center;
-  color: #a3c4ff;
+  color: #ffffff;
 }
 
 .wb-start--plain .wb-multab__group-badge {
   color: var(--wb-sys-color-primary);
   background: color-mix(in srgb, var(--wb-sys-color-primary) 12%, transparent);
+  border-color: color-mix(in srgb, var(--wb-sys-color-primary) 26%, transparent);
+  backdrop-filter: none;
 }
 
 .wb-multab__group-name {
   font-size: 18px;
   font-weight: 600;
   color: var(--mt-text);
+  text-shadow: 0 2px 10px rgba(4, 8, 18, 0.45);
+}
+
+.wb-start--plain .wb-multab__group-name {
+  text-shadow: none;
 }
 
 .wb-multab__group-meta {
@@ -823,18 +841,24 @@
   align-items: center;
   gap: 4px;
   height: 28px;
-  padding: 0 9px;
-  border-radius: 7px;
+  padding: 0 10px;
+  border-radius: 999px;
   border: 1px solid var(--mt-glass-border);
-  background: rgba(14, 21, 38, 0.52);
+  background: var(--mt-glass);
+  backdrop-filter: var(--mt-blur);
   color: var(--mt-text-sub);
   font-size: 11.5px;
   cursor: pointer;
 }
 
+.wb-start--plain .wb-multab__cat-ops button {
+  backdrop-filter: none;
+  background: var(--wb-sys-color-surface-container-low);
+}
+
 .wb-multab__cat-ops button:hover {
   color: var(--mt-text);
-  border-color: rgba(255, 255, 255, 0.28);
+  border-color: rgba(255, 255, 255, 0.3);
 }
 
 .wb-multab__cat-rename {
@@ -864,19 +888,19 @@
   cursor: pointer;
 }
 
-/* ---- Site Grid (iTab Rounded-Square Icons + Detailed Cards) ---- */
+/* ---- Site Grid (iTab Rounded-Square Icons + Detailed Glass Cards) ---- */
 
 .wb-multab__grid--icons {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 18px 14px;
+  grid-template-columns: repeat(8, minmax(0, 1fr));
+  gap: 24px 16px;
   contain: layout style;
 }
 
 .wb-multab__grid--cards {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px;
   contain: layout style;
 }
 
@@ -885,7 +909,7 @@
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   min-width: 0;
   border: 0;
   padding: 2px 3px;
@@ -898,58 +922,81 @@
 
 .wb-multab__tile-box {
   position: relative;
-  width: 58px;
-  height: 58px;
-  border-radius: 16px;
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
   display: grid;
   place-items: center;
   color: #ffffff;
-  font-size: 21px;
+  font-size: 22px;
   font-weight: 660;
-  box-shadow: 0 10px 24px rgba(4, 8, 18, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.24);
-  transition: transform 140ms ease, box-shadow 140ms ease;
+  box-shadow: 0 12px 26px rgba(4, 8, 18, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), box-shadow 200ms ease;
+}
+
+.wb-multab__tile-box--mono {
+  background-image: linear-gradient(145deg, rgba(255, 255, 255, 0.24) 0%, rgba(255, 255, 255, 0) 54%, rgba(0, 0, 0, 0.14) 100%);
 }
 
 .wb-multab__tile-box--favicon {
-  background: rgba(246, 248, 253, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.35);
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.48);
+}
+
+.wb-start--plain .wb-multab__tile-box--favicon {
+  background: #ffffff;
+  border-color: var(--wb-sys-color-outline-variant);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.08);
 }
 
 .wb-multab__tile:hover .wb-multab__tile-box {
-  transform: translateY(-2px);
-  box-shadow: 0 14px 28px rgba(4, 8, 18, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.32);
+  transform: translateY(-4px) scale(1.04);
+  box-shadow: 0 18px 34px rgba(4, 8, 18, 0.44), inset 0 1px 0 rgba(255, 255, 255, 0.36);
+}
+
+.wb-start--plain .wb-multab__tile:hover .wb-multab__tile-box {
+  box-shadow: 0 10px 20px rgba(0, 0, 0, 0.14);
 }
 
 .wb-multab__tile-box--favicon img {
-  width: 36px;
-  height: 36px;
+  width: 38px;
+  height: 38px;
   object-fit: contain;
-  border-radius: 8px;
+  border-radius: 9px;
   pointer-events: none;
   user-select: none;
 }
 
 .wb-multab__tile-box--full {
-  background: rgba(246, 248, 253, 0.94);
-  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.94);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  overflow: hidden;
 }
 
 .wb-multab__tile-box--full img {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  border-radius: 15px;
+  border-radius: 17px;
 }
 
 .wb-multab__tile-box--add {
   border: 1px dashed rgba(255, 255, 255, 0.28);
-  background: rgba(18, 28, 50, 0.72);
+  background: rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(16px);
   color: var(--mt-text-sub);
   box-shadow: none;
 }
 
+.wb-multab__tile:hover .wb-multab__tile-box--add {
+  background: rgba(255, 255, 255, 0.18);
+  border-color: rgba(255, 255, 255, 0.46);
+  color: #ffffff;
+}
+
 .wb-start--plain .wb-multab__tile-box--add {
-  background: transparent;
+  background: var(--wb-sys-color-surface-container-low);
   border-color: var(--wb-sys-color-outline-variant);
 }
 
@@ -958,11 +1005,11 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 11.5px;
+  font-size: 12px;
   font-weight: 490;
   color: var(--mt-text);
   text-align: center;
-  text-shadow: 0 1px 8px rgba(4, 8, 18, 0.72);
+  text-shadow: 0 1px 8px rgba(4, 8, 18, 0.78);
 }
 
 .wb-start--plain .wb-multab__tile-title {
@@ -973,76 +1020,94 @@
   position: relative;
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 11px;
   min-width: 0;
-  height: 60px;
-  padding: 0 11px;
+  height: 64px;
+  padding: 0 12px;
   border: 1px solid var(--mt-glass-border);
-  border-radius: 12px;
-  background: rgba(16, 24, 43, 0.82);
+  border-radius: 16px;
+  background: var(--mt-glass);
+  backdrop-filter: var(--mt-blur);
+  -webkit-backdrop-filter: var(--mt-blur);
+  box-shadow: 0 10px 26px rgba(4, 8, 18, 0.2), var(--mt-highlight);
   color: var(--mt-text);
   text-align: left;
   cursor: pointer;
   touch-action: none;
   user-select: none;
-  transition: border-color 120ms ease, background-color 120ms ease;
+  transition: transform 160ms ease, border-color 140ms ease, background-color 140ms ease;
 }
 
 .wb-multab__card:hover {
-  border-color: rgba(120, 166, 255, 0.48);
-  background: rgba(24, 36, 62, 0.74);
+  transform: translateY(-2px);
+  border-color: rgba(255, 255, 255, 0.3);
+  background: var(--mt-glass-hover);
+}
+
+.wb-start--plain .wb-multab__card {
+  backdrop-filter: none;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.05);
 }
 
 .wb-start--plain .wb-multab__card:hover {
   background: var(--wb-sys-color-surface-container);
+  border-color: var(--wb-sys-color-primary);
 }
 
 .wb-multab__card--dragging {
   opacity: 0.65;
   transform: scale(0.96);
   cursor: grabbing;
-  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.35);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
 }
 
 .wb-multab__card--add {
   border-style: dashed;
-  background: rgba(16, 24, 43, 0.34);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.wb-start--plain .wb-multab__card--add {
+  background: transparent;
 }
 
 .wb-multab__card-icon,
 .wb-multab__card-add-icon {
-  width: 34px;
-  height: 34px;
+  width: 38px;
+  height: 38px;
   flex: none;
-  border-radius: 9px;
+  border-radius: 11px;
   display: grid;
   place-items: center;
-  font-size: 14px;
+  font-size: 15px;
   font-weight: 650;
   color: #ffffff;
   overflow: hidden;
 }
 
+.wb-multab__card-icon--mono {
+  background-image: linear-gradient(145deg, rgba(255, 255, 255, 0.22) 0%, rgba(255, 255, 255, 0) 54%, rgba(0, 0, 0, 0.14) 100%);
+}
+
 .wb-multab__card-icon--favicon {
-  background: rgba(246, 248, 253, 0.94);
+  background: rgba(255, 255, 255, 0.94);
 }
 
 .wb-multab__card-icon img {
-  width: 21px;
-  height: 21px;
+  width: 23px;
+  height: 23px;
   object-fit: contain;
-  border-radius: 4px;
+  border-radius: 5px;
 }
 
 .wb-multab__card-icon--full img {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  border-radius: 9px;
+  border-radius: 11px;
 }
 
 .wb-multab__card-add-icon {
-  background: rgba(255, 255, 255, 0.08);
+  background: rgba(255, 255, 255, 0.12);
   color: var(--mt-text-sub);
 }
 
@@ -1071,19 +1136,19 @@
 
 .wb-multab__card-actions {
   position: absolute;
-  top: 4px;
-  right: 4px;
+  top: 5px;
+  right: 5px;
   z-index: 2;
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 3px;
   opacity: 0;
-  transition: opacity 110ms ease;
+  transition: opacity 120ms ease;
 }
 
 .wb-multab__tile-box .wb-multab__card-actions {
-  top: -6px;
-  right: -6px;
+  top: -7px;
+  right: -7px;
 }
 
 .wb-multab__card:hover .wb-multab__card-actions,
@@ -1097,107 +1162,274 @@
   width: 20px;
   height: 20px;
   padding: 0;
-  border: 0;
-  border-radius: 6px;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 999px;
   display: grid;
   place-items: center;
-  background: rgba(14, 21, 39, 0.86);
-  color: rgba(232, 238, 252, 0.86);
+  background: rgba(14, 21, 39, 0.88);
+  color: rgba(238, 243, 255, 0.92);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.35);
   cursor: pointer;
 }
 
 .wb-multab__card-btn:hover {
   background: #2b65e8;
+  border-color: #7ca8ff;
   color: #ffffff;
 }
 
-/* ---- Bottom Workspace Switcher Strip ---- */
+/* ---- Frosted Bento Widgets Row ---- */
 
-.wb-multab__ws-footer {
-  display: flex;
-  align-items: center;
-  gap: 10px;
+.wb-multab__widgets {
+  display: grid;
+  grid-template-columns: 1.15fr 1.05fr 0.95fr;
+  gap: 14px;
   margin-top: 2px;
-  padding-top: 12px;
-  border-top: 1px solid rgba(255, 255, 255, 0.09);
-  flex-wrap: wrap;
 }
 
-.wb-start--plain .wb-multab__ws-footer {
-  border-top-color: var(--wb-sys-color-outline-variant);
+.wb-multab__widget {
+  background: var(--mt-glass);
+  backdrop-filter: var(--mt-blur);
+  -webkit-backdrop-filter: var(--mt-blur);
+  border: 1px solid var(--mt-glass-border);
+  box-shadow: 0 12px 30px rgba(4, 8, 18, 0.22), var(--mt-highlight);
+  border-radius: 20px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-height: 158px;
+  contain: layout style paint;
 }
 
-.wb-multab__ws-label {
-  font-size: 11.5px;
-  font-weight: 560;
-  color: var(--mt-text-muted);
+.wb-start--plain .wb-multab__widget {
+  backdrop-filter: none;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
 }
 
-.wb-multab__ws-pills {
+.wb-multab__widget-head {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  justify-content: space-between;
+  font-size: 12px;
+  font-weight: 560;
+  color: var(--mt-text);
+}
+
+.wb-multab__widget-title {
+  display: inline-flex;
+  align-items: center;
   gap: 6px;
 }
 
-.wb-multab__ws-pill,
-.wb-multab__ws-add {
-  --ws-accent: var(--wb-sys-color-primary);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  height: 26px;
-  padding: 0 9px;
-  border-radius: 999px;
-  border: 1px solid var(--mt-glass-border);
-  background: rgba(14, 21, 38, 0.78);
-  color: var(--mt-text-sub);
-  font-size: 11.5px;
+.wb-multab__widget-title svg {
+  color: #8eb4ff;
+}
+
+.wb-start--plain .wb-multab__widget-title svg {
+  color: var(--wb-sys-color-primary);
+}
+
+.wb-multab__widget-hint {
+  font-size: 11px;
+  font-weight: 450;
+  color: var(--mt-text-muted);
+}
+
+.wb-multab__widget-btn {
+  width: 24px;
+  height: 24px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--mt-text-muted);
+  display: grid;
+  place-items: center;
   cursor: pointer;
 }
 
-.wb-start--plain .wb-multab__ws-pill,
-.wb-start--plain .wb-multab__ws-add {
-  background: var(--wb-sys-color-surface-container-low);
+.wb-multab__widget-btn:hover {
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--mt-text);
 }
 
-.wb-multab__ws-pill--active {
-  border-radius: 8px;
-  border-color: color-mix(in srgb, var(--ws-accent) 60%, rgba(255, 255, 255, 0.25));
-  background: rgba(77, 134, 255, 0.24);
-  color: #ffffff;
-  font-weight: 600;
-  cursor: default;
+.wb-multab__widget-groups {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  flex: 1;
 }
 
-.wb-start--plain .wb-multab__ws-pill--active {
-  color: var(--ws-accent);
-  background: color-mix(in srgb, var(--ws-accent) 12%, transparent);
+.wb-multab__mini-group {
+  padding: 10px 11px;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.08);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 6px;
+  text-align: left;
+  color: var(--mt-text);
+  cursor: pointer;
+  transition: background 140ms ease, border-color 140ms ease, transform 140ms ease;
 }
 
-.wb-multab__ws-count {
+.wb-start--plain .wb-multab__mini-group {
+  background: var(--wb-sys-color-surface-container-lowest);
+  border-color: var(--wb-sys-color-outline-variant);
+}
+
+.wb-multab__mini-group:hover {
+  transform: translateY(-1px);
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(135, 178, 255, 0.4);
+}
+
+.wb-start--plain .wb-multab__mini-group:hover {
+  background: var(--wb-sys-color-surface-container);
+  border-color: var(--wb-sys-color-primary);
+}
+
+.wb-multab__mini-group-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  color: #93b4ff;
+}
+
+.wb-start--plain .wb-multab__mini-group-top {
+  color: var(--wb-sys-color-primary);
+}
+
+.wb-multab__mini-group-name {
+  font-size: 12.5px;
+  font-weight: 580;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-multab__mini-group-count {
   font-size: 10.5px;
-  opacity: 0.72;
+  color: var(--mt-text-muted);
 }
 
-.wb-multab__ws-add {
-  border-style: dashed;
+.wb-multab__recent-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-multab__recent-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 9px;
+  border-radius: 11px;
+  border: 1px solid transparent;
+  background: rgba(255, 255, 255, 0.065);
+  color: var(--mt-text);
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 130ms ease, border-color 130ms ease;
+}
+
+.wb-start--plain .wb-multab__recent-row {
+  background: var(--wb-sys-color-surface-container-lowest);
+  border-color: var(--wb-sys-color-outline-variant);
+}
+
+.wb-multab__recent-row:hover {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.wb-start--plain .wb-multab__recent-row:hover {
+  background: var(--wb-sys-color-surface-container);
+}
+
+.wb-multab__recent-badge {
+  width: 22px;
+  height: 22px;
+  flex: none;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 650;
+  overflow: hidden;
+  background: rgba(255, 255, 255, 0.94);
+}
+
+.wb-multab__recent-badge img {
+  width: 15px;
+  height: 15px;
+  object-fit: contain;
+}
+
+.wb-multab__recent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 520;
+}
+
+.wb-multab__recent-host {
+  font-size: 11px;
+  color: var(--mt-text-muted);
+}
+
+.wb-multab__notes {
+  flex: 1;
+  width: 100%;
+  resize: none;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 12px;
+  background: rgba(8, 13, 25, 0.24);
+  padding: 9px 11px;
+  color: var(--mt-text);
+  font-family: inherit;
+  font-size: 12px;
+  line-height: 1.55;
+  outline: none;
+  user-select: text;
+}
+
+.wb-start--plain .wb-multab__notes {
+  background: var(--wb-sys-color-surface-container-lowest);
+  border-color: var(--wb-sys-color-outline-variant);
+}
+
+.wb-multab__notes:focus {
+  border-color: rgba(135, 178, 255, 0.55);
 }
 
 /* ---- Anchored New Group Popover & Bookmark Library Sheet ---- */
 
 .wb-multab__new-group-pop {
   position: absolute;
-  left: 78px;
-  top: 230px;
+  left: 80px;
+  top: 200px;
   width: 274px;
   z-index: 45;
   padding: 14px;
-  border-radius: 15px;
+  border-radius: 16px;
   background: var(--mt-glass-strong);
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
   border: 1px solid var(--mt-glass-border);
   box-shadow: 0 22px 54px rgba(3, 6, 15, 0.56);
+}
+
+.wb-start--plain .wb-multab__new-group-pop {
+  background: var(--wb-sys-color-surface-container-lowest);
+  backdrop-filter: none;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.14);
 }
 
 .wb-multab__pop-head {
@@ -1248,7 +1480,7 @@
   padding: 0 10px;
   border-radius: 9px;
   border: 1px solid var(--mt-glass-border);
-  background: rgba(7, 11, 22, 0.68);
+  background: rgba(7, 11, 22, 0.56);
   color: var(--mt-text);
   font-size: 12.5px;
   outline: none;
@@ -1281,10 +1513,21 @@
   cursor: pointer;
 }
 
+.wb-start--plain .wb-multab__icon-picker button {
+  border-color: var(--wb-sys-color-outline-variant);
+  background: var(--wb-sys-color-surface-container-low);
+}
+
 .wb-multab__icon-picker button.is-selected {
   background: rgba(77, 134, 255, 0.28);
   border-color: #7ca8ff;
   color: #ffffff;
+}
+
+.wb-start--plain .wb-multab__icon-picker button.is-selected {
+  background: color-mix(in srgb, var(--wb-sys-color-primary) 16%, transparent);
+  border-color: var(--wb-sys-color-primary);
+  color: var(--wb-sys-color-primary);
 }
 
 .wb-multab__pop-actions {
@@ -1324,10 +1567,9 @@
 .wb-multab__library-backdrop {
   position: absolute;
   inset: 0;
-  left: 68px;
   z-index: 48;
   background: rgba(6, 10, 20, 0.48);
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(10px);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1335,17 +1577,23 @@
 }
 
 .wb-multab__library-sheet {
-  width: min(720px, 100%);
+  width: min(740px, 100%);
   max-height: 84%;
-  border-radius: 16px;
+  border-radius: 20px;
   background: var(--mt-glass-strong);
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(22px) saturate(160%);
+  -webkit-backdrop-filter: blur(22px) saturate(160%);
   border: 1px solid var(--mt-glass-border);
   box-shadow: 0 24px 54px rgba(0, 0, 0, 0.5);
   padding: 18px;
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.wb-start--plain .wb-multab__library-sheet {
+  background: var(--wb-sys-color-surface-container-lowest);
+  backdrop-filter: none;
 }
 
 .wb-multab__library-tools {
@@ -1369,10 +1617,15 @@
   align-items: center;
   gap: 10px;
   padding: 9px 10px;
-  border-radius: 10px;
-  background: rgba(255, 255, 255, 0.05);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.06);
   border: 1px solid rgba(255, 255, 255, 0.08);
   cursor: pointer;
+}
+
+.wb-start--plain .wb-multab__library-row {
+  background: var(--wb-sys-color-surface-container-low);
+  border-color: var(--wb-sys-color-outline-variant);
 }
 
 .wb-multab__library-row:hover {
@@ -1418,13 +1671,20 @@
   min-width: 196px;
   max-width: 240px;
   padding: 5px;
-  border-radius: 11px;
+  border-radius: 12px;
   border: 1px solid var(--mt-glass-border);
   background: var(--mt-glass-strong);
-  backdrop-filter: blur(8px);
-  box-shadow: 0 16px 36px rgba(0, 0, 0, 0.42);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.42);
   display: grid;
   gap: 2px;
+}
+
+.wb-start--plain .wb-multab__ctx-menu {
+  background: var(--wb-sys-color-surface-container-lowest);
+  backdrop-filter: none;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.14);
 }
 
 .wb-multab__ctx-menu button {
@@ -1472,7 +1732,8 @@
   z-index: 70;
   padding: 7px 15px;
   border-radius: 999px;
-  background: rgba(18, 28, 52, 0.94);
+  background: rgba(18, 28, 52, 0.92);
+  backdrop-filter: blur(14px);
   border: 1px solid rgba(117, 164, 255, 0.45);
   color: #ffffff;
   font-size: 12px;
@@ -1483,21 +1744,30 @@
 
 /* ---- Responsive Breakpoints ---- */
 
-@container (max-width: 860px) {
+@container (max-width: 920px) {
+  .wb-multab__grid--icons {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+  }
   .wb-multab__widgets {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-  .wb-multab__grid--icons {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
   }
   .wb-multab__grid--cards {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
 
-@container (max-width: 640px) {
+@container (max-width: 740px) {
+  .wb-multab__grid--icons {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+  }
+  .wb-multab__engine-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@container (max-width: 560px) {
   .wb-start__scroll {
-    padding: 14px 16px 20px;
+    padding: 12px 16px 24px;
   }
   .wb-multab__widgets {
     grid-template-columns: 1fr;
@@ -1519,10 +1789,10 @@
   bottom: 10px;
   z-index: 4;
   max-width: 280px;
-  padding: 4px 9px;
+  padding: 4px 10px;
   border-radius: 999px;
-  background: rgba(10, 15, 28, 0.54);
-  backdrop-filter: blur(8px);
+  background: rgba(10, 15, 28, 0.38);
+  backdrop-filter: blur(12px);
   color: rgba(238, 242, 251, 0.78);
   font-size: 11px;
   overflow: hidden;
@@ -1534,5 +1804,10 @@
 @media (prefers-reduced-motion: reduce) {
   .wb-tab__spinner {
     animation: none;
+  }
+  .wb-multab__tile-box,
+  .wb-multab-rail,
+  .wb-multab__hero {
+    transition: none;
   }
 }

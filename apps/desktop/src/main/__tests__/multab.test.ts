@@ -7,10 +7,10 @@ import { BrowserKernel } from '@wb/kernel'
 import { JsonStorageRepository } from '@wb/storage'
 import {
   decryptMultabPayload,
+  deriveSyncSlotId,
   encryptMultabPayload,
   formatPairingToken,
   generatePairingCode,
-  generateSyncSlotId,
 } from '../multab/multab-crypto.js'
 import { parseChromeBookmarksHtml } from '../multab/multab-import.js'
 import { MultabService } from '../multab/multab-service.js'
@@ -71,6 +71,16 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
       url: 'https://github.com/EastAndWeast',
       pinned: true,
     })
+    const savedIcoDataUrl =
+      'data:image/x-icon;base64,AAABAAEAEBAAAAEAIABoBAAAFgAAACgAAAAQAAAAIAAAAAEAIAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+    const afterIco = await service1.saveItem({
+      categoryId: customCat.id,
+      title: 'ICO Icon Site',
+      url: 'https://ico.example.com',
+      iconUrl: savedIcoDataUrl,
+    })
+    expect(afterIco.items.find((i) => i.title === 'ICO Icon Site')?.iconUrl).toBe(savedIcoDataUrl)
+    await service1.deleteItem(afterIco.items.find((i) => i.title === 'ICO Icon Site')!.id)
     const twoItems = service1.getState().items.filter((i) => i.categoryId === customCat.id)
     const reordered = await service1.reorderItems(customCat.id, [twoItems[1]!.id, twoItems[0]!.id])
     const reorderedIds = reordered.items.filter((i) => i.categoryId === customCat.id).map((i) => i.id)
@@ -235,13 +245,13 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
 
     // Crypto negative check & rejection of legacy 6-digit codes
     const testCode = generatePairingCode()
-    const testSlotId = generateSyncSlotId()
+    const testSlotId = deriveSyncSlotId(testCode)
     const env = encryptMultabPayload(testCode, svcA.getState(), testSlotId)
     expect(() => decryptMultabPayload(generatePairingCode(), env, testSlotId)).toThrow(/同步码错误/)
-    expect(() => decryptMultabPayload('123456', env, testSlotId)).toThrow(/20 位 Base32/)
-    expect(testSlotId).toMatch(/^[a-f0-9]{32}$/)
+    expect(() => decryptMultabPayload('123456', env, testSlotId)).toThrow(/12 位配对码/)
+    expect(testSlotId).toMatch(/^[a-f0-9]{64}$/)
 
-    // Device A creates a category + item and pushes 20-char Base32 + 128-bit slot pairing token
+    // Device A creates a category + item and pushes 12-char Base32 pairing code
     await svcA.saveCategory({ name: 'Synced Space', icon: 'globe' })
     const catA = svcA.getState().categories.find((c) => c.name === 'Synced Space')!
     await svcA.saveItem({ categoryId: catA.id, title: 'Sync Target', url: 'https://sync.example.com' })
@@ -251,17 +261,19 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
 
     const pushed = await svcA.pushSyncCode(relayUrl)
     expect(pushed.code).toMatch(
-      /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}){4}$/,
+      /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}){2}$/,
     )
-    expect(pushed.slotId).toMatch(/^[a-f0-9]{32}$/)
+    expect(pushed.slotId).toBe(deriveSyncSlotId(pushed.code))
+    expect(pushed.slotId).toMatch(/^[a-f0-9]{64}$/)
+    expect(pushed.pairingToken).toBe(pushed.code)
     expect(pushed.pairingToken).toBe(formatPairingToken(pushed.slotId, pushed.code))
 
     // Device B rejects legacy 6-digit codes and nonexistent pairing tokens cleanly
-    await expect(svcB.pullSyncCode('000001', relayUrl)).rejects.toThrow(/配对口令/)
-    const wrongToken = formatPairingToken(generateSyncSlotId(), generatePairingCode())
-    await expect(svcB.pullSyncCode(wrongToken, relayUrl)).rejects.toThrow(/不存在或已过期/)
+    await expect(svcB.pullSyncCode('000001', relayUrl)).rejects.toThrow(/12 位配对码/)
+    const wrongCode = generatePairingCode()
+    await expect(svcB.pullSyncCode(wrongCode, relayUrl)).rejects.toThrow(/不存在或已过期/)
 
-    const pulled = await svcB.pullSyncCode(pushed.pairingToken, relayUrl)
+    const pulled = await svcB.pullSyncCode(pushed.code, relayUrl)
     expect(pulled.addedCategories).toBeGreaterThanOrEqual(1)
     expect(pulled.addedItems).toBeGreaterThanOrEqual(1)
 
@@ -309,16 +321,16 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     kB.use(svcB)
     await kB.start()
 
-    // Device A pairs via 20-char Base32 code + 128-bit slot ID
+    // Device A pairs via 12-char Base32 code + scrypt-derived slot ID
     const afterCat = await svcA.saveCategory({ name: '阿里云客户', icon: 'briefcase' })
     const catA = afterCat.categories.find((c) => c.name === '阿里云客户')!
     await svcA.saveItem({ categoryId: catA.id, title: '主节点控制台', url: 'https://aliyun.example.com' })
 
     const pushed = await svcA.pushSyncCode()
     expect(pushed.code).toMatch(
-      /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}){4}$/,
+      /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}){2}$/,
     )
-    expect(pushed.slotId).toMatch(/^[a-f0-9]{32}$/)
+    expect(pushed.slotId).toMatch(/^[a-f0-9]{64}$/)
 
     // Device B pairs once with the pairing token
     const pulled = await svcB.pullSyncCode(pushed.pairingToken)
