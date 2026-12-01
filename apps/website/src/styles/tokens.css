@@ -1,0 +1,22 @@
+:root {
+  --bg-cream: #f8f5eb;
+  --bg-surface: #ffffff;
+  --ink-primary: #202422;
+  --ink-secondary: #434945;
+  --ink-muted: #656c68;
+  --accent-blue: #3455f5;
+  --accent-blue-hover: #2745dc;
+  --accent-blue-soft: #e6ecff;
+  --shape-lavender: #e5e0f4;
+  --shape-pistachio: #dde8c4;
+  --hairline: rgba(32, 36, 34, 0.12);
+  --hairline-soft: rgba(32, 36, 34, 0.08);
+  --shadow-window: 0 22px 54px rgba(20, 24, 22, 0.16), 0 4px 14px rgba(20, 24, 22, 0.08);
+  --shadow-window-back: 0 18px 44px rgba(20, 24, 22, 0.11), 0 3px 10px rgba(20, 24, 22, 0.06);
+  --shadow-pill: 0 10px 28px rgba(28, 32, 30, 0.09);
+
+  --container-max: 1120px;
+  --container-pad: clamp(20px, 4vw, 40px);
+  --font-sans: 'Inter', 'Noto Sans SC', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei',
+    -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+}

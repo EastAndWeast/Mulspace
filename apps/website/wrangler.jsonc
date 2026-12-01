@@ -1,0 +1,30 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/schema.json",
+  "name": "mulspace-website",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    {
+      "pattern": "mulspace.tianao1128.top",
+      "custom_domain": true
+    }
+  ],
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "run_worker_first": ["/downloads/*"]
+  },
+  // 若后续已开通 Cloudflare R2 并创建了 mulspace-releases 存储桶，取消下方注释即可切换为 R2 直链分发：
+  // "r2_buckets": [
+  //   {
+  //     "binding": "RELEASES_BUCKET",
+  //     "bucket_name": "mulspace-releases"
+  //   }
+  // ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}

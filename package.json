@@ -6,7 +6,10 @@
   "description": "Multi-account workspace AI browser with microkernel architecture and Material 3 theme separation",
   "scripts": {
     "dev": "pnpm --filter @wb/desktop dev",
+    "dev:website": "pnpm --filter @wb/website dev",
     "build": "pnpm --filter \"./packages/*\" build && pnpm --filter @wb/desktop build",
+    "build:website": "pnpm --filter @wb/website build",
+    "preview:website": "pnpm --filter @wb/website preview",
     "test": "vitest run",
     "typecheck": "pnpm -r typecheck",
     "package:dir": "pnpm build && pnpm --filter @wb/desktop package:dir",

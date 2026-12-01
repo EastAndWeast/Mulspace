@@ -146,3 +146,103 @@ jobs:
           files: |
             artifacts/*
           generate_release_notes: true
+
+      - name: Generate latest.json and sync installers to Cloudflare R2
+        shell: bash
+        env:
+          R2_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_R2_ACCOUNT_ID }}
+          AWS_ACCESS_KEY_ID: ${{ secrets.CLOUDFLARE_R2_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.CLOUDFLARE_R2_SECRET_ACCESS_KEY }}
+          R2_BUCKET: ${{ vars.CLOUDFLARE_R2_BUCKET || 'mulspace-releases' }}
+          RELEASE_TAG: ${{ github.ref_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${R2_ACCOUNT_ID:-}" ] || [ -z "${AWS_ACCESS_KEY_ID:-}" ] || [ -z "${AWS_SECRET_ACCESS_KEY:-}" ]; then
+            echo "Skipping Cloudflare R2 sync: R2 secrets not configured yet."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import pathlib
+
+          artifacts_dir = pathlib.Path("artifacts")
+          tag = os.environ["RELEASE_TAG"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = tag[1:] if tag.lower().startswith("v") else tag
+
+          checksums = {}
+          sha_file = artifacts_dir / "SHA512SUMS.txt"
+          if sha_file.exists():
+              for line in sha_file.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) >= 2:
+                      checksums[parts[-1]] = parts[0]
+
+          files = [p for p in sorted(artifacts_dir.iterdir()) if p.is_file() and p.name != "latest.json"]
+
+          def find_asset(predicate):
+              for p in files:
+                  if predicate(p.name.lower()):
+                      entry = {
+                          "filename": p.name,
+                          "url": f"/downloads/files/{p.name}",
+                          "size": p.stat().st_size,
+                      }
+                      if p.name in checksums:
+                          entry["sha512"] = checksums[p.name]
+                      return entry
+              return None
+
+          platforms = {}
+          mac_arm64 = find_asset(lambda n: n.endswith(".dmg") and "arm64" in n) or find_asset(
+              lambda n: n.endswith(".zip") and "mac" in n and "arm64" in n
+          )
+          if mac_arm64:
+              platforms["mac-arm64"] = mac_arm64
+
+          mac_x64 = find_asset(lambda n: n.endswith(".dmg") and "x64" in n) or find_asset(
+              lambda n: n.endswith(".zip") and "mac" in n and "x64" in n
+          )
+          if mac_x64:
+              platforms["mac-x64"] = mac_x64
+
+          win_x64 = find_asset(lambda n: n.endswith(".exe")) or find_asset(
+              lambda n: n.endswith(".zip") and "win" in n
+          )
+          if win_x64:
+              platforms["win-x64"] = win_x64
+
+          manifest = {
+              "version": version,
+              "publishedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+              "source": "r2",
+              "releaseUrl": f"https://github.com/{repo}/releases/tag/{tag}",
+              "platforms": platforms,
+          }
+          if sha_file.exists():
+              manifest["checksumsUrl"] = "/downloads/files/SHA512SUMS.txt"
+
+          (artifacts_dir / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+          print("Generated latest.json:", json.dumps(manifest, indent=2))
+          PY
+
+          ENDPOINT="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+          for file in artifacts/*; do
+            [ -f "$file" ] || continue
+            name="$(basename "$file")"
+            if [ "$name" = "latest.json" ]; then
+              continue
+            fi
+            aws s3 cp "$file" "s3://${R2_BUCKET}/releases/${RELEASE_TAG}/${name}" --endpoint-url "$ENDPOINT" --region auto --no-progress
+            aws s3 cp "$file" "s3://${R2_BUCKET}/releases/latest/${name}" --endpoint-url "$ENDPOINT" --region auto --no-progress
+          done
+
+          aws s3 cp artifacts/latest.json "s3://${R2_BUCKET}/releases/latest.json" \
+            --endpoint-url "$ENDPOINT" \
+            --region auto \
+            --content-type "application/json; charset=utf-8" \
+            --cache-control "public, max-age=300" \
+            --no-progress
