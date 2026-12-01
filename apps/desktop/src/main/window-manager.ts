@@ -80,6 +80,11 @@ import {
   translateTexts,
 } from './translate-service.js'
 import { MAX_FAVICON_DATA_URL_BYTES, WorkspaceIconCache } from './workspace-icon-fetcher.js'
+import {
+  applyDisabledWebAuthnPermissionsPolicy,
+  isWebAuthnPolicyTarget,
+  shouldDisableWebAuthnForPlatform,
+} from './webauthn-policy.js'
 
 const AUTO_ALLOWED_PERMISSIONS = new Set<string>([
   'fullscreen',
@@ -1497,6 +1502,18 @@ export class BrowserWindowManager
         ),
       })
     })
+
+    if (shouldDisableWebAuthnForPlatform()) {
+      ses.webRequest.onHeadersReceived((details, callback) => {
+        if (!isWebAuthnPolicyTarget(details.resourceType, details.url)) {
+          callback({})
+          return
+        }
+        callback({
+          responseHeaders: applyDisabledWebAuthnPermissionsPolicy(details.responseHeaders),
+        })
+      })
+    }
 
     ses.setCertificateVerifyProc((_request, callback) => {
       // Enforce default Chromium verification; any explicit temporary per-tab override
