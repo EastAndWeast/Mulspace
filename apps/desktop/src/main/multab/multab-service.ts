@@ -15,25 +15,37 @@ import {
   type MultabState,
   type MultabSyncPullResult,
   type MultabSyncPushResult,
+  type MultabVaultSyncResult,
   type MultabViewMode,
   type MultabWallpaperAutoRotate,
   type SaveMultabCategoryInput,
   type SaveMultabItemInput,
 } from '@wb/contracts'
 import {
-  decryptMultabPayload,
+  decryptPairingOrLegacyPayload,
+  decryptVaultPayload,
   deriveSyncSlotId,
-  encryptMultabPayload,
+  deriveVaultAuthToken,
+  encryptPairingPayload,
+  encryptVaultPayload,
   generateSixDigitCode,
+  generateVaultCredentials,
 } from './multab-crypto.js'
 import { parseChromeBookmarksHtml } from './multab-import.js'
 import { fetchSiteMetadata, normalizeHttpUrl } from './multab-metadata.js'
 
 export const MultabServiceToken = createServiceToken<MultabService>('MultabService')
 
+export const DEFAULT_SYNC_ENDPOINTS = [
+  'https://sync.tianao1128.top',
+  'https://sync.tianao1128.xyz',
+] as const
+
 const VALID_VIEW_MODES = new Set<MultabViewMode>(['icons', 'cards'])
 const VALID_WALLPAPER_ROTATE = new Set<MultabWallpaperAutoRotate>(['off', 'newtab', 'hourly', 'daily'])
 const SYNC_TTL_SECONDS = 300
+const AUTO_SYNC_DEBOUNCE_MS = 2_500
+const AUTO_SYNC_POLL_MS = 60_000
 
 const STARTER_ICON_URLS: Record<string, string> = {
   item_hotel_douyin: 'https://life.douyin.com/favicon.ico',
@@ -188,6 +200,8 @@ function createInitialMultabState(now = Date.now()): MultabState {
 
 export interface MultabServiceOptions {
   fetchFn?: typeof fetch
+  syncEndpoints?: string[]
+  disableAutoSync?: boolean
 }
 
 function sanitizeMultabIconUrl(raw?: unknown): string | undefined {
@@ -214,12 +228,24 @@ export class MultabService implements IKernelModule {
   private ctx?: IKernelContext
   private state: MultabState = createInitialMultabState()
   private readonly fetchFn: typeof fetch
+  private readonly syncEndpoints: string[]
+  private readonly disableAutoSync: boolean
+  private dirtyForSync = false
+  private syncInFlight: Promise<MultabVaultSyncResult> | null = null
+  private syncDebounceTimer: ReturnType<typeof setTimeout> | null = null
+  private syncStartupTimer: ReturnType<typeof setTimeout> | null = null
+  private syncIntervalTimer: ReturnType<typeof setInterval> | null = null
 
   constructor(
     private readonly storage: IStorageRepository,
     options: MultabServiceOptions = {},
   ) {
     this.fetchFn = options.fetchFn ?? fetch
+    this.syncEndpoints =
+      options.syncEndpoints && options.syncEndpoints.length > 0
+        ? options.syncEndpoints.map((u) => normalizeRelayUrl(u))
+        : [...DEFAULT_SYNC_ENDPOINTS]
+    this.disableAutoSync = Boolean(options.disableAutoSync)
   }
 
   async init(ctx: IKernelContext): Promise<void> {
@@ -297,6 +323,23 @@ export class MultabService implements IKernelModule {
         notes: typeof persisted.multab.notes === 'string' ? persisted.multab.notes : '',
         syncRelayUrl: persisted.multab.syncRelayUrl,
         lastSyncedAt: persisted.multab.lastSyncedAt,
+        syncVault:
+          persisted.multab.syncVault &&
+          typeof persisted.multab.syncVault.vaultId === 'string' &&
+          typeof persisted.multab.syncVault.vaultKey === 'string'
+            ? {
+                vaultId: persisted.multab.syncVault.vaultId,
+                vaultKey: persisted.multab.syncVault.vaultKey,
+                revision:
+                  typeof persisted.multab.syncVault.revision === 'number'
+                    ? persisted.multab.syncVault.revision
+                    : 0,
+                pairedAt:
+                  typeof persisted.multab.syncVault.pairedAt === 'number'
+                    ? persisted.multab.syncVault.pairedAt
+                    : Date.now(),
+              }
+            : null,
         categories,
         items,
       }
@@ -307,10 +350,16 @@ export class MultabService implements IKernelModule {
       this.state = createInitialMultabState()
       await this.storage.saveMultab(this.state)
     }
+    this.ensureAutoSyncScheduler()
     ctx.services.register(MultabServiceToken, this)
   }
 
+  dispose(): void {
+    this.stopAutoSyncScheduler()
+  }
+
   getState(): MultabState {
+    const vault = this.state.syncVault
     return {
       schemaVersion: 1,
       searchEngine: this.state.searchEngine,
@@ -322,8 +371,10 @@ export class MultabService implements IKernelModule {
       wallpaperLastRotatedAt: this.state.wallpaperLastRotatedAt,
       wallpaperCustomFile: this.state.wallpaperCustomFile ?? null,
       notes: this.state.notes ?? '',
-      syncRelayUrl: this.state.syncRelayUrl,
       lastSyncedAt: this.state.lastSyncedAt,
+      syncPaired: Boolean(vault),
+      syncPairedAt: vault?.pairedAt,
+      syncVaultHint: vault ? vault.vaultId.slice(0, 6) : undefined,
       categories: this.state.categories
         .filter((c) => !c.deletedAt)
         .sort((a, b) => a.order - b.order)
@@ -624,63 +675,146 @@ export class MultabService implements IKernelModule {
     return fetchSiteMetadata(rawUrl, this.fetchFn)
   }
 
-  async testSyncRelay(relayUrl: string): Promise<{ ok: boolean; error?: string }> {
-    let normalized: string
-    try {
-      normalized = normalizeRelayUrl(relayUrl)
-    } catch (err) {
-      return { ok: false, error: err instanceof Error ? err.message : String(err) }
+  private resolveEndpoints(relayUrlInput?: string): string[] {
+    if (relayUrlInput && relayUrlInput.trim()) {
+      return [normalizeRelayUrl(relayUrlInput)]
     }
+    return this.syncEndpoints
+  }
 
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 6000)
-    try {
-      const res = await this.fetchFn(`${normalized}/health`, { signal: controller.signal })
-      if (!res.ok) {
-        return { ok: false, error: `服务返回 HTTP ${res.status}` }
-      }
-      const data = (await res.json().catch(() => null)) as { ok?: boolean; service?: string } | null
-      if (!data?.ok) {
-        return { ok: false, error: '该地址未返回有效的 Multab 同步服务响应' }
-      }
-      return { ok: true }
-    } catch (err) {
-      return {
-        ok: false,
-        error: err instanceof Error ? `无法连接：${err.message}` : '连接超时或网络不可用',
-      }
-    } finally {
-      clearTimeout(timer)
+  private ensureAutoSyncScheduler(): void {
+    if (this.disableAutoSync || !this.state.syncVault) return
+    if (!this.syncStartupTimer) {
+      this.syncStartupTimer = setTimeout(() => {
+        this.syncStartupTimer = null
+        if (this.state.syncVault) {
+          void this.syncVaultNow().catch(() => undefined)
+        }
+      }, 5_000)
+    }
+    if (!this.syncIntervalTimer) {
+      this.syncIntervalTimer = setInterval(() => {
+        if (this.state.syncVault) {
+          void this.syncVaultNow().catch(() => undefined)
+        }
+      }, AUTO_SYNC_POLL_MS)
     }
   }
 
+  private stopAutoSyncScheduler(): void {
+    if (this.syncDebounceTimer) {
+      clearTimeout(this.syncDebounceTimer)
+      this.syncDebounceTimer = null
+    }
+    if (this.syncStartupTimer) {
+      clearTimeout(this.syncStartupTimer)
+      this.syncStartupTimer = null
+    }
+    if (this.syncIntervalTimer) {
+      clearInterval(this.syncIntervalTimer)
+      this.syncIntervalTimer = null
+    }
+  }
+
+  private scheduleDebouncedSync(): void {
+    if (this.disableAutoSync || !this.state.syncVault) return
+    if (this.syncDebounceTimer) {
+      clearTimeout(this.syncDebounceTimer)
+    }
+    this.syncDebounceTimer = setTimeout(() => {
+      this.syncDebounceTimer = null
+      if (this.state.syncVault) {
+        void this.syncVaultNow().catch(() => undefined)
+      }
+    }, AUTO_SYNC_DEBOUNCE_MS)
+  }
+
+  async testSyncRelay(relayUrl?: string): Promise<{ ok: boolean; error?: string }> {
+    const endpoints = this.resolveEndpoints(relayUrl)
+    let lastErr = '连接超时或网络不可用'
+    for (const endpoint of endpoints) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 6000)
+      try {
+        const res = await this.fetchFn(`${endpoint}/health`, { signal: controller.signal })
+        if (!res.ok) {
+          lastErr = `服务返回 HTTP ${res.status}`
+          continue
+        }
+        const data = (await res.json().catch(() => null)) as { ok?: boolean } | null
+        if (!data?.ok) {
+          lastErr = '该地址未返回有效的 Multab 同步服务响应'
+          continue
+        }
+        return { ok: true }
+      } catch (err) {
+        lastErr = err instanceof Error ? `无法连接：${err.message}` : '连接超时或网络不可用'
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+    return { ok: false, error: lastErr }
+  }
+
   async pushSyncCode(relayUrlInput?: string): Promise<MultabSyncPushResult> {
-    const relayUrl = normalizeRelayUrl(relayUrlInput ?? this.state.syncRelayUrl)
+    const endpoints = this.resolveEndpoints(relayUrlInput)
+    if (!this.state.syncVault) {
+      const creds = generateVaultCredentials()
+      this.state.syncVault = {
+        vaultId: creds.vaultId,
+        vaultKey: creds.vaultKey,
+        revision: 0,
+        pairedAt: Date.now(),
+      }
+    }
+    const vault = this.state.syncVault
+
+    // Best-effort ensure cloud vault has latest local data before pairing
+    await this.pushVaultEnvelopeWithFailover(endpoints, vault).catch(() => undefined)
+
     const code = generateSixDigitCode()
     const slotId = deriveSyncSlotId(code)
-    const envelope = encryptMultabPayload(code, this.state)
+    const envelope = encryptPairingPayload(code, vault, this.state)
 
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 10_000)
-    try {
-      const res = await this.fetchFn(`${relayUrl}/v1/sync/push`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slotId, envelope, ttlSeconds: SYNC_TTL_SECONDS }),
-        signal: controller.signal,
-      })
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null
-        throw new Error(body?.error || `上传同步包失败（HTTP ${res.status}）`)
+    let pushed = false
+    let lastError = '同步服务暂不可用，请稍后重试'
+    for (const endpoint of endpoints) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 10_000)
+      try {
+        const res = await this.fetchFn(`${endpoint}/v1/sync/push`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            slotId,
+            envelope,
+            ttlSeconds: SYNC_TTL_SECONDS,
+            burnAfterRead: true,
+          }),
+          signal: controller.signal,
+        })
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as { error?: string } | null
+          lastError = body?.error || `上传同步包失败（HTTP ${res.status}）`
+          continue
+        }
+        pushed = true
+        break
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : lastError
+      } finally {
+        clearTimeout(timer)
       }
-    } finally {
-      clearTimeout(timer)
+    }
+
+    if (!pushed) {
+      throw new Error(lastError)
     }
 
     const now = Date.now()
-    this.state.syncRelayUrl = relayUrl
     this.state.lastSyncedAt = now
-    await this.persistAndEmit()
+    this.ensureAutoSyncScheduler()
+    await this.persistAndEmit(true)
 
     return {
       code,
@@ -691,38 +825,314 @@ export class MultabService implements IKernelModule {
   }
 
   async pullSyncCode(rawCode: string, relayUrlInput?: string): Promise<MultabSyncPullResult> {
-    const relayUrl = normalizeRelayUrl(relayUrlInput ?? this.state.syncRelayUrl)
+    const endpoints = this.resolveEndpoints(relayUrlInput)
     const slotId = deriveSyncSlotId(rawCode)
 
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), 10_000)
-    let envelope: unknown
-    try {
-      const res = await this.fetchFn(`${relayUrl}/v1/sync/pull`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ slotId }),
-        signal: controller.signal,
-      })
-      if (!res.ok) {
-        const body = (await res.json().catch(() => null)) as { error?: string } | null
-        throw new Error(body?.error || (res.status === 404 ? '同步码不存在或已过期' : `拉取失败（HTTP ${res.status}）`))
+    let envelope: unknown = null
+    let found = false
+    let lastError = '同步码不存在或已过期'
+
+    for (const endpoint of endpoints) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 10_000)
+      try {
+        const res = await this.fetchFn(`${endpoint}/v1/sync/pull`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ slotId }),
+          signal: controller.signal,
+        })
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as { error?: string } | null
+          lastError =
+            body?.error || (res.status === 404 ? '同步码不存在或已过期' : `拉取失败（HTTP ${res.status}）`)
+          continue
+        }
+        const data = (await res.json()) as { envelope?: unknown }
+        envelope = data.envelope
+        found = true
+        break
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : lastError
+      } finally {
+        clearTimeout(timer)
       }
-      const data = (await res.json()) as { envelope?: unknown }
-      envelope = data.envelope
-    } finally {
-      clearTimeout(timer)
     }
 
-    const remote = decryptMultabPayload(rawCode, envelope)
-    const stats = this.mergeRemoteState(remote)
-    this.state.syncRelayUrl = relayUrl
+    if (!found) {
+      throw new Error(lastError)
+    }
+
+    const decoded = decryptPairingOrLegacyPayload(rawCode, envelope)
+    const stats = this.mergeRemoteState(decoded.snapshot)
+
+    let paired = false
+    if (decoded.kind === 'vault-pair-v2') {
+      this.state.syncVault = {
+        vaultId: decoded.vaultId,
+        vaultKey: decoded.vaultKey,
+        revision: 0,
+        pairedAt: Date.now(),
+      }
+      paired = true
+
+      const pullResult = await this.pullVaultEnvelopeWithFailover(endpoints, this.state.syncVault).catch(
+        () => null,
+      )
+      if (pullResult) {
+        const extra = this.mergeRemoteState(decryptVaultPayload(decoded.vaultKey, pullResult.envelope))
+        stats.addedCategories += extra.addedCategories
+        stats.updatedCategories += extra.updatedCategories
+        stats.addedItems += extra.addedItems
+        stats.updatedItems += extra.updatedItems
+        this.state.syncVault.revision = pullResult.revision
+      }
+
+      // Always push merged snapshot back so Device A receives Device B's items automatically
+      await this.pushVaultEnvelopeWithFailover(endpoints, this.state.syncVault).catch(() => undefined)
+      this.dirtyForSync = false
+      this.ensureAutoSyncScheduler()
+    }
+
     this.state.lastSyncedAt = Date.now()
-    await this.persistAndEmit()
+    await this.persistAndEmit(true)
 
     return {
       ...stats,
+      paired,
       state: this.getState(),
+    }
+  }
+
+  async syncVaultNow(relayUrlInput?: string): Promise<MultabVaultSyncResult> {
+    if (!this.state.syncVault) {
+      throw new Error('尚未配对任何同步设备，请先生成或输入 6 位同步码')
+    }
+    if (this.syncInFlight) {
+      return this.syncInFlight
+    }
+    const endpoints = this.resolveEndpoints(relayUrlInput)
+    const run = this.performVaultSync(endpoints).finally(() => {
+      if (this.syncInFlight === run) {
+        this.syncInFlight = null
+      }
+    })
+    this.syncInFlight = run
+    return run
+  }
+
+  async unpairSyncVault(): Promise<MultabState> {
+    this.state.syncVault = null
+    this.dirtyForSync = false
+    this.stopAutoSyncScheduler()
+    await this.persistAndEmit(true)
+    return this.getState()
+  }
+
+  private async performVaultSync(endpoints: string[]): Promise<MultabVaultSyncResult> {
+    const vault = this.state.syncVault
+    if (!vault) {
+      throw new Error('尚未配对同步组')
+    }
+
+    let addedCategories = 0
+    let updatedCategories = 0
+    let addedItems = 0
+    let updatedItems = 0
+
+    const remote = await this.pullVaultEnvelopeWithFailover(endpoints, vault)
+    let needsPush = this.dirtyForSync || vault.revision === 0
+    if (remote) {
+      const snapshot = decryptVaultPayload(vault.vaultKey, remote.envelope)
+      const merged = this.mergeRemoteState(snapshot)
+      addedCategories += merged.addedCategories
+      updatedCategories += merged.updatedCategories
+      addedItems += merged.addedItems
+      updatedItems += merged.updatedItems
+      vault.revision = remote.revision
+      if (
+        addedCategories > 0 ||
+        updatedCategories > 0 ||
+        addedItems > 0 ||
+        updatedItems > 0
+      ) {
+        needsPush = true
+      }
+    }
+
+    let pushed = false
+    if (needsPush) {
+      await this.pushVaultEnvelopeWithFailover(endpoints, vault)
+      pushed = true
+    }
+
+    this.dirtyForSync = false
+    this.state.lastSyncedAt = Date.now()
+    await this.persistAndEmit(true)
+
+    return {
+      synced: true,
+      pushed,
+      addedCategories,
+      updatedCategories,
+      addedItems,
+      updatedItems,
+      state: this.getState(),
+    }
+  }
+
+  private async pullVaultEnvelopeWithFailover(
+    endpoints: string[],
+    vault: { vaultId: string; vaultKey: string; revision: number },
+  ): Promise<{ revision: number; envelope: unknown } | null> {
+    const authToken = deriveVaultAuthToken(vault.vaultKey)
+    let sawServerResponse = false
+    let lastError = '云端同步服务暂时不可用'
+
+    for (const endpoint of endpoints) {
+      const controller = new AbortController()
+      const timer = setTimeout(() => controller.abort(), 10_000)
+      try {
+        const res = await this.fetchFn(
+          `${endpoint}/v1/vault/${vault.vaultId}?sinceRevision=${vault.revision}`,
+          {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${authToken}`,
+            },
+            signal: controller.signal,
+          },
+        )
+        if (res.status === 204) {
+          return null
+        }
+        if (res.status === 404) {
+          sawServerResponse = true
+          continue
+        }
+        if (res.status === 403) {
+          throw new Error('同步密钥验证失败，请重新输入 6 位同步码配对')
+        }
+        if (!res.ok) {
+          lastError = `拉取云端配置失败（HTTP ${res.status}）`
+          continue
+        }
+        const data = (await res.json()) as { revision?: number; envelope?: unknown }
+        if (typeof data.revision !== 'number' || !data.envelope) {
+          lastError = '云端返回的同步数据无效'
+          continue
+        }
+        return { revision: data.revision, envelope: data.envelope }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('同步密钥验证失败')) {
+          throw err
+        }
+        lastError = err instanceof Error ? err.message : lastError
+      } finally {
+        clearTimeout(timer)
+      }
+    }
+
+    if (sawServerResponse) {
+      return null
+    }
+    throw new Error(lastError)
+  }
+
+  private async pushVaultEnvelopeWithFailover(
+    endpoints: string[],
+    vault: { vaultId: string; vaultKey: string; revision: number },
+  ): Promise<void> {
+    const authToken = deriveVaultAuthToken(vault.vaultKey)
+    let primarySuccessIndex = -1
+    let lastError = '同步上传失败，请稍后重试'
+
+    for (let idx = 0; idx < endpoints.length; idx++) {
+      const endpoint = endpoints[idx]!
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const envelope = encryptVaultPayload(vault.vaultKey, this.state)
+        const controller = new AbortController()
+        const timer = setTimeout(() => controller.abort(), 10_000)
+        try {
+          const res = await this.fetchFn(`${endpoint}/v1/vault/${vault.vaultId}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify({
+              expectedRevision: vault.revision,
+              envelope,
+            }),
+            signal: controller.signal,
+          })
+
+          if (res.status === 409) {
+            const conflict = (await res.json().catch(() => null)) as {
+              revision?: number
+              envelope?: unknown
+            } | null
+            if (typeof conflict?.revision === 'number' && conflict.envelope) {
+              this.mergeRemoteState(decryptVaultPayload(vault.vaultKey, conflict.envelope))
+              vault.revision = conflict.revision
+              continue
+            }
+          }
+
+          if (res.status === 403) {
+            throw new Error('同步密钥验证失败，请重新配对')
+          }
+
+          if (!res.ok) {
+            lastError = `同步上传失败（HTTP ${res.status}）`
+            break
+          }
+
+          const okBody = (await res.json()) as { revision?: number }
+          if (typeof okBody.revision === 'number') {
+            vault.revision = okBody.revision
+          } else {
+            vault.revision += 1
+          }
+          primarySuccessIndex = idx
+          break
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('同步密钥验证失败')) {
+            throw err
+          }
+          lastError = err instanceof Error ? err.message : lastError
+          break
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+      if (primarySuccessIndex >= 0) break
+    }
+
+    if (primarySuccessIndex < 0) {
+      throw new Error(lastError)
+    }
+
+    // Best-effort replicate encrypted blob to backup endpoints so failover stays warm
+    if (endpoints.length > 1) {
+      const mirrorEnvelope = encryptVaultPayload(vault.vaultKey, this.state)
+      for (let i = 0; i < endpoints.length; i++) {
+        if (i === primarySuccessIndex) continue
+        const backupUrl = endpoints[i]!
+        void this.fetchFn(`${backupUrl}/v1/vault/${vault.vaultId}`, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            expectedRevision: vault.revision,
+            minRevision: vault.revision,
+            force: true,
+            envelope: mirrorEnvelope,
+          }),
+        }).catch(() => undefined)
+      }
     }
   }
 
@@ -900,6 +1310,9 @@ export class MultabService implements IKernelModule {
           ? { iconBg: ri.iconBg }
           : {}),
         pinned: Boolean(ri.pinned),
+        ...(typeof ri.pinnedOrder === 'number' && Number.isFinite(ri.pinnedOrder)
+          ? { pinnedOrder: ri.pinnedOrder }
+          : {}),
         order: typeof ri.order === 'number' && Number.isFinite(ri.order) ? ri.order : 0,
         createdAt: typeof ri.createdAt === 'number' ? ri.createdAt : Date.now(),
         updatedAt: typeof ri.updatedAt === 'number' ? ri.updatedAt : Date.now(),
@@ -932,8 +1345,12 @@ export class MultabService implements IKernelModule {
     return { addedCategories, updatedCategories, addedItems, updatedItems }
   }
 
-  private async persistAndEmit(): Promise<void> {
+  private async persistAndEmit(skipAutoSync = false): Promise<void> {
     await this.storage.saveMultab(this.state)
     this.ctx?.events.emit('multab:updated', { state: this.getState() })
+    if (!skipAutoSync && this.state.syncVault) {
+      this.dirtyForSync = true
+      this.scheduleDebouncedSync()
+    }
   }
 }

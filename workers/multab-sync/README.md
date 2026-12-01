@@ -1,23 +1,24 @@
-# Multab 6-Digit E2E Sync Relay (Cloudflare Workers)
+# Multab 零知识跨设备同步备用节点（Cloudflare Workers：`sync.tianao1128.xyz`）
 
-零账号、无明文存储的 Multab 6 位验证码跨设备同步中转服务，可免费部署在 Cloudflare Workers + KV 套餐（每日 10 万次免费请求）。
+作为阿里云主节点（`https://sync.tianao1128.top`）的自动容灾备用节点，客户端内置**无需用户填写**，当主节点不可达时自动切换。
 
-## 工作原理
-- 客户端先使用随机 **6 位数字验证码** 经 `PBKDF2-SHA256` 派生密钥，在本地用 **AES-256-GCM** 加密所有书签与分组。
-- 中转服务仅根据 `SHA-256("multab-slot-v1:" + code)` 临时存放加密信封，默认 **300 秒（5 分钟）** 后由 KV 自动销毁。
+## 功能特性
+- **6 位一次性配对通道**（`/v1/sync/push` + `/v1/sync/pull`）：端到端加密传输 256 位同步密钥与初始快照，读取后立即销毁（最多存 5 分钟）。
+- **Vault 长期密文库**（`/v1/vault/:vaultId`）：按版本乐观锁存端到端加密书签/分组，带 Bearer HMAC 认证，服务器全程不知明文。
 
-## 3 步免费部署
-1. 安装 Wrangler 并登录 Cloudflare：
+## 3 步部署至 `sync.tianao1128.xyz`
+1. 确保域名 `tianao1128.xyz` 已接入你的 Cloudflare 账号。
+2. 安装并登录 Wrangler、创建 KV 命名空间：
    ```bash
-   npm i -g wrangler
-   wrangler login
+   cd workers/multab-sync
+   npx wrangler login
+   npx wrangler kv namespace create MULTAB_SYNC_KV
    ```
-2. 创建 KV 命名空间并把返回的 `id` 填入 `wrangler.toml`：
+   把输出的 `id` 填入 `wrangler.toml` 中的 `REPLACE_WITH_YOUR_KV_NAMESPACE_ID`。
+3. 部署绑定自定义域 `sync.tianao1128.xyz`：
    ```bash
-   wrangler kv namespace create MULTAB_SYNC_KV
+   npx wrangler deploy
+   curl https://sync.tianao1128.xyz/health
+   # 返回 {"ok":true,"service":"mulspace-sync","version":2,"node":"cloudflare"}
    ```
-3. 发布上线：
-   ```bash
-   wrangler deploy
-   ```
-4. 将部署得到的 `https://multab-sync-relay.<你的子域>.workers.dev` 填入 Mulspace → Multab「同步」弹窗中的中转地址即可使用。
+4. *(可选)* 在 Cloudflare Dashboard → Security → WAF → Rate limiting rules 为 `/v1/sync/pull` 添加每 IP 每分钟 15 次限流，进一步防止枚举。

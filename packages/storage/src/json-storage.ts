@@ -230,6 +230,15 @@ export class JsonStorageRepository implements IStorageRepository {
         return { ...srv, headers: nextHeaders }
       })
     }
+    if (state.multab?.syncVault?.vaultKey) {
+      copy.multab = {
+        ...state.multab,
+        syncVault: {
+          ...state.multab.syncVault,
+          vaultKey: this.encryptSecret(state.multab.syncVault.vaultKey),
+        },
+      }
+    }
     return copy
   }
 
@@ -278,6 +287,15 @@ export class JsonStorageRepository implements IStorageRepository {
         }
         return { ...srv, headers: nextHeaders }
       })
+    }
+    if (state.multab?.syncVault?.vaultKey?.startsWith(ENC_PREFIX)) {
+      state.multab = {
+        ...state.multab,
+        syncVault: {
+          ...state.multab.syncVault,
+          vaultKey: this.decryptSecret(state.multab.syncVault.vaultKey),
+        },
+      }
     }
     return state
   }

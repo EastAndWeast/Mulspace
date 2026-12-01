@@ -215,6 +215,8 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.MULTAB_SYNC_PUSH, relayUrl),
   pullMultabSyncCode: (code: string, relayUrl?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.MULTAB_SYNC_PULL, code, relayUrl),
+  syncMultabNow: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_SYNC_NOW),
+  unpairMultabSync: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_SYNC_UNPAIR),
   importMultabBookmarksHtml: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_HTML_FILE),
   importMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_JSON_FILE),
   exportMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_EXPORT_JSON_FILE),

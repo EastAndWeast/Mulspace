@@ -43,6 +43,13 @@ export interface MultabItem {
   deletedAt?: number
 }
 
+export interface MultabSyncVaultRecord {
+  vaultId: string
+  vaultKey: string
+  revision: number
+  pairedAt: number
+}
+
 export interface MultabState {
   schemaVersion: 1
   searchEngine: MultabSearchEngineId
@@ -56,6 +63,10 @@ export interface MultabState {
   notes?: string
   syncRelayUrl?: string
   lastSyncedAt?: number
+  syncVault?: MultabSyncVaultRecord | null
+  syncPaired?: boolean
+  syncPairedAt?: number
+  syncVaultHint?: string
   categories: MultabCategory[]
   items: MultabItem[]
 }
@@ -103,6 +114,17 @@ export interface MultabSyncPushResult {
 }
 
 export interface MultabSyncPullResult {
+  addedCategories: number
+  updatedCategories: number
+  addedItems: number
+  updatedItems: number
+  paired?: boolean
+  state: MultabState
+}
+
+export interface MultabVaultSyncResult {
+  synced: boolean
+  pushed: boolean
   addedCategories: number
   updatedCategories: number
   addedItems: number

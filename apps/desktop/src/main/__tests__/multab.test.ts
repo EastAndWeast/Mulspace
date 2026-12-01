@@ -8,6 +8,7 @@ import { JsonStorageRepository } from '@wb/storage'
 import { decryptMultabPayload, deriveSyncSlotId, encryptMultabPayload, generateSixDigitCode } from '../multab/multab-crypto.js'
 import { parseChromeBookmarksHtml } from '../multab/multab-import.js'
 import { MultabService } from '../multab/multab-service.js'
+import { createSyncServer } from '../../../../../servers/mulspace-sync/server.mjs'
 
 const tempDirs: string[] = []
 const closeCallbacks: Array<() => Promise<void>> = []
@@ -203,12 +204,12 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     tempDirs.push(dirA, dirB)
 
     const kA = new BrowserKernel()
-    const svcA = new MultabService(new JsonStorageRepository(dirA))
+    const svcA = new MultabService(new JsonStorageRepository(dirA), { disableAutoSync: true })
     kA.use(svcA)
     await kA.start()
 
     const kB = new BrowserKernel()
-    const svcB = new MultabService(new JsonStorageRepository(dirB))
+    const svcB = new MultabService(new JsonStorageRepository(dirB), { disableAutoSync: true })
     kB.use(svcB)
     await kB.start()
 
@@ -243,6 +244,103 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     expect(stateB.categories.some((c) => c.name === 'Synced Space')).toBe(true)
     expect(stateB.items.some((i) => i.title === 'Sync Target' && i.url === 'https://sync.example.com/')).toBe(true)
     expect(stateB.items.some((i) => i.id === 'item_x')).toBe(false)
+
+    await kA.stop()
+    await kB.stop()
+  })
+
+  it('supports Scheme B 6-digit pairing, burn-after-read, auto vault sync, conflict merge & primary->backup failover', async () => {
+    const primaryDataDir = await mkdtemp(join(tmpdir(), 'wb-sync-primary-'))
+    const backupDataDir = await mkdtemp(join(tmpdir(), 'wb-sync-backup-'))
+    const dirA = await mkdtemp(join(tmpdir(), 'wb-multab-b-a-'))
+    const dirB = await mkdtemp(join(tmpdir(), 'wb-multab-b-b-'))
+    tempDirs.push(primaryDataDir, backupDataDir, dirA, dirB)
+
+    const primaryServer = createSyncServer({ dataDir: primaryDataDir, nodeName: 'aliyun-test' })
+    const backupServer = createSyncServer({ dataDir: backupDataDir, nodeName: 'cf-test' })
+    let primaryClosed = false
+    await new Promise<void>((r) => primaryServer.listen(0, '127.0.0.1', () => r()))
+    await new Promise<void>((r) => backupServer.listen(0, '127.0.0.1', () => r()))
+    closeCallbacks.push(async () => {
+      if (!primaryClosed) {
+        await new Promise<void>((r) => primaryServer.close(() => r()))
+      }
+      await new Promise<void>((r) => backupServer.close(() => r()))
+    })
+
+    const primaryUrl = `http://127.0.0.1:${(primaryServer.address() as { port: number }).port}`
+    const backupUrl = `http://127.0.0.1:${(backupServer.address() as { port: number }).port}`
+    const syncEndpoints = [primaryUrl, backupUrl]
+
+    const kA = new BrowserKernel()
+    const storageA = new JsonStorageRepository(dirA)
+    const svcA = new MultabService(storageA, { syncEndpoints, disableAutoSync: true })
+    kA.use(svcA)
+    await kA.start()
+
+    const kB = new BrowserKernel()
+    const storageB = new JsonStorageRepository(dirB)
+    const svcB = new MultabService(storageB, { syncEndpoints, disableAutoSync: true })
+    kB.use(svcB)
+    await kB.start()
+
+    // Device A pairs via 6-digit code
+    const afterCat = await svcA.saveCategory({ name: '阿里云客户', icon: 'briefcase' })
+    const catA = afterCat.categories.find((c) => c.name === '阿里云客户')!
+    await svcA.saveItem({ categoryId: catA.id, title: '主节点控制台', url: 'https://aliyun.example.com' })
+
+    const pushed = await svcA.pushSyncCode()
+    expect(pushed.code).toMatch(/^\d{6}$/)
+
+    // Device B pairs once with the 6-digit code
+    const pulled = await svcB.pullSyncCode(pushed.code)
+    expect(pulled.paired).toBe(true)
+    expect(pulled.state.syncPaired).toBe(true)
+    expect(pulled.state.syncVault).toBeUndefined()
+    expect(svcA.getState().syncPaired).toBe(true)
+    expect(svcA.getState().syncVault).toBeUndefined()
+    expect(svcB.exportJson()).not.toContain('vaultKey')
+    expect(pulled.state.items.some((i) => i.title === '主节点控制台')).toBe(true)
+
+    // Burn-after-read: a second pull with the same 6-digit code must fail
+    await expect(svcB.pullSyncCode(pushed.code)).rejects.toThrow(/不存在或已过期/)
+
+    // Wrong auth token on vault must be rejected with 403
+    const persistedA = await storageA.loadState()
+    const vaultId = persistedA.multab!.syncVault!.vaultId
+    const badRes = await fetch(`${primaryUrl}/v1/vault/${vaultId}`, {
+      headers: { Authorization: 'Bearer wrong-token-0000000000000000' },
+    })
+    expect(badRes.status).toBe(403)
+
+    // Subsequent edits on Device A & Device B resolve 409 conflicts and auto-merge WITHOUT a 6-digit code
+    await svcA.saveItem({ categoryId: catA.id, title: '新增网站 A', url: 'https://a.example.com' })
+    await svcA.syncVaultNow()
+
+    await svcB.saveItem({ categoryId: catA.id, title: '新增网站 B', url: 'https://b.example.com' })
+    const syncB = await svcB.syncVaultNow()
+    expect(syncB.synced).toBe(true)
+    expect(syncB.state.items.some((i) => i.title === '新增网站 A')).toBe(true)
+    expect(syncB.state.items.some((i) => i.title === '新增网站 B')).toBe(true)
+
+    // Device A pulls B's changes without any 6-digit code
+    const syncA = await svcA.syncVaultNow()
+    expect(syncA.state.items.some((i) => i.title === '新增网站 B')).toBe(true)
+
+    // Shut down primary (Aliyun) -> automatic failover to backup (Cloudflare) must still work seamlessly
+    await new Promise<void>((r) => primaryServer.close(() => r()))
+    primaryClosed = true
+
+    await svcA.saveItem({ categoryId: catA.id, title: '容灾切换网站 C', url: 'https://c.example.com' })
+    await svcA.syncVaultNow()
+
+    const failoverPull = await svcB.syncVaultNow()
+    expect(failoverPull.state.items.some((i) => i.title === '容灾切换网站 C')).toBe(true)
+
+    // Unpair keeps local bookmarks intact
+    const unpairedB = await svcB.unpairSyncVault()
+    expect(unpairedB.syncPaired).toBe(false)
+    expect(unpairedB.items.some((i) => i.title === '容灾切换网站 C')).toBe(true)
 
     await kA.stop()
     await kB.stop()

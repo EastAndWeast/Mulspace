@@ -83,15 +83,30 @@ describe('JsonStorageRepository', () => {
       ...ws,
       proxy: { mode: 'custom', customUrl: 'http://user_a:secret_pw@127.0.0.1:8888' },
     })
+    const initialLoaded = await repo.loadState()
+    await repo.saveMultab({
+      schemaVersion: 1,
+      searchEngine: 'baidu',
+      categories: initialLoaded.multab?.categories ?? [],
+      items: initialLoaded.multab?.items ?? [],
+      syncVault: {
+        vaultId: '0123456789abcdef0123456789abcdef',
+        vaultKey: 'super-secret-vault-key-base64',
+        revision: 3,
+        pairedAt: Date.now(),
+      },
+    })
 
     const diskRaw = await readFile(join(dir, 'browser-state.json'), 'utf8')
     expect(diskRaw).not.toContain('secret_pw')
+    expect(diskRaw).not.toContain('super-secret-vault-key-base64')
     expect(diskRaw).toContain('enc:v1:')
     const st = await stat(join(dir, 'browser-state.json'))
     expect(st.mode & 0o777).toBe(0o600)
 
     const reloaded = await new JsonStorageRepository(dir, 'browser-state.json', mockCipher).loadState()
     expect(reloaded.workspaces[0]?.proxy.customUrl).toBe('http://user_a:secret_pw@127.0.0.1:8888')
+    expect(reloaded.multab?.syncVault?.vaultKey).toBe('super-secret-vault-key-base64')
   })
 
   it('caches secret cipher encryption and coalesces rapid concurrent flushes', async () => {

@@ -1,7 +1,12 @@
 import { useEffect, useState } from 'react'
-import type { MultabImportResult, MultabState, MultabSyncPullResult, MultabSyncPushResult } from '@wb/contracts'
-import { Button, Dialog, Input } from '@wb/ui-kit'
-import { Check, Copy, Download, RefreshCw, Upload } from 'lucide-react'
+import type {
+  MultabImportResult,
+  MultabState,
+  MultabSyncPullResult,
+  MultabSyncPushResult,
+} from '@wb/contracts'
+import { Button, Dialog } from '@wb/ui-kit'
+import { Check, CheckCircle2, Copy, Download, RefreshCw, Unlink, Upload } from 'lucide-react'
 import { formatIpcError } from '../utils/format-error.js'
 
 export interface MultabSyncDialogProps {
@@ -10,10 +15,16 @@ export interface MultabSyncDialogProps {
   onClose: () => void
 }
 
+function formatCountdown(expiresAt: number, now: number): string {
+  const secs = Math.max(0, Math.ceil((expiresAt - now) / 1000))
+  const mm = String(Math.floor(secs / 60)).padStart(2, '0')
+  const ss = String(secs % 60).padStart(2, '0')
+  return `${mm}:${ss}`
+}
+
 export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialogProps) {
-  const [relayUrl, setRelayUrl] = useState(multabState.syncRelayUrl ?? '')
-  const [relayStatus, setRelayStatus] = useState<string | null>(null)
   const [pushResult, setPushResult] = useState<MultabSyncPushResult | null>(null)
+  const [nowTs, setNowTs] = useState(() => Date.now())
   const [copied, setCopied] = useState(false)
   const [pullCode, setPullCode] = useState('')
   const [feedback, setFeedback] = useState<string | null>(null)
@@ -22,30 +33,19 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
 
   useEffect(() => {
     if (!open) return
-    setRelayUrl(multabState.syncRelayUrl ?? '')
-    setRelayStatus(null)
     setError(null)
     setFeedback(null)
-    // Only reset transient dialog banners when the modal opens.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
+    setCopied(false)
   }, [open])
 
-  const handleTestRelay = async (): Promise<void> => {
-    setBusy(true)
-    setRelayStatus(null)
-    setError(null)
-    try {
-      await window.browserApi.updateMultabPrefs({ syncRelayUrl: relayUrl })
-      const res = await window.browserApi.testMultabSyncRelay(relayUrl)
-      if (res.ok) {
-        setRelayStatus('中转服务连接正常，可使用 6 位验证码同步')
-      } else {
-        setRelayStatus(res.error ?? '无法连接中转服务')
-      }
-    } finally {
-      setBusy(false)
-    }
-  }
+  useEffect(() => {
+    if (!open || !pushResult) return
+    setNowTs(Date.now())
+    const timer = window.setInterval(() => {
+      setNowTs(Date.now())
+    }, 1000)
+    return () => window.clearInterval(timer)
+  }, [open, pushResult])
 
   const handleGenerateCode = async (): Promise<void> => {
     setBusy(true)
@@ -53,9 +53,12 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
     setFeedback(null)
     setCopied(false)
     try {
-      const res = await window.browserApi.pushMultabSyncCode(relayUrl)
+      const res = await window.browserApi.pushMultabSyncCode()
       setPushResult(res)
-      setFeedback(`已加密上传 ${res.categoryCount} 个分组、${res.itemCount} 个网站（5 分钟内有效）`)
+      setNowTs(Date.now())
+      setFeedback(
+        `已加密生成配对码（含 ${res.categoryCount} 个分组、${res.itemCount} 个网站），请在另一台设备输入此 6 位数字`,
+      )
     } catch (err) {
       setError(formatIpcError(err))
     } finally {
@@ -63,16 +66,56 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
     }
   }
 
-  const handlePullCode = async (): Promise<void> => {
+  const handlePullCode = async (e?: React.FormEvent): Promise<void> => {
+    e?.preventDefault()
+    const clean = pullCode.replace(/\s+/g, '')
+    if (clean.length !== 6) return
     setBusy(true)
     setError(null)
     setFeedback(null)
     try {
-      const res: MultabSyncPullResult = await window.browserApi.pullMultabSyncCode(pullCode, relayUrl)
+      const res: MultabSyncPullResult = await window.browserApi.pullMultabSyncCode(clean)
       setFeedback(
-        `同步完成：新增 ${res.addedCategories} 个分组 / ${res.addedItems} 个网站，更新 ${res.updatedCategories + res.updatedItems} 项`,
+        res.paired
+          ? `配对成功并已开启自动同步！新增 ${res.addedCategories} 个分组 / ${res.addedItems} 个网站`
+          : `同步完成：新增 ${res.addedCategories} 个分组 / ${res.addedItems} 个网站，更新 ${res.updatedCategories + res.updatedItems} 项`,
       )
       setPullCode('')
+    } catch (err) {
+      setError(formatIpcError(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleSyncNow = async (): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      const res = await window.browserApi.syncMultabNow()
+      const totalChanges =
+        res.addedCategories + res.updatedCategories + res.addedItems + res.updatedItems
+      setFeedback(
+        totalChanges > 0
+          ? `已从云端同步最新更改（新增 ${res.addedItems} 个网站，更新 ${res.updatedItems + res.updatedCategories} 项）`
+          : '当前已是最新数据，云端同步成功',
+      )
+    } catch (err) {
+      setError(formatIpcError(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleUnpair = async (): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    setFeedback(null)
+    try {
+      await window.browserApi.unpairMultabSync()
+      setPushResult(null)
+      setFeedback('已退出跨设备自动同步（本地书签与分组均完整保留）')
     } catch (err) {
       setError(formatIpcError(err))
     } finally {
@@ -128,14 +171,17 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
     }
   }
 
+  const codeExpired = Boolean(pushResult && nowTs >= pushResult.expiresAt)
   const formattedCode = pushResult
     ? `${pushResult.code.slice(0, 3)} ${pushResult.code.slice(3)}`
     : null
+  const formattedInput =
+    pullCode.length > 3 ? `${pullCode.slice(0, 3)} ${pullCode.slice(3)}` : pullCode
 
   return (
     <Dialog
       open={open}
-      title="Multab 跨设备同步与备份"
+      title="跨设备自动同步与备份"
       onClose={onClose}
       footer={
         <Button variant="filled" onClick={onClose}>
@@ -146,79 +192,101 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
       {error ? <div className="wb-multab-error">{error}</div> : null}
       {feedback ? <div className="wb-multab-notice">{feedback}</div> : null}
 
+      {multabState.syncPaired ? (
+        <div className="wb-dialog-card wb-multab-sync-status">
+          <div className="wb-dialog-card__head">
+            <div className="wb-multab-sync-status__lead">
+              <CheckCircle2 size={18} />
+              <div>
+                <div className="wb-dialog-card__title">
+                  已开启跨设备自动同步{multabState.syncVaultHint ? ` · #${multabState.syncVaultHint}` : ''}
+                </div>
+                <div className="wb-dialog-card__sub">
+                  {multabState.lastSyncedAt
+                    ? `上次同步：${new Date(multabState.lastSyncedAt).toLocaleString()} · 更改书签与分组后自动静默同步`
+                    : '更改书签与分组后将自动端到端加密并同步到其他设备'}
+                </div>
+              </div>
+            </div>
+            <div className="wb-dialog-actions">
+              <Button variant="filled" disabled={busy} onClick={() => void handleSyncNow()}>
+                <RefreshCw size={14} /> 立即同步
+              </Button>
+              <Button variant="tonal" disabled={busy} onClick={() => void handleUnpair()}>
+                <Unlink size={14} /> 断开同步
+              </Button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
           <div>
-            <div className="wb-dialog-card__title">无账号 6 位数字验证码同步（方案 C）</div>
+            <div className="wb-dialog-card__title">6 位数字一键配对同步</div>
             <div className="wb-dialog-card__sub">
-              使用 6 位码在本地完成 AES-256-GCM 端到端加密后上传至 Cloudflare Worker，中转端 5 分钟后自动销毁
+              {multabState.syncPaired
+                ? '再生成一次 6 位码，即可将新电脑快速加入当前自动同步组（无需注册账号）'
+                : '只需输入一次 6 位数字完成配对，之后多台设备的书签、分组与速记自动静默双向同步'}
             </div>
           </div>
         </div>
 
-        <div className="wb-multab-cat-select-row">
-          <Input
-            value={relayUrl}
-            onChange={(e) => setRelayUrl(e.target.value)}
-            placeholder="https://multab-sync-relay.<你的子域>.workers.dev"
-          />
-          <Button variant="outlined" disabled={busy || !relayUrl.trim()} onClick={handleTestRelay}>
-            测试连接
-          </Button>
-        </div>
-
-        {relayStatus ? <div className="wb-details__msg">{relayStatus}</div> : null}
-
         <div className="wb-multab-sync-grid">
           <div className="wb-multab-sync-box">
-            <strong>发送方：生成 6 位码</strong>
-            {formattedCode ? (
-              <div className="wb-multab-code-row">
-                <code className="wb-multab-code">{formattedCode}</code>
-                <Button
-                  variant="text"
-                  onClick={() => {
-                    void navigator.clipboard?.writeText(pushResult!.code)
-                    setCopied(true)
-                  }}
-                >
-                  {copied ? <Check size={14} /> : <Copy size={14} />}
-                  <span>{copied ? '已复制' : '复制'}</span>
-                </Button>
-              </div>
+            <strong>本机生成 6 位同步码</strong>
+            {formattedCode && !codeExpired ? (
+              <>
+                <div className="wb-multab-code-row">
+                  <code className="wb-multab-code">{formattedCode}</code>
+                  <Button
+                    variant="text"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(pushResult!.code)
+                      setCopied(true)
+                    }}
+                  >
+                    {copied ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{copied ? '已复制' : '复制'}</span>
+                  </Button>
+                </div>
+                <span className="wb-dialog-card__sub">
+                  一次性有效 · 剩余 {formatCountdown(pushResult!.expiresAt, nowTs)}
+                </span>
+              </>
             ) : (
-              <span className="wb-dialog-card__sub">在另一台设备上输入生成的 6 位数字即可同步</span>
+              <span className="wb-dialog-card__sub">
+                {codeExpired
+                  ? '同步码已过期或已被使用，请重新生成'
+                  : '在另一台设备上输入生成的 6 位数字即可自动配对'}
+              </span>
             )}
-            <Button variant="tonal" disabled={busy || !relayUrl.trim()} onClick={handleGenerateCode}>
-              <RefreshCw size={14} /> 生成 6 位同步码
+            <Button variant="tonal" disabled={busy} onClick={() => void handleGenerateCode()}>
+              <RefreshCw size={14} /> {formattedCode && !codeExpired ? '重新生成 6 位码' : '生成 6 位同步码'}
             </Button>
           </div>
 
-          <div className="wb-multab-sync-box">
-            <strong>接收方：输入 6 位码合并</strong>
-            <Input
-              value={pullCode}
-              onChange={(e) => setPullCode(e.target.value.replace(/[^\d\s]/g, '').slice(0, 7))}
-              placeholder="输入 6 位数字验证码"
+          <form className="wb-multab-sync-box" onSubmit={(e) => void handlePullCode(e)}>
+            <strong>输入另一台设备的 6 位码</strong>
+            <input
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              className="wb-input wb-multab-code-input"
+              value={formattedInput}
+              onChange={(e) => setPullCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+              placeholder="输入 6 位数字"
+              aria-label="输入 6 位数字同步码"
             />
-            <Button
-              variant="filled"
-              disabled={busy || !relayUrl.trim() || pullCode.replace(/\s+/g, '').length !== 6}
-              onClick={handlePullCode}
-            >
-              拉取并合并
+            <Button type="submit" variant="filled" disabled={busy || pullCode.length !== 6}>
+              {multabState.syncPaired ? '合并同步组' : '配对并开启自动同步'}
             </Button>
-          </div>
+          </form>
         </div>
 
-        <details className="wb-details">
-          <summary>如何免费部署自己的 Cloudflare Worker 中转（3 步免服务器）</summary>
-          <div className="wb-details__body wb-details__msg">
-            <div>1. 进入仓库内 <code>workers/multab-sync</code> 目录，执行 <code>npx wrangler login</code> 登录 Cloudflare。</div>
-            <div>2. 执行 <code>npx wrangler kv namespace create MULTAB_SYNC_KV</code> 并将生成的 id 填入 <code>wrangler.toml</code>。</div>
-            <div>3. 执行 <code>npx wrangler deploy</code>，把得到的 <code>workers.dev</code> 地址填到上方输入框即可（每天免费 10 万次请求，零明文存储）。</div>
-          </div>
-        </details>
+        <div className="wb-update-hint">
+          全程本地 AES-256-GCM 端到端加密，云端仅保存加密密文；本地工作区 Cookie 与密码库不上传云端。
+        </div>
       </div>
 
       <div className="wb-dialog-card">
@@ -226,21 +294,19 @@ export function MultabSyncDialog({ open, multabState, onClose }: MultabSyncDialo
           <div>
             <div className="wb-dialog-card__title">本地书签导入与离线备份</div>
             <div className="wb-dialog-card__sub">
-              {multabState.lastSyncedAt
-                ? `上次同步：${new Date(multabState.lastSyncedAt).toLocaleString()}`
-                : '支持 Chrome / Edge 导出的 bookmarks.html 与 JSON 文件'}
+              支持 Chrome / Edge 导出的 bookmarks.html 与 JSON 文件
             </div>
           </div>
         </div>
 
         <div className="wb-details__actions">
-          <Button variant="tonal" disabled={busy} onClick={handleImportHtml}>
+          <Button variant="tonal" disabled={busy} onClick={() => void handleImportHtml()}>
             <Upload size={14} /> 导入 Chrome 书签 HTML
           </Button>
-          <Button variant="outlined" disabled={busy} onClick={handleImportJson}>
+          <Button variant="outlined" disabled={busy} onClick={() => void handleImportJson()}>
             导入 JSON
           </Button>
-          <Button variant="outlined" disabled={busy} onClick={handleExportJson}>
+          <Button variant="outlined" disabled={busy} onClick={() => void handleExportJson()}>
             <Download size={14} /> 导出备份 JSON
           </Button>
         </div>

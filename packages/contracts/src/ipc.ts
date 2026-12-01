@@ -23,6 +23,7 @@ import type {
   MultabState,
   MultabSyncPullResult,
   MultabSyncPushResult,
+  MultabVaultSyncResult,
   MultabWallpaperGallery,
   SaveMultabCategoryInput,
   SaveMultabItemInput,
@@ -187,6 +188,8 @@ export const IPC_CHANNELS = {
   MULTAB_TEST_RELAY: 'wb:multab:test-relay',
   MULTAB_SYNC_PUSH: 'wb:multab:sync-push',
   MULTAB_SYNC_PULL: 'wb:multab:sync-pull',
+  MULTAB_SYNC_NOW: 'wb:multab:sync-now',
+  MULTAB_SYNC_UNPAIR: 'wb:multab:sync-unpair',
   MULTAB_IMPORT_HTML_FILE: 'wb:multab:import-html-file',
   MULTAB_IMPORT_JSON_FILE: 'wb:multab:import-json-file',
   MULTAB_EXPORT_JSON_FILE: 'wb:multab:export-json-file',
@@ -319,6 +322,8 @@ export interface BrowserApi {
   testMultabSyncRelay(relayUrl: string): Promise<{ ok: boolean; error?: string }>
   pushMultabSyncCode(relayUrl?: string): Promise<MultabSyncPushResult>
   pullMultabSyncCode(code: string, relayUrl?: string): Promise<MultabSyncPullResult>
+  syncMultabNow(): Promise<MultabVaultSyncResult>
+  unpairMultabSync(): Promise<MultabState>
   importMultabBookmarksHtml(): Promise<MultabImportResult | null>
   importMultabJson(): Promise<MultabImportResult | null>
   exportMultabJson(): Promise<boolean>

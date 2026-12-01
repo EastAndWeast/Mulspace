@@ -1203,6 +1203,31 @@
   background: var(--wb-sys-color-surface-container-low);
 }
 
+.wb-multab-sync-status {
+  border-color: color-mix(in srgb, #10b981 36%, var(--wb-sys-color-outline-variant));
+  background: color-mix(in srgb, #10b981 7%, var(--wb-sys-color-surface-container-low));
+}
+
+.wb-multab-sync-status__lead {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+.wb-multab-sync-status__lead > svg {
+  flex: none;
+  margin-top: 2px;
+  color: #10b981;
+}
+
+.wb-multab-code-input {
+  text-align: center;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 16px;
+  font-weight: 650;
+  letter-spacing: 0.16em;
+}
+
 .wb-multab-code-row {
   display: flex;
   align-items: center;

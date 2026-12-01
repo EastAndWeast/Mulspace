@@ -161,7 +161,9 @@ async function bootstrap(): Promise<void> {
     isStoreManaged,
     isAllowedDownloadUrl: isSafeExternalReleaseUrl,
   })
-  const multabService = new MultabService(storage)
+  const multabService = new MultabService(storage, {
+    disableAutoSync: isSmokeTest,
+  })
 
   windowManager.attachServices({
     tabLifecycle,
@@ -893,6 +895,8 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.MULTAB_SYNC_PULL, (_e, code: string, relayUrl?: string) =>
     multabService.pullSyncCode(code, relayUrl),
   )
+  safeIpcHandle(IPC_CHANNELS.MULTAB_SYNC_NOW, () => multabService.syncVaultNow())
+  safeIpcHandle(IPC_CHANNELS.MULTAB_SYNC_UNPAIR, () => multabService.unpairSyncVault())
   safeIpcHandle(IPC_CHANNELS.MULTAB_IMPORT_HTML_FILE, async () => {
     const win = windowManager.getPrimaryBaseWindow()
     const res = await dialog.showOpenDialog(win!, {
