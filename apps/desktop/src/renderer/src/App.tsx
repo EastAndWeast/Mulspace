@@ -38,6 +38,7 @@ import {
   Download,
   ExternalLink,
   Globe,
+  History,
   Home,
   KeyRound,
   Languages,
@@ -83,6 +84,9 @@ const CaptureDialog = lazy(() =>
 )
 const DownloadsDialog = lazy(() =>
   import('./components/DownloadsDialog.js').then((m) => ({ default: m.DownloadsDialog })),
+)
+const HistoryDialog = lazy(() =>
+  import('./components/HistoryDialog.js').then((m) => ({ default: m.HistoryDialog })),
 )
 const ExtensionsDialog = lazy(() =>
   import('./components/ExtensionsDialog.js').then((m) => ({ default: m.ExtensionsDialog })),
@@ -217,6 +221,7 @@ export function App() {
   const [translatedTabIds, setTranslatedTabIds] = useState<Record<string, boolean>>({})
   const [downloads, setDownloads] = useState<DownloadRecord[]>([])
   const [downloadsOpen, setDownloadsOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
   const [hasUnseenDownloadDone, setHasUnseenDownloadDone] = useState(false)
   const [passwordsOpen, setPasswordsOpen] = useState(false)
   const [originPasswordCount, setOriginPasswordCount] = useState(0)
@@ -1062,6 +1067,12 @@ export function App() {
     })
   }, [openBookmarkModal])
 
+  useEffect(() => {
+    return window.browserApi.onOpenHistoryDialog(() => {
+      setHistoryOpen(true)
+    })
+  }, [])
+
   const anyModalOpen =
     wsDialogOpen ||
     settingsOpen ||
@@ -1074,6 +1085,7 @@ export function App() {
     Boolean(cropImageDataUrl) ||
     translateDialogOpen ||
     downloadsOpen ||
+    historyOpen ||
     passwordsOpen ||
     multabItemDialogOpen ||
     multabSyncOpen ||
@@ -1528,9 +1540,18 @@ export function App() {
             </div>
 
             <AddressBar
+              workspaceId={activeWorkspace.id}
               tabId={activeTab?.id}
               tabUrl={activeTab?.url}
+              themeId={snapshot.settings.themeId}
+              themeMode={snapshot.settings.themeMode}
+              seedColorOverride={dynamicSeed}
+              overlayBlocked={anyModalOpen}
               onNavigate={handleNavigate}
+              onActivateTab={(targetTabId) =>
+                void window.browserApi.activateTab(activeWorkspace.id, targetTabId)
+              }
+              onOpenHistory={() => setHistoryOpen(true)}
             />
 
             <div className="wb-toolbar__tools">
@@ -1620,6 +1641,14 @@ export function App() {
                   {hasUnseenDownloadDone ? <span className="wb-dl-dot" aria-hidden="true" /> : null}
                 </IconButton>
               )}
+
+              <IconButton
+                title="浏览历史"
+                active={historyOpen}
+                onClick={() => setHistoryOpen(true)}
+              >
+                <History size={15} />
+              </IconButton>
 
               <IconButton
                 className="wb-pw-trigger"
@@ -2193,6 +2222,17 @@ export function App() {
             onClearCompleted={async () => {
               await window.browserApi.clearCompletedDownloads()
             }}
+          />
+        ) : null}
+
+        {historyOpen ? (
+          <HistoryDialog
+            open={historyOpen}
+            workspace={activeWorkspace}
+            onClose={() => setHistoryOpen(false)}
+            onNavigate={handleNavigate}
+            onOpenInNewTab={handleOpenInNewTab}
+            onToast={showChromeToast}
           />
         ) : null}
 

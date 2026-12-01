@@ -8,6 +8,10 @@ import {
   type AppSettings,
   type BrowserWindowSnapshot,
   type CapturePageResult,
+  type OmniboxPopupAction,
+  type OmniboxPopupAnchor,
+  type OmniboxPopupState,
+  type OmniboxPopupUpdateInput,
   type PasswordEntrySummary,
   type PasswordFillResult,
   type PasswordSavePrompt,
@@ -53,6 +57,7 @@ import {
 } from './context-menu.js'
 import { DownloadManager } from './download-manager.js'
 import { buildLoadErrorHtml } from './error-page.js'
+import type { HistoryService } from './history-service.js'
 import { normalizeCredentialOrigin, PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import {
@@ -64,6 +69,7 @@ import {
 import {
   isSafeExtensionRelativePath,
   isSafeWebNavigationUrl,
+  normalizeNavigationInput,
 } from './url-security.js'
 import {
   buildApplyTranslationsScript,
@@ -104,6 +110,11 @@ interface ManagedWindow {
   lastBoundsByTab: Map<TabId, ViewportBounds>
   overlayOpen: boolean
   initialBoundsSynced: boolean
+  omniboxView: WebContentsView | null
+  omniboxOpen: boolean
+  omniboxState: OmniboxPopupState | null
+  omniboxAnchor: OmniboxPopupAnchor | null
+  omniboxLoadPromise: Promise<void> | null
 }
 
 interface PendingPasswordPrompt {
@@ -113,26 +124,7 @@ interface PendingPasswordPrompt {
   timer: ReturnType<typeof setTimeout>
 }
 
-export function normalizeNavigationInput(
-  raw: string,
-  searchEngineId: SearchEngineId = DEFAULT_SEARCH_ENGINE_ID,
-): string {
-  const trimmed = raw.trim()
-  if (!trimmed) return NEW_TAB_URL
-  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
-    if (!isSafeWebNavigationUrl(trimmed, { allowAboutBlank: true, allowViewSource: true })) {
-      throw new Error('出于安全限制，禁止直接导航到该协议地址')
-    }
-    return trimmed
-  }
-  if (/^localhost(:\d+)?(\/.*)?$/i.test(trimmed) || /^(\d{1,3}\.){3}\d{1,3}(:\d+)?(\/.*)?$/.test(trimmed)) {
-    return `http://${trimmed}`
-  }
-  if (!trimmed.includes(' ') && trimmed.includes('.')) {
-    return `https://${trimmed}`
-  }
-  return buildSearchQueryUrl(trimmed, searchEngineId)
-}
+export { normalizeNavigationInput }
 
 export class BrowserWindowManager
   implements ITabViewAdapter, ISessionProxyApplier, ISessionExtensionAdapter
@@ -195,6 +187,7 @@ export class BrowserWindowManager
     private readonly getSettings: () => AppSettings,
     private readonly sessionCookieStore: SessionCookieStore,
     private readonly passwordVault: PasswordVault,
+    private readonly historyService?: HistoryService,
   ) {
     this.downloadManager = new DownloadManager({
       getDownloadsDir: () => app.getPath('downloads'),
@@ -420,6 +413,7 @@ export class BrowserWindowManager
       this.clearPendingPasswordPromptsForWorkspace(workspaceId)
       void this.sessionCookieStore.clearWorkspace(workspaceId)
       void this.passwordVault.clearWorkspace(workspaceId)
+      void this.historyService?.clearWorkspace(workspaceId)
 
       const resolvedPartition = partition ?? `persist:ws-${workspaceId}`
       this.proxyAuthByPartition.delete(resolvedPartition)
@@ -703,6 +697,11 @@ export class BrowserWindowManager
       lastBoundsByTab: new Map<TabId, ViewportBounds>(),
       overlayOpen: false,
       initialBoundsSynced: false,
+      omniboxView: null,
+      omniboxOpen: false,
+      omniboxState: null,
+      omniboxAnchor: null,
+      omniboxLoadPromise: null,
     }
 
     this.windows.set(windowId, managed)
@@ -743,9 +742,17 @@ export class BrowserWindowManager
     const syncChromeSize = (): void => {
       const [w, h] = baseWindow.getContentSize()
       chromeView.setBounds({ x: 0, y: 0, width: w ?? 1380, height: h ?? 880 })
+      if (managed.omniboxOpen) {
+        this.hideOmniboxPopup(windowId, true)
+      }
     }
 
     baseWindow.on('resize', syncChromeSize)
+    baseWindow.on('blur', () => {
+      if (managed.omniboxOpen) {
+        this.hideOmniboxPopup(windowId, true)
+      }
+    })
     baseWindow.on('focus', () => {
       if (!managed.attachedTabId || managed.overlayOpen) return
       const view = this.tabViews.get(managed.attachedTabId)
@@ -798,6 +805,23 @@ export class BrowserWindowManager
         this.deferredSnapshotTimers.delete(windowId)
       }
       this.chromeWebContentsToWindowId.delete(chromeView.webContents.id)
+      if (managed.omniboxView) {
+        const omniView = managed.omniboxView
+        managed.omniboxView = null
+        managed.omniboxOpen = false
+        managed.omniboxState = null
+        managed.omniboxAnchor = null
+        managed.omniboxLoadPromise = null
+        try {
+          baseWindow.contentView.removeChildView(omniView)
+        } catch {
+          // Ignore
+        }
+        if (!omniView.webContents.isDestroyed()) {
+          this.chromeWebContentsToWindowId.delete(omniView.webContents.id)
+          omniView.webContents.close({ waitForBeforeUnload: false })
+        }
+      }
       this.windows.delete(windowId)
       this.workspaceService.unbindWindow(windowId)
 
@@ -836,6 +860,11 @@ export class BrowserWindowManager
     await this.ensureActiveTabForWorkspace(workspaceId, windowId)
 
     this.pushSnapshotToWindow(windowId, true)
+    setTimeout(() => {
+      if (!baseWindow.isDestroyed()) {
+        this.ensureOmniboxView(managed)
+      }
+    }, 80)
     return windowId
   }
 
@@ -873,6 +902,9 @@ export class BrowserWindowManager
   }
 
   async switchWorkspace(windowId: WindowId, workspaceId: WorkspaceId): Promise<void> {
+    if (this.windows.get(windowId)?.omniboxOpen) {
+      this.hideOmniboxPopup(windowId, true)
+    }
     const currentWsId = this.workspaceService.getActiveWorkspaceForWindow(windowId)
     if (currentWsId === workspaceId) return
 
@@ -912,6 +944,9 @@ export class BrowserWindowManager
     const win = this.windows.get(windowId)
     if (!win || win.overlayOpen === open) return
     win.overlayOpen = open
+    if (open && win.omniboxOpen) {
+      this.hideOmniboxPopup(windowId, true)
+    }
 
     if (!win.attachedTabId) return
     const view = this.tabViews.get(win.attachedTabId)
@@ -1081,6 +1116,9 @@ export class BrowserWindowManager
     if (!win.mountedTabIds.has(tabId)) {
       win.baseWindow.contentView.addChildView(view)
       win.mountedTabIds.add(tabId)
+      if (win.omniboxView) {
+        win.baseWindow.contentView.addChildView(win.omniboxView)
+      }
       changed = true
     }
     const prevBounds = win.lastBoundsByTab.get(tabId)
@@ -1665,6 +1703,194 @@ export class BrowserWindowManager
     if (!win || win.chromeView.webContents.isDestroyed()) return
     win.chromeView.webContents.focus()
     win.chromeView.webContents.send(IPC_CHANNELS.CHROME_TOGGLE_BOOKMARK)
+  }
+
+  triggerOpenHistoryFocusedWindow(): void {
+    const win = this.getFocusedManagedWindow()
+    if (!win || win.chromeView.webContents.isDestroyed()) return
+    if (win.omniboxOpen) {
+      this.hideOmniboxPopup(win.id, true)
+    }
+    win.chromeView.webContents.focus()
+    win.chromeView.webContents.send(IPC_CHANNELS.OPEN_HISTORY_DIALOG)
+  }
+
+  private ensureOmniboxView(win: ManagedWindow): WebContentsView {
+    if (win.omniboxView && !win.omniboxView.webContents.isDestroyed()) {
+      return win.omniboxView
+    }
+    const omniboxView = new WebContentsView({
+      webPreferences: {
+        preload: join(__dirname, '../preload/index.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    omniboxView.setBackgroundColor('#00000000')
+    omniboxView.setVisible(false)
+    omniboxView.setBounds({ x: 0, y: 0, width: 1, height: 1 })
+    omniboxView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    omniboxView.webContents.on('will-navigate', (event, navUrl) => {
+      const devUrl = is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined
+      if (devUrl) {
+        try {
+          if (new URL(navUrl).origin === new URL(devUrl).origin) return
+        } catch {
+          // Block malformed URL
+        }
+      } else if (navUrl.startsWith('file://')) {
+        return
+      }
+      event.preventDefault()
+    })
+
+    win.omniboxView = omniboxView
+    this.chromeWebContentsToWindowId.set(omniboxView.webContents.id, win.id)
+    win.baseWindow.contentView.addChildView(omniboxView)
+
+    const loadPromise = (async () => {
+      const devUrl = is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined
+      if (devUrl) {
+        const target = new URL(devUrl)
+        target.searchParams.set('surface', 'omnibox')
+        await omniboxView.webContents.loadURL(target.toString())
+      } else {
+        await omniboxView.webContents.loadFile(join(__dirname, '../renderer/index.html'), {
+          query: { surface: 'omnibox' },
+        })
+      }
+    })().catch(() => undefined)
+    win.omniboxLoadPromise = loadPromise
+    return omniboxView
+  }
+
+  hideOmniboxPopup(windowId: WindowId, notifyChrome = false): void {
+    const win = this.windows.get(windowId)
+    if (!win) return
+    win.omniboxOpen = false
+    win.omniboxAnchor = null
+    const closedState: OmniboxPopupState = {
+      open: false,
+      query: '',
+      selectedIndex: -1,
+      suggestions: [],
+      theme: win.omniboxState?.theme,
+      workspaceId: win.omniboxState?.workspaceId,
+    }
+    win.omniboxState = closedState
+    if (win.omniboxView && !win.omniboxView.webContents.isDestroyed()) {
+      win.omniboxView.setVisible(false)
+      win.omniboxView.webContents.send(IPC_CHANNELS.OMNIBOX_POPUP_UPDATED, closedState)
+    }
+    if (notifyChrome && !win.chromeView.webContents.isDestroyed()) {
+      win.chromeView.webContents.send(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, {
+        type: 'close',
+      } satisfies OmniboxPopupAction)
+    }
+  }
+
+  async updateOmniboxPopup(windowId: WindowId, input: OmniboxPopupUpdateInput): Promise<void> {
+    const win = this.windows.get(windowId)
+    if (!win || win.baseWindow.isDestroyed()) return
+    const nextState: OmniboxPopupState = {
+      open: input.open,
+      query: input.query,
+      selectedIndex: input.selectedIndex,
+      suggestions: input.suggestions,
+      theme: input.theme,
+      workspaceId: input.workspaceId,
+    }
+    win.omniboxState = nextState
+    win.omniboxAnchor = input.anchor ?? win.omniboxAnchor
+
+    if (!input.open || input.suggestions.length === 0 || !win.omniboxAnchor || win.overlayOpen) {
+      this.hideOmniboxPopup(windowId, false)
+      return
+    }
+
+    const wasOpen = win.omniboxOpen
+    const omniboxView = this.ensureOmniboxView(win)
+    await win.omniboxLoadPromise?.catch(() => undefined)
+
+    const latest = win.omniboxState
+    const anchor = win.omniboxAnchor
+    if (
+      win.baseWindow.isDestroyed() ||
+      omniboxView.webContents.isDestroyed() ||
+      !latest?.open ||
+      latest.suggestions.length === 0 ||
+      !anchor ||
+      win.overlayOpen
+    ) {
+      return
+    }
+
+    const [rawW, rawH] = win.baseWindow.getContentSize()
+    const contentW = rawW ?? 1380
+    const contentH = rawH ?? 880
+    const shadowPad = 10
+    const rowHeight = 42
+    const footerHeight = 32
+    const cardPad = 12
+    const desiredHeight = latest.suggestions.length * rowHeight + footerHeight + cardPad + shadowPad + 4
+    const y = Math.max(36, Math.round(anchor.y))
+    const maxHeight = Math.max(180, contentH - y - 12)
+    const height = Math.min(desiredHeight, maxHeight)
+    const x = Math.max(4, Math.round(anchor.x - shadowPad))
+    const width = Math.min(Math.max(340, Math.round(anchor.width + shadowPad * 2)), Math.max(340, contentW - x - 4))
+
+    if (!wasOpen) {
+      win.baseWindow.contentView.addChildView(omniboxView)
+    }
+    win.omniboxOpen = true
+    omniboxView.setBounds({ x, y, width, height })
+    omniboxView.setVisible(true)
+    omniboxView.webContents.send(IPC_CHANNELS.OMNIBOX_POPUP_UPDATED, latest)
+  }
+
+  getOmniboxPopupState(windowId: WindowId): OmniboxPopupState | null {
+    return this.windows.get(windowId)?.omniboxState ?? null
+  }
+
+  async handleOmniboxPopupAction(windowId: WindowId, action: OmniboxPopupAction): Promise<void> {
+    const win = this.windows.get(windowId)
+    if (!win || win.baseWindow.isDestroyed()) return
+
+    switch (action.type) {
+      case 'select': {
+        this.hideOmniboxPopup(windowId, false)
+        if (!win.chromeView.webContents.isDestroyed()) {
+          win.chromeView.webContents.send(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, action)
+        }
+        break
+      }
+      case 'delete-history': {
+        await this.historyService?.deleteEntry(action.workspaceId, action.entryId)
+        if (!win.chromeView.webContents.isDestroyed()) {
+          win.chromeView.webContents.send(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, {
+            type: 'history-deleted',
+            entryId: action.entryId,
+          } satisfies OmniboxPopupAction)
+          win.chromeView.webContents.focus()
+        }
+        break
+      }
+      case 'open-history': {
+        this.hideOmniboxPopup(windowId, false)
+        if (!win.chromeView.webContents.isDestroyed()) {
+          win.chromeView.webContents.focus()
+          win.chromeView.webContents.send(IPC_CHANNELS.OPEN_HISTORY_DIALOG)
+        }
+        break
+      }
+      case 'close': {
+        this.hideOmniboxPopup(windowId, true)
+        break
+      }
+      default:
+        break
+    }
   }
 
   openDevTools(tabId: TabId, windowId?: WindowId): void {
@@ -2253,6 +2479,12 @@ export class BrowserWindowManager
         canGoBack: wc.navigationHistory.canGoBack(),
         canGoForward: wc.navigationHistory.canGoForward(),
       })
+      if (currentUrl !== NEW_TAB_URL) {
+        void this.historyService?.recordVisit(workspaceId, {
+          url: currentUrl,
+          title: wc.getTitle(),
+        })
+      }
     }
 
     wc.on('dom-ready', () => {
@@ -2326,12 +2558,17 @@ export class BrowserWindowManager
     wc.on('did-navigate', syncNav)
     wc.on('did-navigate-in-page', syncNav)
     wc.on('page-title-updated', (_e, title) => {
-      if (wc.getURL() === NEW_TAB_URL) return
+      const currentUrl = wc.getURL()
+      if (currentUrl === NEW_TAB_URL) return
       void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { title })
+      void this.historyService?.updateMetadata(workspaceId, currentUrl, { title })
     })
     wc.on('page-favicon-updated', (_e, favicons) => {
       if (favicons[0]) {
         void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { faviconUrl: favicons[0] })
+        void this.historyService?.updateMetadata(workspaceId, wc.getURL(), {
+          faviconUrl: favicons[0],
+        })
       }
     })
     wc.on('did-start-loading', () => {
@@ -2347,13 +2584,20 @@ export class BrowserWindowManager
         void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { loading: false })
         return
       }
+      const pageTitle = currentUrl === NEW_TAB_URL ? '新标签页' : wc.getTitle() || currentUrl
       void this.tabLifecycle.updateTabMeta(workspaceId, tabId, {
         loading: false,
         url: currentUrl,
-        title: currentUrl === NEW_TAB_URL ? '新标签页' : wc.getTitle() || currentUrl,
+        title: pageTitle,
         canGoBack: wc.navigationHistory.canGoBack(),
         canGoForward: wc.navigationHistory.canGoForward(),
       })
+      if (currentUrl !== NEW_TAB_URL) {
+        void this.historyService?.recordVisit(workspaceId, {
+          url: currentUrl,
+          title: wc.getTitle(),
+        })
+      }
     })
     wc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
       if (wc.isDestroyed() || !isMainFrame) return

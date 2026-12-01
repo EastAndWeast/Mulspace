@@ -1,0 +1,324 @@
+import type { HistoryEntry, WorkspaceId } from '@wb/contracts'
+import { randomUUID } from 'node:crypto'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+interface PersistedWorkspaceHistory {
+  schemaVersion: 1
+  workspaceId: WorkspaceId
+  entries: HistoryEntry[]
+}
+
+export interface RecordVisitInput {
+  url: string
+  title?: string
+  faviconUrl?: string
+  visitedAt?: number
+}
+
+export interface UpdateHistoryMetadataInput {
+  title?: string
+  faviconUrl?: string
+}
+
+const VISIT_DEDUP_WINDOW_MS = 2_000
+const FLUSH_DEBOUNCE_MS = 400
+
+/** Returns true when a URL belongs in browsing history. */
+export function isRecordableHistoryUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return false
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false
+    }
+    if (!parsed.hostname || parsed.hostname.toLowerCase() === 'mulspace.internal') {
+      return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Normalizes a recordable HTTP(S) URL for deduplication, returning null otherwise. */
+export function normalizeHistoryUrl(rawUrl: string): string | null {
+  if (!isRecordableHistoryUrl(rawUrl)) return null
+  try {
+    const parsed = new URL(rawUrl.trim())
+    let normalized = parsed.toString()
+    if (!parsed.hash && normalized.endsWith('#')) {
+      normalized = normalized.slice(0, -1)
+    }
+    return normalized
+  } catch {
+    return null
+  }
+}
+
+function isUrlLikeTitle(title: string, url: string): boolean {
+  const cleanTitle = title.trim()
+  if (!cleanTitle) return true
+  if (cleanTitle === url) return true
+  try {
+    const parsed = new URL(url)
+    return cleanTitle === parsed.host || cleanTitle === parsed.hostname
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Workspace-isolated browsing history store persisted as per-workspace JSON files.
+ */
+export class HistoryService {
+  private readonly cache = new Map<WorkspaceId, HistoryEntry[]>()
+  private readonly pendingLoads = new Map<WorkspaceId, Promise<HistoryEntry[]>>()
+  private readonly dirty = new Set<WorkspaceId>()
+  private readonly flushTimers = new Map<WorkspaceId, ReturnType<typeof setTimeout>>()
+  private readonly writeChains = new Map<WorkspaceId, Promise<void>>()
+
+  constructor(
+    private readonly historyDir: string,
+    private readonly maxEntriesPerWorkspace = 1500,
+  ) {}
+
+  private getFilePath(workspaceId: WorkspaceId): string {
+    const safeId = workspaceId.replace(/[^a-zA-Z0-9_-]/g, '_')
+    return join(this.historyDir, `history-${safeId}.json`)
+  }
+
+  private async loadWorkspace(workspaceId: WorkspaceId): Promise<HistoryEntry[]> {
+    const cached = this.cache.get(workspaceId)
+    if (cached) return cached
+
+    const inflight = this.pendingLoads.get(workspaceId)
+    if (inflight) return inflight
+
+    const loadPromise = (async (): Promise<HistoryEntry[]> => {
+      try {
+        const raw = await readFile(this.getFilePath(workspaceId), 'utf8')
+        const parsed = JSON.parse(raw) as Partial<PersistedWorkspaceHistory>
+        const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : []
+        const sanitized: HistoryEntry[] = []
+        for (const item of rawEntries) {
+          if (!item || typeof item.url !== 'string') continue
+          const normalized = normalizeHistoryUrl(item.url)
+          if (!normalized) continue
+          sanitized.push({
+            id: typeof item.id === 'string' && item.id ? item.id : randomUUID(),
+            workspaceId,
+            url: normalized,
+            title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : normalized,
+            ...(typeof item.faviconUrl === 'string' && item.faviconUrl.trim()
+              ? { faviconUrl: item.faviconUrl.trim() }
+              : {}),
+            visitCount: typeof item.visitCount === 'number' && item.visitCount > 0 ? item.visitCount : 1,
+            lastVisitedAt:
+              typeof item.lastVisitedAt === 'number' && Number.isFinite(item.lastVisitedAt)
+                ? item.lastVisitedAt
+                : Date.now(),
+            firstVisitedAt:
+              typeof item.firstVisitedAt === 'number' && Number.isFinite(item.firstVisitedAt)
+                ? item.firstVisitedAt
+                : Date.now(),
+          })
+        }
+        sanitized.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
+        const capped = sanitized.slice(0, this.maxEntriesPerWorkspace)
+        this.cache.set(workspaceId, capped)
+        return capped
+      } catch {
+        const empty: HistoryEntry[] = []
+        this.cache.set(workspaceId, empty)
+        return empty
+      } finally {
+        this.pendingLoads.delete(workspaceId)
+      }
+    })()
+
+    this.pendingLoads.set(workspaceId, loadPromise)
+    return loadPromise
+  }
+
+  private scheduleFlush(workspaceId: WorkspaceId): void {
+    this.dirty.add(workspaceId)
+    const existing = this.flushTimers.get(workspaceId)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.flushTimers.delete(workspaceId)
+      void this.flushWorkspace(workspaceId)
+    }, FLUSH_DEBOUNCE_MS)
+    this.flushTimers.set(workspaceId, timer)
+  }
+
+  private async flushWorkspace(workspaceId: WorkspaceId): Promise<void> {
+    if (!this.dirty.has(workspaceId)) return
+    this.dirty.delete(workspaceId)
+    const entries = this.cache.get(workspaceId) ?? []
+    const payload: PersistedWorkspaceHistory = {
+      schemaVersion: 1,
+      workspaceId,
+      entries: [...entries],
+    }
+
+    const prevChain = this.writeChains.get(workspaceId) ?? Promise.resolve()
+    const nextChain = prevChain
+      .catch(() => undefined)
+      .then(async () => {
+        await mkdir(this.historyDir, { recursive: true })
+        const filePath = this.getFilePath(workspaceId)
+        const tmpPath = `${filePath}.${randomUUID()}.tmp`
+        await writeFile(tmpPath, JSON.stringify(payload), 'utf8')
+        await rename(tmpPath, filePath)
+      })
+      .catch(() => undefined)
+    this.writeChains.set(workspaceId, nextChain)
+    await nextChain
+  }
+
+  /** Records a page visit for the specified workspace. */
+  async recordVisit(workspaceId: WorkspaceId, input: RecordVisitInput): Promise<HistoryEntry | null> {
+    const normalized = normalizeHistoryUrl(input.url)
+    if (!normalized) return null
+
+    const entries = await this.loadWorkspace(workspaceId)
+    const now = typeof input.visitedAt === 'number' && Number.isFinite(input.visitedAt)
+      ? input.visitedAt
+      : Date.now()
+    const cleanTitle = input.title?.trim()
+    const cleanFavicon = input.faviconUrl?.trim()
+
+    const existing = entries.find((entry) => entry.url === normalized)
+    if (existing) {
+      if (now - existing.lastVisitedAt >= VISIT_DEDUP_WINDOW_MS) {
+        existing.visitCount += 1
+      }
+      if (now > existing.lastVisitedAt) {
+        existing.lastVisitedAt = now
+      }
+      if (cleanTitle && (!isUrlLikeTitle(cleanTitle, normalized) || !existing.title || existing.title === normalized)) {
+        existing.title = cleanTitle
+      }
+      if (cleanFavicon) {
+        existing.faviconUrl = cleanFavicon
+      }
+      entries.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
+      this.scheduleFlush(workspaceId)
+      return { ...existing }
+    }
+
+    const created: HistoryEntry = {
+      id: randomUUID(),
+      workspaceId,
+      url: normalized,
+      title: cleanTitle || normalized,
+      ...(cleanFavicon ? { faviconUrl: cleanFavicon } : {}),
+      visitCount: 1,
+      lastVisitedAt: now,
+      firstVisitedAt: now,
+    }
+    entries.unshift(created)
+    if (entries.length > this.maxEntriesPerWorkspace) {
+      entries.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
+      entries.length = this.maxEntriesPerWorkspace
+    }
+    this.scheduleFlush(workspaceId)
+    return { ...created }
+  }
+
+  /** Updates title or favicon metadata for an already-recorded URL without altering visit count. */
+  async updateMetadata(
+    workspaceId: WorkspaceId,
+    rawUrl: string,
+    input: UpdateHistoryMetadataInput,
+  ): Promise<void> {
+    const normalized = normalizeHistoryUrl(rawUrl)
+    if (!normalized) return
+
+    const entries = await this.loadWorkspace(workspaceId)
+    const existing = entries.find((entry) => entry.url === normalized)
+    if (!existing) return
+
+    let changed = false
+    const cleanTitle = input.title?.trim()
+    if (
+      cleanTitle &&
+      cleanTitle !== existing.title &&
+      (!isUrlLikeTitle(cleanTitle, normalized) || isUrlLikeTitle(existing.title, normalized))
+    ) {
+      existing.title = cleanTitle
+      changed = true
+    }
+    const cleanFavicon = input.faviconUrl?.trim()
+    if (cleanFavicon && cleanFavicon !== existing.faviconUrl) {
+      existing.faviconUrl = cleanFavicon
+      changed = true
+    }
+    if (changed) {
+      this.scheduleFlush(workspaceId)
+    }
+  }
+
+  /** Lists workspace history entries ordered by most recent visit, optionally filtered by query tokens. */
+  async list(workspaceId: WorkspaceId, query = '', limit = 200): Promise<HistoryEntry[]> {
+    const entries = await this.loadWorkspace(workspaceId)
+    const ordered = [...entries].sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
+    const tokens = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean)
+
+    const filtered =
+      tokens.length === 0
+        ? ordered
+        : ordered.filter((entry) => {
+            const haystack = `${entry.title} ${entry.url}`.toLowerCase()
+            return tokens.every((tok) => haystack.includes(tok))
+          })
+
+    return filtered.slice(0, Math.max(1, limit)).map((entry) => ({ ...entry }))
+  }
+
+  /** Deletes a single history entry from the workspace. */
+  async deleteEntry(workspaceId: WorkspaceId, entryId: string): Promise<void> {
+    const entries = await this.loadWorkspace(workspaceId)
+    const idx = entries.findIndex((entry) => entry.id === entryId)
+    if (idx < 0) return
+    entries.splice(idx, 1)
+    this.scheduleFlush(workspaceId)
+  }
+
+  /** Removes all browsing history for the given workspace and deletes its persisted file. */
+  async clearWorkspace(workspaceId: WorkspaceId): Promise<void> {
+    const timer = this.flushTimers.get(workspaceId)
+    if (timer) {
+      clearTimeout(timer)
+      this.flushTimers.delete(workspaceId)
+    }
+    this.dirty.delete(workspaceId)
+    this.cache.set(workspaceId, [])
+    const prevChain = this.writeChains.get(workspaceId) ?? Promise.resolve()
+    const nextChain = prevChain
+      .catch(() => undefined)
+      .then(async () => {
+        await rm(this.getFilePath(workspaceId), { force: true })
+      })
+      .catch(() => undefined)
+    this.writeChains.set(workspaceId, nextChain)
+    await nextChain
+  }
+
+  /** Immediately flushes all dirty workspace history files to disk. */
+  async flushAll(): Promise<void> {
+    for (const [workspaceId, timer] of this.flushTimers.entries()) {
+      clearTimeout(timer)
+      this.flushTimers.delete(workspaceId)
+      this.dirty.add(workspaceId)
+    }
+    const pendingIds = [...this.dirty]
+    await Promise.all(pendingIds.map((workspaceId) => this.flushWorkspace(workspaceId)))
+  }
+}

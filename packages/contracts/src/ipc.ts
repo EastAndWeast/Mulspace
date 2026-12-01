@@ -10,6 +10,13 @@ import type {
 import type { InstalledExtension } from './extension.js'
 import type { DownloadRecord } from './download.js'
 import type {
+  HistoryEntry,
+  OmniboxPopupAction,
+  OmniboxPopupState,
+  OmniboxPopupUpdateInput,
+  OmniboxSuggestion,
+} from './history.js'
+import type {
   PasswordEntrySummary,
   PasswordFillResult,
   PasswordSavePrompt,
@@ -116,6 +123,16 @@ export const IPC_CHANNELS = {
   TOOLBAR_SHOW_RELOAD_MENU: 'wb:toolbar:show-reload-menu',
   CHROME_FOCUS_OMNIBOX: 'wb:chrome:focus-omnibox',
   CHROME_TOGGLE_BOOKMARK: 'wb:chrome:toggle-bookmark',
+  OPEN_HISTORY_DIALOG: 'wb:ui:open-history-dialog',
+  // History & Omnibox
+  HISTORY_LIST: 'wb:history:list',
+  HISTORY_DELETE: 'wb:history:delete',
+  HISTORY_CLEAR: 'wb:history:clear',
+  OMNIBOX_SUGGEST: 'wb:omnibox:suggest',
+  OMNIBOX_POPUP_UPDATE: 'wb:omnibox:popup-update',
+  OMNIBOX_POPUP_GET_STATE: 'wb:omnibox:popup-get-state',
+  OMNIBOX_POPUP_UPDATED: 'wb:omnibox:popup-updated',
+  OMNIBOX_POPUP_ACTION: 'wb:omnibox:popup-action',
   TAB_SWEEP_MEMORY: 'wb:tab:sweep-memory',
   VIEWPORT_SET_BOUNDS: 'wb:viewport:set-bounds',
   WINDOW_SET_OVERLAY_OPEN: 'wb:window:set-overlay-open',
@@ -357,4 +374,20 @@ export interface BrowserApi {
   acceptPasswordPrompt(promptId: string, username?: string): Promise<PasswordEntrySummary | null>
   dismissPasswordPrompt(promptId: string, neverForOrigin?: boolean): Promise<void>
   removePasswordNeverSaveOrigin(workspaceId: WorkspaceId, origin: string): Promise<PasswordVaultStatus>
+  // History & Omnibox
+  listHistory(workspaceId: WorkspaceId, query?: string, limit?: number): Promise<HistoryEntry[]>
+  deleteHistoryEntry(workspaceId: WorkspaceId, entryId: string): Promise<void>
+  clearHistory(workspaceId: WorkspaceId): Promise<void>
+  onOpenHistoryDialog(listener: () => void): () => void
+  queryOmniboxSuggestions(input: {
+    workspaceId: WorkspaceId
+    activeTabId?: TabId | null
+    query: string
+    includeRemote?: boolean
+  }): Promise<OmniboxSuggestion[]>
+  updateOmniboxPopup(input: OmniboxPopupUpdateInput): Promise<void>
+  getOmniboxPopupState(): Promise<OmniboxPopupState | null>
+  onOmniboxPopupUpdated(listener: (state: OmniboxPopupState) => void): () => void
+  sendOmniboxPopupAction(action: OmniboxPopupAction): Promise<void>
+  onOmniboxPopupAction(listener: (action: OmniboxPopupAction) => void): () => void
 }

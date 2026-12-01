@@ -11,6 +11,9 @@ import {
   type McpServerConfig,
   type MultabPrefsPatch,
   type MultabState,
+  type OmniboxPopupAction,
+  type OmniboxPopupState,
+  type OmniboxPopupUpdateInput,
   type PasswordSavePrompt,
   type RunBatchJobInput,
   type SaveMultabCategoryInput,
@@ -279,6 +282,38 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_PROMPT_DISMISS, promptId, neverForOrigin),
   removePasswordNeverSaveOrigin: (workspaceId: WorkspaceId, origin: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.PASSWORD_REMOVE_NEVER_SAVE, workspaceId, origin),
+  // History & Omnibox
+  listHistory: (workspaceId: WorkspaceId, query?: string, limit?: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.HISTORY_LIST, workspaceId, query, limit),
+  deleteHistoryEntry: (workspaceId: WorkspaceId, entryId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.HISTORY_DELETE, workspaceId, entryId),
+  clearHistory: (workspaceId: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.HISTORY_CLEAR, workspaceId),
+  onOpenHistoryDialog: (listener) => {
+    const wrapped = (): void => listener()
+    ipcRenderer.on(IPC_CHANNELS.OPEN_HISTORY_DIALOG, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.OPEN_HISTORY_DIALOG, wrapped)
+  },
+  queryOmniboxSuggestions: (input) => ipcRenderer.invoke(IPC_CHANNELS.OMNIBOX_SUGGEST, input),
+  updateOmniboxPopup: (input: OmniboxPopupUpdateInput) =>
+    ipcRenderer.invoke(IPC_CHANNELS.OMNIBOX_POPUP_UPDATE, input),
+  getOmniboxPopupState: () => ipcRenderer.invoke(IPC_CHANNELS.OMNIBOX_POPUP_GET_STATE),
+  onOmniboxPopupUpdated: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, state: OmniboxPopupState): void => {
+      listener(state)
+    }
+    ipcRenderer.on(IPC_CHANNELS.OMNIBOX_POPUP_UPDATED, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.OMNIBOX_POPUP_UPDATED, wrapped)
+  },
+  sendOmniboxPopupAction: (action: OmniboxPopupAction) =>
+    ipcRenderer.invoke(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, action),
+  onOmniboxPopupAction: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, action: OmniboxPopupAction): void => {
+      listener(action)
+    }
+    ipcRenderer.on(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, wrapped)
+  },
 }
 
 contextBridge.exposeInMainWorld('browserApi', api)

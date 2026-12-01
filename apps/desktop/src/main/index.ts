@@ -7,6 +7,8 @@ import {
   type McpHostConfig,
   type McpServerConfig,
   type MultabPrefsPatch,
+  type OmniboxPopupAction,
+  type OmniboxPopupUpdateInput,
   type RunBatchJobInput,
   type SaveMultabCategoryInput,
   type SaveMultabItemInput,
@@ -34,6 +36,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
 import { installApplicationMenu } from './app-menu.js'
+import { HistoryService } from './history-service.js'
+import { queryOmniboxSuggestions } from './omnibox-service.js'
 import { MultabService } from './multab/multab-service.js'
 import {
   listBingWallpapers,
@@ -86,6 +90,7 @@ async function bootstrap(): Promise<void> {
   const vaultDir = join(dataDir, 'vault')
   const sessionCookieStore = new SessionCookieStore(vaultDir, storageCipher)
   const passwordVault = new PasswordVault(vaultDir, storageCipher)
+  const historyService = new HistoryService(join(dataDir, 'history'))
 
   const kernel = new BrowserKernel()
   const workspaceService = new WorkspaceService(storage)
@@ -95,6 +100,7 @@ async function bootstrap(): Promise<void> {
     () => currentSettings,
     sessionCookieStore,
     passwordVault,
+    historyService,
   )
 
   const tabLifecycle = new TabLifecycleManager(storage, {
@@ -268,6 +274,7 @@ async function bootstrap(): Promise<void> {
     updateService,
     updateDownloadDir,
     wallpapersDir,
+    historyService,
     windowManager,
   })
 
@@ -301,6 +308,7 @@ async function bootstrap(): Promise<void> {
     const flushWork = (async () => {
       await Promise.allSettled([
         windowManager.flushAllActiveSessions(),
+        historyService.flushAll(),
         tabLifecycle.flushPendingWrites().then(() => storage.flushNow()),
       ])
       await kernel.stop().catch(() => undefined)
@@ -329,6 +337,7 @@ function registerIpcHandlers(deps: {
   updateService: UpdateService
   updateDownloadDir: string
   wallpapersDir: string
+  historyService: HistoryService
   windowManager: BrowserWindowManager
 }): void {
   const {
@@ -343,6 +352,7 @@ function registerIpcHandlers(deps: {
     updateService,
     updateDownloadDir,
     wallpapersDir,
+    historyService,
     windowManager,
   } = deps
 
@@ -961,6 +971,63 @@ function registerIpcHandlers(deps: {
       wallpaperCustomFile: saved.fileName,
     })
     return { dataUrl: saved.dataUrl, state }
+  })
+
+  // History & Omnibox
+  safeIpcHandle(
+    IPC_CHANNELS.HISTORY_LIST,
+    (_e, workspaceId: WorkspaceId, query?: string, limit?: number) =>
+      historyService.list(workspaceId, query, limit),
+  )
+  safeIpcHandle(IPC_CHANNELS.HISTORY_DELETE, (_e, workspaceId: WorkspaceId, entryId: string) =>
+    historyService.deleteEntry(workspaceId, entryId),
+  )
+  safeIpcHandle(IPC_CHANNELS.HISTORY_CLEAR, (_e, workspaceId: WorkspaceId) =>
+    historyService.clearWorkspace(workspaceId),
+  )
+  safeIpcHandle(
+    IPC_CHANNELS.OMNIBOX_SUGGEST,
+    async (
+      _e,
+      input: {
+        workspaceId: WorkspaceId
+        activeTabId?: TabId | null
+        query: string
+        includeRemote?: boolean
+      },
+    ) => {
+      const [history, multab] = await Promise.all([
+        historyService.list(input.workspaceId, '', 300),
+        Promise.resolve(multabService.getState()),
+      ])
+      const openTabs = tabLifecycle.getTabs(input.workspaceId)
+      const ws = workspaceService.get(input.workspaceId)
+      const ses = ws ? session.fromPartition(ws.partition, { cache: true }) : null
+      const fetchFn = ses ? (url: string, init?: RequestInit) => ses.fetch(url, init) : fetch
+
+      return queryOmniboxSuggestions({
+        query: input.query,
+        history,
+        bookmarks: multab.items,
+        openTabs,
+        activeTabId: input.activeTabId,
+        searchEngineId: currentSettings.defaultSearchEngine,
+        includeRemote: Boolean(input.includeRemote),
+        fetchFn,
+      })
+    },
+  )
+  safeIpcHandle(IPC_CHANNELS.OMNIBOX_POPUP_UPDATE, async (event, input: OmniboxPopupUpdateInput) => {
+    const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
+    await windowManager.updateOmniboxPopup(winId, input)
+  })
+  safeIpcHandle(IPC_CHANNELS.OMNIBOX_POPUP_GET_STATE, (event) => {
+    const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
+    return windowManager.getOmniboxPopupState(winId)
+  })
+  safeIpcHandle(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, async (event, action: OmniboxPopupAction) => {
+    const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
+    await windowManager.handleOmniboxPopupAction(winId, action)
   })
 }
 

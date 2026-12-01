@@ -1,0 +1,317 @@
+import { NEW_TAB_URL, type HistoryEntry, type MultabItem, type Tab } from '@wb/contracts'
+import { mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  HistoryService,
+  isRecordableHistoryUrl,
+  normalizeHistoryUrl,
+} from '../history-service.js'
+import {
+  buildLocalOmniboxSuggestions,
+  isEligibleForRemoteSuggest,
+  parseRemoteSuggestions,
+  queryOmniboxSuggestions,
+} from '../omnibox-service.js'
+
+const tempDirs: string[] = []
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()!
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined)
+  }
+})
+
+describe('HistoryService URL helpers', () => {
+  it('filters out internal/non-HTTP URLs and strips empty hashes', () => {
+    expect(isRecordableHistoryUrl('https://github.com/EastAndWeast/Mulspace')).toBe(true)
+    expect(isRecordableHistoryUrl('http://localhost:3000/app')).toBe(true)
+    expect(isRecordableHistoryUrl('wb://newtab')).toBe(false)
+    expect(isRecordableHistoryUrl('http://mulspace.internal/proceed-unsafe?token=1')).toBe(false)
+    expect(isRecordableHistoryUrl('data:text/html,hello')).toBe(false)
+    expect(isRecordableHistoryUrl('file:///Users/test/a.html')).toBe(false)
+
+    expect(normalizeHistoryUrl('https://example.com/page#')).toBe('https://example.com/page')
+    expect(normalizeHistoryUrl('https://example.com/page#section')).toBe(
+      'https://example.com/page#section',
+    )
+  })
+})
+
+describe('HistoryService persistence and isolation', () => {
+  it('records visits, deduplicates rapid events within 2s, updates metadata, and persists across restarts', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-history-test-'))
+    tempDirs.push(dir)
+
+    const service1 = new HistoryService(dir, 5)
+    const first = await service1.recordVisit('ws_1', {
+      url: 'https://github.com/EastAndWeast/Mulspace',
+      title: 'https://github.com/EastAndWeast/Mulspace',
+      visitedAt: 10_000,
+    })
+    expect(first).not.toBeNull()
+    expect(first!.visitCount).toBe(1)
+
+    // Within 2s window: same visit does not increment visitCount
+    const rapid = await service1.recordVisit('ws_1', {
+      url: 'https://github.com/EastAndWeast/Mulspace#',
+      title: 'Mulspace Repo',
+      visitedAt: 11_200,
+    })
+    expect(rapid!.visitCount).toBe(1)
+    expect(rapid!.title).toBe('Mulspace Repo')
+
+    // After 2s window: increments visitCount
+    const revisit = await service1.recordVisit('ws_1', {
+      url: 'https://github.com/EastAndWeast/Mulspace',
+      visitedAt: 15_000,
+    })
+    expect(revisit!.visitCount).toBe(2)
+
+    await service1.updateMetadata('ws_1', 'https://github.com/EastAndWeast/Mulspace', {
+      faviconUrl: 'https://github.com/favicon.ico',
+    })
+
+    await service1.recordVisit('ws_1', {
+      url: 'https://www.baidu.com/s?wd=mulspace',
+      title: 'mulspace - 百度搜索',
+      visitedAt: 16_000,
+    })
+    // Workspace 2 stays isolated
+    await service1.recordVisit('ws_2', {
+      url: 'https://docs.example.com/',
+      title: 'Docs',
+      visitedAt: 17_000,
+    })
+
+    await service1.flushAll()
+
+    const service2 = new HistoryService(dir, 5)
+    const ws1All = await service2.list('ws_1')
+    expect(ws1All.map((e) => e.url)).toEqual([
+      'https://www.baidu.com/s?wd=mulspace',
+      'https://github.com/EastAndWeast/Mulspace',
+    ])
+    expect(ws1All[1]!.faviconUrl).toBe('https://github.com/favicon.ico')
+    expect(ws1All[1]!.visitCount).toBe(2)
+
+    // Token search filters by title & url
+    const filtered = await service2.list('ws_1', 'mulspace github')
+    expect(filtered).toHaveLength(1)
+    expect(filtered[0]!.title).toBe('Mulspace Repo')
+
+    // Single delete & workspace clear
+    await service2.deleteEntry('ws_1', ws1All[0]!.id)
+    expect((await service2.list('ws_1')).map((e) => e.url)).toEqual([
+      'https://github.com/EastAndWeast/Mulspace',
+    ])
+
+    await service2.clearWorkspace('ws_1')
+    expect(await service2.list('ws_1')).toEqual([])
+    expect(await service2.list('ws_2')).toHaveLength(1)
+  })
+
+  it('evicts oldest entries when exceeding workspace cap', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-history-cap-'))
+    tempDirs.push(dir)
+
+    const service = new HistoryService(dir, 3)
+    for (let i = 1; i <= 5; i++) {
+      await service.recordVisit('ws_cap', {
+        url: `https://example.com/${i}`,
+        title: `Page ${i}`,
+        visitedAt: i * 10_000,
+      })
+    }
+
+    const list = await service.list('ws_cap')
+    expect(list.map((e) => e.url)).toEqual([
+      'https://example.com/5',
+      'https://example.com/4',
+      'https://example.com/3',
+    ])
+  })
+})
+
+describe('omnibox-service recommendations & privacy guards', () => {
+  const now = Date.now()
+  const sampleHistory: HistoryEntry[] = [
+    {
+      id: 'h1',
+      workspaceId: 'ws_1',
+      url: 'https://github.com/EastAndWeast/Mulspace',
+      title: 'Mulspace GitHub',
+      visitCount: 8,
+      lastVisitedAt: now - 5 * 60_000,
+      firstVisitedAt: now - 86_400_000,
+    },
+    {
+      id: 'h2',
+      workspaceId: 'ws_1',
+      url: 'https://news.ycombinator.com/',
+      title: 'Hacker News',
+      visitCount: 2,
+      lastVisitedAt: now - 30 * 60_000,
+      firstVisitedAt: now - 30 * 60_000,
+    },
+  ]
+
+  const sampleBookmarks: MultabItem[] = [
+    {
+      id: 'b1',
+      categoryId: 'cat_1',
+      title: 'Mulspace Repo Bookmark',
+      url: 'https://github.com/EastAndWeast/Mulspace',
+      pinned: true,
+      order: 0,
+      createdAt: now - 10_000,
+      updatedAt: now - 10_000,
+    },
+    {
+      id: 'b2',
+      categoryId: 'cat_1',
+      title: '百度',
+      url: 'https://www.baidu.com/',
+      pinned: false,
+      order: 1,
+      createdAt: now - 20_000,
+      updatedAt: now - 20_000,
+    },
+  ]
+
+  const sampleTabs: Tab[] = [
+    {
+      id: 'tab_active',
+      workspaceId: 'ws_1',
+      url: NEW_TAB_URL,
+      title: '新标签页',
+      state: 'active',
+      pinned: false,
+      muted: false,
+      audible: false,
+      canGoBack: false,
+      canGoForward: false,
+      loading: false,
+      aiBusy: false,
+      lockedFromDiscard: false,
+      lastActiveAt: now,
+    },
+    {
+      id: 'tab_other',
+      workspaceId: 'ws_1',
+      url: 'https://translate.google.com/',
+      title: 'Google 翻译',
+      state: 'frozen',
+      pinned: false,
+      muted: false,
+      audible: false,
+      canGoBack: false,
+      canGoForward: false,
+      loading: false,
+      aiBusy: false,
+      lockedFromDiscard: false,
+      lastActiveAt: now - 60_000,
+    },
+  ]
+
+  it('returns deduplicated recent history + bookmarks for empty query', () => {
+    const items = buildLocalOmniboxSuggestions({
+      query: '',
+      history: sampleHistory,
+      bookmarks: sampleBookmarks,
+      openTabs: sampleTabs,
+      activeTabId: 'tab_active',
+    })
+
+    // GitHub entry is in both history and bookmarks -> merged once as bookmark
+    expect(items.map((i) => i.url)).toEqual([
+      'https://github.com/EastAndWeast/Mulspace',
+      'https://news.ycombinator.com/',
+      'https://www.baidu.com/',
+    ])
+    expect(items[0]!.kind).toBe('bookmark')
+    expect(items[1]!.kind).toBe('history')
+    expect(items[1]!.historyEntryId).toBe('h2')
+  })
+
+  it('builds URL primary action, matching open-tab, bookmark, and history suggestions for typed input', () => {
+    const urlSuggestions = buildLocalOmniboxSuggestions({
+      query: 'github.com',
+      history: sampleHistory,
+      bookmarks: sampleBookmarks,
+      openTabs: sampleTabs,
+      activeTabId: 'tab_active',
+      searchEngineId: 'baidu',
+    })
+    expect(urlSuggestions[0]!.kind).toBe('url')
+    expect(urlSuggestions[0]!.url).toBe('https://github.com')
+
+    const tabMatchSuggestions = buildLocalOmniboxSuggestions({
+      query: '翻译',
+      history: sampleHistory,
+      bookmarks: sampleBookmarks,
+      openTabs: sampleTabs,
+      activeTabId: 'tab_active',
+      searchEngineId: 'baidu',
+    })
+    expect(tabMatchSuggestions[0]!.kind).toBe('search')
+    expect(tabMatchSuggestions.some((s) => s.kind === 'open-tab' && s.tabId === 'tab_other')).toBe(
+      true,
+    )
+  })
+
+  it('protects private queries and URLs from remote suggestion requests', () => {
+    expect(isEligibleForRemoteSuggest('天气预报')).toBe(true)
+    expect(isEligibleForRemoteSuggest('https://internal.corp/secret')).toBe(false)
+    expect(isEligibleForRemoteSuggest('localhost:8080')).toBe(false)
+    expect(isEligibleForRemoteSuggest('user@example.com')).toBe(false)
+    expect(isEligibleForRemoteSuggest('token=abc123456')).toBe(false)
+  })
+
+  it('parses Baidu sugrec and OpenSearch suggestion payloads cleanly', () => {
+    expect(
+      parseRemoteSuggestions(
+        {
+          q: '电子',
+          g: [{ q: '电子' }, { q: 'Electron 教程' }, { q: 'electron 教程' }, { q: '电子邮件' }],
+        },
+        '电子',
+      ),
+    ).toEqual(['Electron 教程', '电子邮件'])
+
+    expect(
+      parseRemoteSuggestions(['typescript', ['typescript', 'TypeScript 文档', 'TypeScript playground']], 'typescript'),
+    ).toEqual(['TypeScript 文档', 'TypeScript playground'])
+  })
+
+  it('merges mocked remote search suggestions with local results without duplicates', async () => {
+    const fakeFetch = async () =>
+      new Response(JSON.stringify({ g: [{ q: 'Mulspace' }, { q: 'Mulspace 浏览器' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+
+    const results = await queryOmniboxSuggestions({
+      query: 'Mulspace',
+      history: sampleHistory,
+      bookmarks: sampleBookmarks,
+      openTabs: sampleTabs,
+      activeTabId: 'tab_active',
+      searchEngineId: 'baidu',
+      includeRemote: true,
+      fetchFn: fakeFetch,
+    })
+
+    expect(results[0]!.kind).toBe('search')
+    expect(results.some((r) => r.kind === 'bookmark')).toBe(true)
+    expect(results.some((r) => r.kind === 'remote-search' && r.query === 'Mulspace 浏览器')).toBe(
+      true,
+    )
+    // Exact duplicate of the typed query should be excluded
+    expect(results.filter((r) => r.kind === 'remote-search' && r.query === 'Mulspace')).toHaveLength(
+      0,
+    )
+  })
+})

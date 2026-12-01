@@ -88,6 +88,11 @@ export function installApplicationMenu(windowManager: BrowserWindowManager): voi
           click: () => windowManager.triggerBookmarkFocusedTab(),
         },
         {
+          label: '浏览历史',
+          accelerator: isMac ? 'Cmd+Y' : 'Ctrl+H',
+          click: () => windowManager.triggerOpenHistoryFocusedWindow(),
+        },
+        {
           label: '后退',
           accelerator: 'CmdOrCtrl+[',
           click: () => windowManager.goBackFocusedTab(),

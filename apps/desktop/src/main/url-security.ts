@@ -1,4 +1,9 @@
-import { NEW_TAB_URL } from '@wb/contracts'
+import {
+  buildSearchQueryUrl,
+  DEFAULT_SEARCH_ENGINE_ID,
+  NEW_TAB_URL,
+  type SearchEngineId,
+} from '@wb/contracts'
 
 const ALLOWED_EXTERNAL_RELEASE_HOSTS = new Set([
   'github.com',
@@ -56,4 +61,26 @@ export function isSafeExtensionRelativePath(relPath: string): boolean {
   if (!cleaned || cleaned.includes(':')) return false
   const segments = cleaned.split('/')
   return !segments.some((seg) => seg === '..' || seg === '.')
+}
+
+/** Normalizes omnibox input into a safe URL or default search-engine query URL. */
+export function normalizeNavigationInput(
+  raw: string,
+  searchEngineId: SearchEngineId = DEFAULT_SEARCH_ENGINE_ID,
+): string {
+  const trimmed = raw.trim()
+  if (!trimmed) return NEW_TAB_URL
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
+    if (!isSafeWebNavigationUrl(trimmed, { allowAboutBlank: true, allowViewSource: true })) {
+      throw new Error('出于安全限制，禁止直接导航到该协议地址')
+    }
+    return trimmed
+  }
+  if (/^localhost(:\d+)?(\/.*)?$/i.test(trimmed) || /^(\d{1,3}\.){3}\d{1,3}(:\d+)?(\/.*)?$/.test(trimmed)) {
+    return `http://${trimmed}`
+  }
+  if (!trimmed.includes(' ') && trimmed.includes('.')) {
+    return `https://${trimmed}`
+  }
+  return buildSearchQueryUrl(trimmed, searchEngineId)
 }

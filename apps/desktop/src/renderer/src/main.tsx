@@ -4,9 +4,15 @@ import '@wb/ui-kit/styles.css'
 import './styles/shell.css'
 import './styles/new-tab.css'
 import { App } from './App.js'
+import { OmniboxPopupApp } from './components/OmniboxPopupApp.js'
+
+const isOmniboxSurface =
+  new URLSearchParams(window.location.search).get('surface') === 'omnibox'
+
+if (isOmniboxSurface) {
+  document.documentElement.classList.add('wb-omnibox-surface')
+}
 
 createRoot(document.getElementById('root')!).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
+  <StrictMode>{isOmniboxSurface ? <OmniboxPopupApp /> : <App />}</StrictMode>,
 )
