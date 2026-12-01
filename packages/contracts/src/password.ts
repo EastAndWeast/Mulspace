@@ -40,6 +40,7 @@ export interface PasswordFillResult {
 
 export interface PasswordVaultStatus {
   available: boolean
+  error?: string
   entries: PasswordEntrySummary[]
   neverSaveOrigins: string[]
 }

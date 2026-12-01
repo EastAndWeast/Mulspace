@@ -3,6 +3,7 @@ import type { MultabCategory, MultabItem, SaveMultabItemInput } from '@wb/contra
 import { Button, Dialog, Input } from '@wb/ui-kit'
 import { Check, Plus, Sparkles } from 'lucide-react'
 import { formatIpcError } from '../utils/format-error.js'
+import { useWorkspaceIconUrl } from '../hooks/useWorkspaceIconUrl.js'
 import { workspaceColors } from './WorkspaceGlyph.js'
 
 export interface MultabItemDraft {
@@ -14,6 +15,7 @@ export interface MultabItemDraft {
 
 export interface MultabItemDialogProps {
   open: boolean
+  workspaceId: string
   categories: MultabCategory[]
   editingItem: MultabItem | null
   initialDraft?: MultabItemDraft | null
@@ -40,6 +42,7 @@ function getPreviewMonogram(title: string, url: string): string {
 
 export function MultabItemDialog({
   open,
+  workspaceId,
   categories,
   editingItem,
   initialDraft,
@@ -65,6 +68,7 @@ export function MultabItemDialog({
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const metaRequestSeqRef = useRef(0)
+  const resolvedPreviewIcon = useWorkspaceIconUrl(workspaceId, iconUrl.trim())
 
   useEffect(() => {
     if (!open) return
@@ -108,7 +112,7 @@ export function MultabItemDialog({
       setError(null)
     }
     try {
-      const meta = await window.browserApi.fetchMultabSiteMeta(candidate)
+      const meta = await window.browserApi.fetchMultabSiteMeta(candidate, workspaceId)
       if (metaRequestSeqRef.current !== seq) return
       if (meta.url && url.trim() === candidate && !candidate.includes('://')) {
         setUrl(meta.url)
@@ -246,11 +250,11 @@ export function MultabItemDialog({
         <div className="wb-multab-cat-select-row">
           <span
             className="wb-multab-icon-preview"
-            style={!iconUrl.trim() || iconPreviewFailed ? { backgroundColor: iconBg } : undefined}
+            style={!resolvedPreviewIcon || iconPreviewFailed ? { backgroundColor: iconBg } : undefined}
           >
-            {iconUrl.trim() && !iconPreviewFailed ? (
+            {resolvedPreviewIcon && !iconPreviewFailed ? (
               <img
-                src={iconUrl.trim()}
+                src={resolvedPreviewIcon}
                 alt=""
                 onError={() => setIconPreviewFailed(true)}
               />

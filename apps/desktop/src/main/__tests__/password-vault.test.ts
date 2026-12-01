@@ -2,7 +2,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import { normalizeCredentialOrigin, PasswordVault } from '../password-vault.js'
+import { normalizeCredentialOrigin, PasswordVault, PasswordVaultLockedError } from '../password-vault.js'
 import type { VaultCipher } from '../session-cookie-store.js'
 
 const TEST_CIPHER: VaultCipher = {
@@ -126,5 +126,53 @@ describe('PasswordVault', () => {
     // Clearing workspace wipes vault file & memory
     await vault.clearWorkspace('ws_alpha')
     expect((await vault.listStatus('ws_alpha')).entries).toHaveLength(0)
+  })
+
+  it('refuses to overwrite existing credentials when decryption fails and preserves them after unlock', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-pw-locked-'))
+    tempDirs.push(dir)
+
+    let unlocked = true
+    const lockableCipher: VaultCipher = {
+      encrypt: (plain) => TEST_CIPHER.encrypt(plain),
+      decrypt: (ct) => {
+        if (!unlocked) throw new Error('Keychain locked')
+        return TEST_CIPHER.decrypt(ct)
+      },
+    }
+
+    const v1 = new PasswordVault(dir, lockableCipher)
+    await v1.saveCredential({
+      workspaceId: 'ws_lock',
+      origin: 'https://accounts.google.com',
+      username: 'alice',
+      password: 'Password!Alice',
+    })
+
+    // Cold process while keychain is locked
+    unlocked = false
+    const v2 = new PasswordVault(dir, lockableCipher)
+    const lockedStatus = await v2.listStatus('ws_lock')
+    expect(lockedStatus.available).toBe(false)
+    expect(lockedStatus.error).toContain('解密')
+    await expect(
+      v2.saveCredential({
+        workspaceId: 'ws_lock',
+        origin: 'https://other.example',
+        username: 'bob',
+        password: 'Password!Bob',
+      }),
+    ).rejects.toThrow(PasswordVaultLockedError)
+
+    // After keychain unlocks, previously stored credential is intact and readable
+    unlocked = true
+    await v2.saveCredential({
+      workspaceId: 'ws_lock',
+      origin: 'https://other.example',
+      username: 'bob',
+      password: 'Password!Bob',
+    })
+    const recovered = await v2.listStatus('ws_lock')
+    expect(recovered.entries.map((e) => e.username).sort()).toEqual(['alice', 'bob'])
   })
 })

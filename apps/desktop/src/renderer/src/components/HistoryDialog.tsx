@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import type { HistoryEntry, Workspace } from '@wb/contracts'
 import { Badge, Button, Dialog, IconButton, Input } from '@wb/ui-kit'
 import { Clock, ExternalLink, Globe, Search, Trash2, X } from 'lucide-react'
+import { useWorkspaceIconUrl } from '../hooks/useWorkspaceIconUrl.js'
 
 export interface HistoryDialogProps {
   open: boolean
@@ -33,13 +34,22 @@ function formatVisitTime(timestamp: number, todayStart: number): string {
   return `${d.getMonth() + 1}/${d.getDate()} ${hh}:${mm}`
 }
 
-function HistoryFavicon({ url, faviconUrl }: { url: string; faviconUrl?: string }) {
+function HistoryFavicon({
+  workspaceId,
+  url,
+  faviconUrl,
+}: {
+  workspaceId: string
+  url: string
+  faviconUrl?: string
+}) {
   const [failed, setFailed] = useState(false)
-  if (faviconUrl && !failed) {
+  const resolvedFaviconUrl = useWorkspaceIconUrl(workspaceId, faviconUrl)
+  if (resolvedFaviconUrl && !failed) {
     return (
       <img
         className="wb-history-item__favicon"
-        src={faviconUrl}
+        src={resolvedFaviconUrl}
         alt=""
         onError={() => setFailed(true)}
       />
@@ -191,7 +201,11 @@ export function HistoryDialog({
                       }}
                     >
                       <span className="wb-history-item__icon" aria-hidden="true">
-                        <HistoryFavicon url={entry.url} faviconUrl={entry.faviconUrl} />
+                        <HistoryFavicon
+                          workspaceId={workspace.id}
+                          url={entry.url}
+                          faviconUrl={entry.faviconUrl}
+                        />
                       </span>
                       <div className="wb-history-item__text">
                         <span className="wb-history-item__title">{entry.title}</span>

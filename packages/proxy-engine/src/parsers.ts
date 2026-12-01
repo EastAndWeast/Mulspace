@@ -54,6 +54,36 @@ function decodeBase64Flexible(input: string): string {
   return Buffer.from(padded, 'base64').toString('utf8')
 }
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function allocateUniqueName(
+  rawName: string,
+  usedNames: Set<string>,
+  nextSuffixByBase: Map<string, number>,
+): string {
+  if (!usedNames.has(rawName)) {
+    usedNames.add(rawName)
+    if (!nextSuffixByBase.has(rawName)) {
+      nextSuffixByBase.set(rawName, 2)
+    }
+    return rawName
+  }
+  let suffix = nextSuffixByBase.get(rawName) ?? 2
+  while (usedNames.has(`${rawName} (${suffix})`)) {
+    suffix += 1
+  }
+  const unique = `${rawName} (${suffix})`
+  nextSuffixByBase.set(rawName, suffix + 1)
+  usedNames.add(unique)
+  return unique
+}
+
 function parseSingleUri(uri: string, index: number, subscriptionId?: string): ProxyNode | null {
   const trimmed = uri.trim()
   if (!trimmed) return null
@@ -105,16 +135,16 @@ function parseSingleUri(uri: string, index: number, subscriptionId?: string): Pr
   }
 
   const scheme = parsedUrl.protocol.replace(/:$/, '').toLowerCase()
-  const fragmentName = parsedUrl.hash ? decodeURIComponent(parsedUrl.hash.slice(1)) : ''
+  const fragmentName = parsedUrl.hash ? safeDecodeURIComponent(parsedUrl.hash.slice(1)) : ''
 
   if (scheme === 'ss') {
     let method = ''
     let password = ''
     if (parsedUrl.username && parsedUrl.password) {
-      method = decodeURIComponent(parsedUrl.username)
-      password = decodeURIComponent(parsedUrl.password)
+      method = safeDecodeURIComponent(parsedUrl.username)
+      password = safeDecodeURIComponent(parsedUrl.password)
     } else if (parsedUrl.username) {
-      const decoded = decodeBase64Flexible(decodeURIComponent(parsedUrl.username))
+      const decoded = decodeBase64Flexible(safeDecodeURIComponent(parsedUrl.username))
       const colonIdx = decoded.indexOf(':')
       if (colonIdx > 0) {
         method = decoded.slice(0, colonIdx)
@@ -160,18 +190,18 @@ function parseSingleUri(uri: string, index: number, subscriptionId?: string): Pr
       'skip-cert-verify': params.get('allowInsecure') === '1' || params.get('insecure') === '1',
     }
     if (protocol === 'vless') {
-      rawConfig.uuid = decodeURIComponent(parsedUrl.username)
+      rawConfig.uuid = safeDecodeURIComponent(parsedUrl.username)
       rawConfig.tls = params.get('security') === 'tls' || params.get('security') === 'reality'
       if (params.get('flow')) rawConfig.flow = params.get('flow')
       if (params.get('type')) rawConfig.network = params.get('type')
     } else if (protocol === 'trojan') {
-      rawConfig.password = decodeURIComponent(parsedUrl.username)
+      rawConfig.password = safeDecodeURIComponent(parsedUrl.username)
       if (params.get('type')) rawConfig.network = params.get('type')
     } else if (protocol === 'hysteria2') {
-      rawConfig.password = decodeURIComponent(parsedUrl.username)
+      rawConfig.password = safeDecodeURIComponent(parsedUrl.username)
     } else if (protocol === 'tuic') {
-      rawConfig.uuid = decodeURIComponent(parsedUrl.username)
-      rawConfig.password = decodeURIComponent(parsedUrl.password)
+      rawConfig.uuid = safeDecodeURIComponent(parsedUrl.username)
+      rawConfig.password = safeDecodeURIComponent(parsedUrl.password)
     }
     return {
       id: makeNodeId(name, server, port, index, subscriptionId),
@@ -201,8 +231,8 @@ function parseSingleUri(uri: string, index: number, subscriptionId?: string): Pr
         type: protocol,
         server,
         port,
-        username: parsedUrl.username ? decodeURIComponent(parsedUrl.username) : undefined,
-        password: parsedUrl.password ? decodeURIComponent(parsedUrl.password) : undefined,
+        username: parsedUrl.username ? safeDecodeURIComponent(parsedUrl.username) : undefined,
+        password: parsedUrl.password ? safeDecodeURIComponent(parsedUrl.password) : undefined,
         tls: scheme === 'https',
       },
       subscriptionId,
@@ -215,15 +245,11 @@ function parseSingleUri(uri: string, index: number, subscriptionId?: string): Pr
 function parseUriLines(lines: string[], subscriptionId?: string): ProxyNode[] {
   const nodes: ProxyNode[] = []
   const usedNames = new Set<string>()
+  const nextSuffixByBase = new Map<string, number>()
   lines.forEach((line, idx) => {
     const node = parseSingleUri(line, idx, subscriptionId)
     if (!node) return
-    let uniqueName = node.name
-    let suffix = 2
-    while (usedNames.has(uniqueName)) {
-      uniqueName = `${node.name} (${suffix++})`
-    }
-    usedNames.add(uniqueName)
+    const uniqueName = allocateUniqueName(node.name, usedNames, nextSuffixByBase)
     nodes.push({
       ...node,
       name: uniqueName,
@@ -250,6 +276,7 @@ export function parseProxyImport(content: string, subscriptionId?: string): Pars
     if (doc && Array.isArray(doc.proxies)) {
       const nodes: ProxyNode[] = []
       const usedNames = new Set<string>()
+      const nextSuffixByBase = new Map<string, number>()
       doc.proxies.forEach((item, idx) => {
         if (!item || typeof item !== 'object') return
         const rec = item as Record<string, unknown>
@@ -257,12 +284,8 @@ export function parseProxyImport(content: string, subscriptionId?: string): Pars
         const server = String(rec.server ?? '')
         const port = Number(rec.port ?? 0)
         if (!protocol || !server || !Number.isFinite(port) || port <= 0) return
-        let name = String(rec.name ?? `${protocol}-${server}:${port}`)
-        let suffix = 2
-        while (usedNames.has(name)) {
-          name = `${String(rec.name ?? protocol)} (${suffix++})`
-        }
-        usedNames.add(name)
+        const baseName = String(rec.name ?? `${protocol}-${server}:${port}`)
+        const name = allocateUniqueName(baseName, usedNames, nextSuffixByBase)
         nodes.push({
           id: makeNodeId(name, server, port, idx, subscriptionId),
           name,
@@ -315,16 +338,23 @@ export function parseCustomProxyUrl(rawUrl: string): ParsedCustomProxyUrl {
     throw new Error('自定义代理地址不能为空')
   }
   const withScheme = /^[a-z0-9]+:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`
-  const parsed = new URL(withScheme)
+  let parsed: URL
+  try {
+    parsed = new URL(withScheme)
+  } catch {
+    throw new Error(`无效的自定义代理地址: ${rawUrl}`)
+  }
+  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase()
+  if (scheme !== 'http' && scheme !== 'https' && scheme !== 'socks5') {
+    throw new Error(`仅支持 http、https 或 socks5 自定义代理协议，不支持: ${scheme}`)
+  }
   if (!parsed.hostname) {
     throw new Error(`无效的代理主机名: ${rawUrl}`)
   }
-  const scheme = parsed.protocol.replace(/:$/, '').toLowerCase()
-  const port = parsed.port || (scheme.startsWith('socks') ? '1080' : '8080')
-  const normalizedScheme = scheme === 'socks' ? 'socks5' : scheme
+  const port = parsed.port || (scheme === 'socks5' ? '1080' : '8080')
   return {
-    proxyRules: `${normalizedScheme}://${parsed.hostname}:${port}`,
-    username: parsed.username ? decodeURIComponent(parsed.username) : undefined,
-    password: parsed.password ? decodeURIComponent(parsed.password) : undefined,
+    proxyRules: `${scheme}://${parsed.hostname}:${port}`,
+    username: parsed.username ? safeDecodeURIComponent(parsed.username) : undefined,
+    password: parsed.password ? safeDecodeURIComponent(parsed.password) : undefined,
   }
 }

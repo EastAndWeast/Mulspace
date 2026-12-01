@@ -42,12 +42,14 @@ export function WallpaperDialog({
 }: WallpaperDialogProps) {
   const [refreshing, setRefreshing] = useState(false)
   const wallpaperEnabled = multabState.wallpaperEnabled ?? true
-  const activeId = multabState.wallpaperId ?? 'bing:0'
+  const bingWallpaperEnabled = Boolean(multabState.bingWallpaperEnabled)
+  const activeId = multabState.wallpaperId ?? 'builtin:night-harbor'
   const rotateMode: MultabWallpaperAutoRotate = multabState.wallpaperAutoRotate ?? 'daily'
 
   const selectWallpaper = (id: string): void => {
     onUpdatePrefs({
       wallpaperEnabled: true,
+      ...(id.startsWith('bing:') ? { bingWallpaperEnabled: true } : {}),
       wallpaperId: id,
       wallpaperLastRotatedAt: Date.now(),
     })
@@ -62,6 +64,13 @@ export function WallpaperDialog({
       onToast(formatIpcError(err))
     } finally {
       setRefreshing(false)
+    }
+  }
+
+  const handleToggleBing = (enabled: boolean): void => {
+    onUpdatePrefs({ bingWallpaperEnabled: enabled })
+    if (enabled) {
+      void handleRefresh()
     }
   }
 
@@ -85,6 +94,15 @@ export function WallpaperDialog({
               onChange={(e) => onUpdatePrefs({ wallpaperEnabled: e.target.checked })}
             />
             <span>启用导航主页壁纸背景（关闭则显示跟随主题的纯色背景）</span>
+          </label>
+
+          <label className="wb-check-row">
+            <input
+              type="checkbox"
+              checked={bingWallpaperEnabled}
+              onChange={(e) => handleToggleBing(e.target.checked)}
+            />
+            <span>启用必应每日在线壁纸（默认关闭；开启后将通过当前工作区网络从 cn.bing.com 获取壁纸）</span>
           </label>
 
           <div className="wb-wallpaper-row">
@@ -113,7 +131,11 @@ export function WallpaperDialog({
               <Button variant="tonal" onClick={onShuffleWallpaper}>
                 <Shuffle size={14} /> 换一张
               </Button>
-              <Button variant="tonal" disabled={refreshing} onClick={() => void handleRefresh()}>
+              <Button
+                variant="tonal"
+                disabled={refreshing || !bingWallpaperEnabled}
+                onClick={() => void handleRefresh()}
+              >
                 <RefreshCw size={14} /> {refreshing ? '刷新中…' : '刷新每日壁纸'}
               </Button>
               <Button
@@ -158,15 +180,17 @@ export function WallpaperDialog({
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
           <div>
-            <div className="wb-dialog-card__title">每日高清风景（必应精选）</div>
+            <div className="wb-dialog-card__title">每日高清风景（必应精选 · 可选联网）</div>
             <div className="wb-dialog-card__sub">
-              {gallery.bingWallpapers.length > 0
-                ? '近 8 期高清摄影作品，支持按天或按小时自动轮播'
-                : '当前离线或暂未获取到在线图库，已自动使用本地内置壁纸'}
+              {!bingWallpaperEnabled
+                ? '已关闭在线壁纸（默认仅使用本地内置壁纸）。如需使用必应每日壁纸，请勾选上方“启用必应每日在线壁纸”。'
+                : gallery.bingWallpapers.length > 0
+                  ? '近 8 期高清摄影作品（已通过工作区网络缓存），支持按天或按小时自动轮播'
+                  : '当前离线或工作区代理未就绪，暂未获取到在线图库，已自动使用本地内置壁纸'}
             </div>
           </div>
         </div>
-        {gallery.bingWallpapers.length > 0 ? (
+        {bingWallpaperEnabled && gallery.bingWallpapers.length > 0 ? (
           <div className="wb-wallpaper-grid">
             {gallery.bingWallpapers.map((item) => {
               const selected = wallpaperEnabled && activeId === item.id

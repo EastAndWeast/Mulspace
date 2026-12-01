@@ -73,6 +73,7 @@ export interface AgentMessage {
   content: string
   toolName?: string
   a2uiCard?: AgentA2UICard
+  isError?: boolean
   createdAt: number
 }
 

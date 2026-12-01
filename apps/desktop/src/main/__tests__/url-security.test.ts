@@ -4,6 +4,9 @@ import {
   isSafeExtensionRelativePath,
   isSafeExternalReleaseUrl,
   isSafeWebNavigationUrl,
+  normalizeNavigationInput,
+  sanitizeFaviconUrl,
+  sanitizeTabTitle,
 } from '../url-security.js'
 
 describe('url-security', () => {
@@ -49,5 +52,15 @@ describe('url-security', () => {
     expect(isSafeExtensionRelativePath('https://evil.com/popup.html')).toBe(false)
     expect(isSafeExtensionRelativePath('popup\0.html')).toBe(false)
     expect(isSafeExtensionRelativePath('..\\evil.html')).toBe(false)
+  })
+
+  it('normalizes localhost:PORT before scheme check and caps tab titles & favicons', () => {
+    expect(normalizeNavigationInput('localhost:3000/one.html')).toBe('http://localhost:3000/one.html')
+    expect(normalizeNavigationInput('127.0.0.1:8080/health')).toBe('http://127.0.0.1:8080/health')
+    expect(() => normalizeNavigationInput('javascript:alert(1)')).toThrow(/禁止直接导航/)
+
+    expect(sanitizeTabTitle('T'.repeat(2000)).length).toBe(512)
+    expect(sanitizeFaviconUrl(`data:image/png;base64,${'A'.repeat(40_000)}`)).toBeUndefined()
+    expect(sanitizeFaviconUrl('data:image/png;base64,iVBORw0KGgo=')).toBe('data:image/png;base64,iVBORw0KGgo=')
   })
 })

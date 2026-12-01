@@ -55,7 +55,7 @@ import {
   buildReloadMenuTemplate,
   buildTabContextMenuTemplate,
 } from './context-menu.js'
-import { DownloadManager } from './download-manager.js'
+import { DownloadManager, isDangerousDownloadFile } from './download-manager.js'
 import { buildLoadErrorHtml } from './error-page.js'
 import type { HistoryService } from './history-service.js'
 import { normalizeCredentialOrigin, PasswordVault } from './password-vault.js'
@@ -70,6 +70,8 @@ import {
   isSafeExtensionRelativePath,
   isSafeWebNavigationUrl,
   normalizeNavigationInput,
+  sanitizeFaviconUrl,
+  sanitizeTabTitle,
 } from './url-security.js'
 import {
   buildApplyTranslationsScript,
@@ -77,6 +79,7 @@ import {
   RESTORE_PAGE_TRANSLATIONS_SCRIPT,
   translateTexts,
 } from './translate-service.js'
+import { MAX_FAVICON_DATA_URL_BYTES, WorkspaceIconCache } from './workspace-icon-fetcher.js'
 
 const AUTO_ALLOWED_PERMISSIONS = new Set<string>([
   'fullscreen',
@@ -140,7 +143,7 @@ export class BrowserWindowManager
     string,
     { username: string; password: string; host?: string; port?: number }
   >()
-  private readonly allowedInsecureCertHosts = new Map<WorkspaceId, Set<string>>()
+  private readonly allowedInsecureCertByTab = new Map<TabId, { hostname: string; url: string }>()
   private readonly configuredSessionPartitions = new Set<string>()
   private readonly pendingCertErrors = new Map<
     TabId,
@@ -153,6 +156,10 @@ export class BrowserWindowManager
   private readonly pendingPermissionPrompts = new Map<string, Promise<boolean>>()
   private readonly lastAppliedIsolation = new Map<WorkspaceId, string>()
   private readonly appliedProxySigByPartition = new Map<string, string>()
+  private readonly blockedProxyReasonByPartition = new Map<string, string>()
+  private readonly proxyBlockHookedPartitions = new Set<string>()
+  private readonly pendingProxyActionTokens = new Map<TabId, string>()
+  private readonly workspaceIconCache = new WorkspaceIconCache()
   private readonly appliedUaByPartition = new Map<string, string>()
   private readonly pendingSnapshotWindows = new Set<WindowId>()
   private readonly deferredSnapshotTimers = new Map<WindowId, ReturnType<typeof setTimeout>>()
@@ -224,6 +231,27 @@ export class BrowserWindowManager
 
   getDownloadManager(): DownloadManager {
     return this.downloadManager
+  }
+
+  async openDownloadWithPrompt(downloadId: string): Promise<string> {
+    const record = this.downloadManager.list().find((d) => d.id === downloadId)
+    if (!record?.savePath) return '文件不存在'
+    if (isDangerousDownloadFile(record.savePath)) {
+      const parentWin = this.getPrimaryBaseWindow()
+      const res = await dialog.showMessageBox(parentWin!, {
+        type: 'warning',
+        title: '打开可执行文件确认',
+        message: `文件「${record.fileName}」属于可执行程序或脚本类型，运行不明来源的文件存在安全风险。`,
+        detail: `保存路径：${record.savePath}`,
+        buttons: ['取消', '仍要打开'],
+        defaultId: 0,
+        cancelId: 0,
+      })
+      if (res.response !== 1) {
+        return '已取消打开'
+      }
+    }
+    return this.downloadManager.openFile(downloadId)
   }
 
   getPasswordVault(): PasswordVault {
@@ -400,7 +428,11 @@ export class BrowserWindowManager
     this.kernel.events.on('workspace:deleted', ({ workspaceId, partition }) => {
       this.cachedWorkspaces = null
       this.precomputedHintsByWorkspace.delete(workspaceId)
-      this.allowedInsecureCertHosts.delete(workspaceId)
+      for (const [tId, wsId] of this.tabIdToWorkspaceId.entries()) {
+        if (wsId === workspaceId) {
+          this.allowedInsecureCertByTab.delete(tId)
+        }
+      }
       this.grantedPermissions.delete(workspaceId)
       this.deniedPermissions.delete(workspaceId)
       this.lastAppliedIsolation.delete(workspaceId)
@@ -508,11 +540,36 @@ export class BrowserWindowManager
     return this.tabViews.get(tabId)?.webContents
   }
 
+  private ensurePartitionProxyBlockHook(partition: string, ses: Electron.Session): void {
+    if (this.proxyBlockHookedPartitions.has(partition)) return
+    this.proxyBlockHookedPartitions.add(partition)
+    ses.webRequest.onBeforeRequest((details, callback) => {
+      if (!this.blockedProxyReasonByPartition.has(partition)) {
+        callback({})
+        return
+      }
+      const u = details.url
+      if (
+        u.startsWith('data:') ||
+        u.startsWith('about:') ||
+        u.startsWith('chrome-extension:') ||
+        u.startsWith('devtools:') ||
+        u.startsWith('http://mulspace.internal/')
+      ) {
+        callback({})
+        return
+      }
+      callback({ cancel: true })
+    })
+  }
+
   async applySessionProxy(workspace: Workspace, config: SessionProxyConfig): Promise<void> {
     const sig =
       config.mode === 'fixed_servers'
         ? `${config.mode}|${config.proxyRules ?? ''}|${config.proxyBypassRules ?? ''}|${config.auth?.username ?? ''}:${config.auth?.password ?? ''}`
-        : config.mode
+        : config.mode === 'blocked'
+          ? `${config.mode}|${config.blockReason ?? ''}`
+          : config.mode
 
     const prevSig = this.appliedProxySigByPartition.get(workspace.partition)
     if (!prevSig && config.mode === 'system') {
@@ -526,6 +583,25 @@ export class BrowserWindowManager
     this.appliedProxySigByPartition.set(workspace.partition, sig)
 
     const ses = session.fromPartition(workspace.partition, { cache: true })
+    this.ensurePartitionProxyBlockHook(workspace.partition, ses)
+
+    if (config.mode === 'blocked') {
+      this.blockedProxyReasonByPartition.set(
+        workspace.partition,
+        config.blockReason || '当前工作区代理不可用，已阻断网络以防直连泄露',
+      )
+      this.proxyAuthByPartition.delete(workspace.partition)
+      await ses.clearAuthCache()
+      await ses.closeAllConnections()
+      await ses.setProxy({
+        mode: 'fixed_servers',
+        proxyRules: 'http://127.0.0.1:1',
+        proxyBypassRules: '',
+      })
+      return
+    }
+
+    this.blockedProxyReasonByPartition.delete(workspace.partition)
     if (config.auth) {
       const hostPortMatch = config.proxyRules?.match(/([a-zA-Z0-9.-]+):(\d+)/)
       this.proxyAuthByPartition.set(workspace.partition, {
@@ -555,13 +631,13 @@ export class BrowserWindowManager
 
   async loadIntoSession(partition: string, dirPath: string): Promise<string | null> {
     const ses = session.fromPartition(partition, { cache: true })
-    const ext = await ses.loadExtension(dirPath, { allowFileAccess: false })
+    const ext = await ses.extensions.loadExtension(dirPath, { allowFileAccess: false })
     return ext.id
   }
 
   async removeFromSession(partition: string, runtimeExtensionId: string): Promise<void> {
     const ses = session.fromPartition(partition, { cache: true })
-    ses.removeExtension(runtimeExtensionId)
+    ses.extensions.removeExtension(runtimeExtensionId)
   }
 
   async openExtensionPopup(workspaceId: WorkspaceId, extensionId: string): Promise<void> {
@@ -629,8 +705,8 @@ export class BrowserWindowManager
     }
 
     const cspValue = devOrigin
-      ? `default-src 'self' ${devOrigin}; script-src 'self' 'unsafe-inline' ${devOrigin}; style-src 'self' 'unsafe-inline' ${devOrigin}; img-src 'self' https: http: data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ${devOrigin} ws:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
-      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' https: http: data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+      ? `default-src 'self' ${devOrigin}; script-src 'self' 'unsafe-inline' ${devOrigin}; style-src 'self' 'unsafe-inline' ${devOrigin}; img-src 'self' ${devOrigin} data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ${devOrigin} ws:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
+      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
       const headers = { ...(details.responseHeaders ?? {}) }
@@ -729,7 +805,7 @@ export class BrowserWindowManager
     })
 
     chromeView.webContents.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown') return
+      if (input.type !== 'keyDown' || managed.overlayOpen) return
       if (input.key === 'F5') {
         event.preventDefault()
         this.reloadFocusedTab(Boolean(input.control || input.shift || input.meta))
@@ -876,6 +952,17 @@ export class BrowserWindowManager
     return this.windows.values().next().value?.baseWindow
   }
 
+  /** Restores, shows, and focuses the primary window when a second instance launches. */
+  focusPrimaryWindow(): void {
+    const win = this.getPrimaryBaseWindow()
+    if (!win || win.isDestroyed()) return
+    if (win.isMinimized()) {
+      win.restore()
+    }
+    win.show()
+    win.focus()
+  }
+
   isTrustedChromeSender(sender: WebContents, senderFrame: WebFrameMain | null): boolean {
     if (sender.isDestroyed()) return false
     if (!this.chromeWebContentsToWindowId.has(sender.id)) return false
@@ -992,13 +1079,64 @@ export class BrowserWindowManager
       repoSlug: 'EastAndWeast/Mulspace',
     }
 
+    const activeWorkspaceIdsAcrossWindows = new Set<WorkspaceId>([activeWorkspaceId])
+    for (const otherWin of this.windows.values()) {
+      activeWorkspaceIdsAcrossWindows.add(this.workspaceService.getActiveWorkspaceForWindow(otherWin.id))
+    }
+
+    const rawTabsByWorkspace = this.tabLifecycle.getAllTabsByWorkspace()
+    const snapshotTabsByWorkspace: Record<WorkspaceId, Tab[]> = {}
+    for (const [wsId, tabs] of Object.entries(rawTabsByWorkspace)) {
+      if (activeWorkspaceIdsAcrossWindows.has(wsId)) {
+        snapshotTabsByWorkspace[wsId] = tabs
+      } else {
+        snapshotTabsByWorkspace[wsId] = tabs.map((t) =>
+          t.faviconUrl || t.snapshot?.faviconUrl
+            ? {
+                ...t,
+                faviconUrl: undefined,
+                ...(t.snapshot ? { snapshot: { ...t.snapshot, faviconUrl: undefined } } : {}),
+              }
+            : t,
+        )
+      }
+    }
+
+    const insecureCertByTab: Record<TabId, string> = {}
+    for (const [tId, info] of this.allowedInsecureCertByTab.entries()) {
+      insecureCertByTab[tId] = info.hostname
+    }
+
+    const rawSettings = this.getSettings()
+    const maskedSettings: AppSettings = {
+      ...rawSettings,
+      mcpHost: {
+        ...rawSettings.mcpHost,
+        authToken: rawSettings.mcpHost.authToken ? '••••••••' : '',
+      },
+      llmProviders: rawSettings.llmProviders.map((p) => ({
+        ...p,
+        ...(p.apiKey ? { apiKey: '••••••••' } : {}),
+      })),
+    }
+
+    const rawMcpStatus = this.cachedMcpHostStatus
+    const redactedMcpStatus: BrowserWindowSnapshot['mcpHostStatus'] = {
+      ...rawMcpStatus,
+      config: {
+        ...rawMcpStatus.config,
+        authToken: rawMcpStatus.config.authToken ? '••••••••' : '',
+      },
+      clientSnippet: '(授权令牌已从广播快照隐藏，请在「AI Hub -> MCP」面板查看)',
+    }
+
     return {
       windowId,
       activeWorkspaceId,
       activeTabId: win?.attachedTabId ?? this.tabLifecycle.getActiveTabId(activeWorkspaceId),
       workspaces: this.cachedWorkspaces,
-      tabsByWorkspace: this.tabLifecycle.getAllTabsByWorkspace(),
-      settings: this.getSettings(),
+      tabsByWorkspace: snapshotTabsByWorkspace,
+      settings: maskedSettings,
       themes: this.cachedThemes,
       memorySummary: this.tabLifecycle.getMemorySummary(),
       proxyStatus: this.cachedProxyStatus,
@@ -1006,9 +1144,10 @@ export class BrowserWindowManager
       proxySubscriptions: [],
       proxyNodes: [],
       extensions: this.cachedExtensions,
-      mcpHostStatus: this.cachedMcpHostStatus,
+      mcpHostStatus: redactedMcpStatus,
       updateState: this.cachedUpdateState,
       aiMessageSeq: this.aiMessageSeq,
+      ...(Object.keys(insecureCertByTab).length > 0 ? { insecureCertByTab } : {}),
     }
   }
 
@@ -1202,9 +1341,14 @@ export class BrowserWindowManager
         await this.ensureSessionCookiesRestored(ws)
       }
       if (!view.webContents.isDestroyed()) {
-        void view.webContents.loadURL(pendingUrl).catch(() => {
-          // Ignore ERR_ABORTED during rapid redirects/closes
-        })
+        const blockReason = ws ? this.getWorkspaceProxyBlockReason(ws.id) : null
+        if (blockReason && wsId && /^https?:\/\//i.test(pendingUrl)) {
+          this.renderProxyBlockedErrorPage(wsId, tabId, view.webContents, pendingUrl, blockReason)
+        } else {
+          void view.webContents.loadURL(pendingUrl).catch(() => {
+            // Ignore ERR_ABORTED during rapid redirects/closes
+          })
+        }
       }
     }
   }
@@ -1252,7 +1396,9 @@ export class BrowserWindowManager
     this.tabViews.delete(tabId)
     this.deferredNewTabSpecs.delete(tabId)
     this.tabIdToWorkspaceId.delete(tabId)
+    this.allowedInsecureCertByTab.delete(tabId)
     this.pendingCertErrors.delete(tabId)
+    this.pendingProxyActionTokens.delete(tabId)
     this.pendingLoadUrls.delete(tabId)
     this.failedTabUrls.delete(tabId)
   }
@@ -1352,12 +1498,9 @@ export class BrowserWindowManager
       })
     })
 
-    ses.setCertificateVerifyProc((request, callback) => {
-      const allowed = this.allowedInsecureCertHosts.get(workspaceId)
-      if (allowed && allowed.has(request.hostname.toLowerCase())) {
-        callback(0)
-        return
-      }
+    ses.setCertificateVerifyProc((_request, callback) => {
+      // Enforce default Chromium verification; any explicit temporary per-tab override
+      // is handled per-WebContents in the 'certificate-error' event handler.
       callback(-3)
     })
 
@@ -1503,6 +1646,17 @@ export class BrowserWindowManager
     const activeView = view
     const performLoad = (): void => {
       if (activeView.webContents.isDestroyed()) return
+      const blockReason = resolvedWorkspace ? this.getWorkspaceProxyBlockReason(resolvedWorkspace.id) : null
+      if (blockReason && resolvedWorkspace && /^https?:\/\//i.test(targetUrl)) {
+        this.renderProxyBlockedErrorPage(
+          resolvedWorkspace.id,
+          tabId,
+          activeView.webContents,
+          targetUrl,
+          blockReason,
+        )
+        return
+      }
       void activeView.webContents.loadURL(targetUrl).catch(() => undefined)
     }
 
@@ -1553,6 +1707,24 @@ export class BrowserWindowManager
     const ws = this.workspaceService.get(workspaceId)
     if (ws) {
       await session.fromPartition(ws.partition, { cache: true }).clearCache()
+    }
+    this.reload(tabId, true)
+  }
+
+  revokeTabCertBypass(tabId: TabId): void {
+    const removed = this.allowedInsecureCertByTab.delete(tabId)
+    if (!removed) return
+    for (const winId of this.windows.keys()) {
+      this.pushSnapshotToWindow(winId, true)
+    }
+    const wsId = this.tabIdToWorkspaceId.get(tabId)
+    const ws = wsId ? this.workspaceService.get(wsId) : undefined
+    if (ws) {
+      const ses = session.fromPartition(ws.partition, { cache: true })
+      void ses.closeAllConnections().catch(() => undefined).finally(() => {
+        this.reload(tabId, true)
+      })
+      return
     }
     this.reload(tabId, true)
   }
@@ -1620,9 +1792,14 @@ export class BrowserWindowManager
     )
   }
 
+  isFocusedWindowOverlayOpen(): boolean {
+    const win = this.getFocusedManagedWindow()
+    return Boolean(win?.overlayOpen)
+  }
+
   private getFocusedContext(): { win: ManagedWindow; workspaceId: WorkspaceId; tab: Tab | undefined } | null {
     const win = this.getFocusedManagedWindow()
-    if (!win || win.baseWindow.isDestroyed()) return null
+    if (!win || win.baseWindow.isDestroyed() || win.overlayOpen) return null
     const workspaceId = this.workspaceService.getActiveWorkspaceForWindow(win.id)
     const activeTabId = this.tabLifecycle.getActiveTabId(workspaceId)
     const tab = activeTabId ? this.tabLifecycle.getTab(workspaceId, activeTabId) : undefined
@@ -1693,21 +1870,21 @@ export class BrowserWindowManager
 
   focusFocusedOmnibox(): void {
     const win = this.getFocusedManagedWindow()
-    if (!win || win.chromeView.webContents.isDestroyed()) return
+    if (!win || win.overlayOpen || win.chromeView.webContents.isDestroyed()) return
     win.chromeView.webContents.focus()
     win.chromeView.webContents.send(IPC_CHANNELS.CHROME_FOCUS_OMNIBOX)
   }
 
   triggerBookmarkFocusedTab(): void {
     const win = this.getFocusedManagedWindow()
-    if (!win || win.chromeView.webContents.isDestroyed()) return
+    if (!win || win.overlayOpen || win.chromeView.webContents.isDestroyed()) return
     win.chromeView.webContents.focus()
     win.chromeView.webContents.send(IPC_CHANNELS.CHROME_TOGGLE_BOOKMARK)
   }
 
   triggerOpenHistoryFocusedWindow(): void {
     const win = this.getFocusedManagedWindow()
-    if (!win || win.chromeView.webContents.isDestroyed()) return
+    if (!win || win.overlayOpen || win.chromeView.webContents.isDestroyed()) return
     if (win.omniboxOpen) {
       this.hideOmniboxPopup(win.id, true)
     }
@@ -1916,6 +2093,92 @@ export class BrowserWindowManager
     return session.fromPartition(partition, { cache: true })
   }
 
+  getWorkspaceProxyBlockReason(workspaceId: WorkspaceId): string | null {
+    const ws = this.workspaceService.get(workspaceId)
+    if (!ws) return null
+    const partitionReason = this.blockedProxyReasonByPartition.get(ws.partition)
+    if (partitionReason) return partitionReason
+    const status = this.proxyService?.getStatus().workspaceStatuses[workspaceId]
+    if (status?.blocked) {
+      return status.error || '当前工作区代理不可用，已阻断网络以防直连泄露'
+    }
+    return null
+  }
+
+  isWorkspaceProxyBlocked(workspaceId: WorkspaceId): boolean {
+    return this.getWorkspaceProxyBlockReason(workspaceId) !== null
+  }
+
+  createWorkspaceFetch(workspaceId: WorkspaceId): typeof fetch {
+    return (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+      const blockedReason = this.getWorkspaceProxyBlockReason(workspaceId)
+      if (blockedReason) {
+        throw new Error(`工作区代理未就绪，已阻断联网请求：${blockedReason}`)
+      }
+      const ses = this.getWorkspaceSession(workspaceId)
+      return ses.fetch(input as Parameters<typeof ses.fetch>[0], init as Parameters<typeof ses.fetch>[1])
+    }) as typeof fetch
+  }
+
+  getActiveWorkspaceIdForSender(sender?: WebContents): WorkspaceId {
+    if (sender) {
+      const winId = this.chromeWebContentsToWindowId.get(sender.id)
+      if (winId) {
+        return this.workspaceService.getActiveWorkspaceForWindow(winId)
+      }
+    }
+    const focused = this.getFocusedManagedWindow()
+    if (focused) {
+      return this.workspaceService.getActiveWorkspaceForWindow(focused.id)
+    }
+    const firstWin = this.windows.values().next().value
+    if (firstWin) {
+      return this.workspaceService.getActiveWorkspaceForWindow(firstWin.id)
+    }
+    return this.workspaceService.getDefaultWorkspaceId()
+  }
+
+  async fetchWorkspaceIconDataUrl(
+    workspaceId: WorkspaceId,
+    rawUrl: string,
+    maxBytes = MAX_FAVICON_DATA_URL_BYTES,
+  ): Promise<string | null> {
+    if (!rawUrl || !rawUrl.trim()) return null
+    if (this.isWorkspaceProxyBlocked(workspaceId) && /^https?:\/\//i.test(rawUrl.trim())) {
+      return null
+    }
+    return this.workspaceIconCache.resolve(workspaceId, rawUrl, this.createWorkspaceFetch(workspaceId), maxBytes)
+  }
+
+  private renderProxyBlockedErrorPage(
+    workspaceId: WorkspaceId,
+    tabId: TabId,
+    wc: WebContents,
+    targetUrl: string,
+    reason: string,
+  ): void {
+    if (wc.isDestroyed()) return
+    const ws = this.workspaceService.get(workspaceId)
+    const token = randomUUID()
+    this.pendingProxyActionTokens.set(tabId, token)
+    this.failedTabUrls.set(tabId, targetUrl)
+    const html = buildLoadErrorHtml({
+      url: targetUrl,
+      errorCode: -20,
+      errorDescription: 'ERR_PROXY_FAIL_CLOSED',
+      workspaceName: ws?.name ?? workspaceId,
+      proxyMode: ws?.proxy.mode ?? 'managed-node',
+      proxyBlockedReason: reason,
+      openProxySettingsUrl: `http://mulspace.internal/open-proxy-settings?token=${encodeURIComponent(token)}`,
+    })
+    void this.tabLifecycle.updateTabMeta(workspaceId, tabId, {
+      loading: false,
+      url: targetUrl,
+      title: '代理未就绪，已阻断访问',
+    })
+    void wc.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => undefined)
+  }
+
   async clearWorkspaceData(workspaceId: WorkspaceId): Promise<void> {
     const timer = this.sessionCookieSaveTimers.get(workspaceId)
     if (timer) {
@@ -1923,6 +2186,7 @@ export class BrowserWindowManager
       this.sessionCookieSaveTimers.delete(workspaceId)
     }
     this.restoredSessionWorkspaces.delete(workspaceId)
+    this.workspaceIconCache.clearWorkspace(workspaceId)
     this.clearPendingPasswordPromptsForWorkspace(workspaceId)
     const ses = this.getWorkspaceSession(workspaceId)
     await Promise.allSettled([
@@ -2140,12 +2404,12 @@ export class BrowserWindowManager
       }
     }
     const currentHost = currentOrigin.host.replace(/:\d+$/, '').toLowerCase()
-    if (this.allowedInsecureCertHosts.get(workspaceId)?.has(currentHost)) {
+    if (this.allowedInsecureCertByTab.get(tabId)?.hostname === currentHost) {
       return {
         ok: false,
         filledUsername: false,
         filledPassword: false,
-        error: '当前站点曾跳过证书校验，出于安全限制已阻止填充密码',
+        error: '当前标签页曾跳过证书校验，出于安全限制已阻止填充密码',
       }
     }
 
@@ -2234,17 +2498,21 @@ export class BrowserWindowManager
     const cred = await this.passwordVault.getDecryptedCredential(workspaceId, entryId)
     if (!cred) return false
 
-    clipboard.writeText(cred.password)
+    await clipboard.writeText(cred.password)
     this.lastCopiedPassword = cred.password
     if (this.clipboardClearTimer) {
       clearTimeout(this.clipboardClearTimer)
     }
     this.clipboardClearTimer = setTimeout(() => {
-      if (this.lastCopiedPassword && clipboard.readText() === this.lastCopiedPassword) {
-        clipboard.clear()
-      }
-      this.lastCopiedPassword = null
-      this.clipboardClearTimer = null
+      void (async () => {
+        const expected = this.lastCopiedPassword
+        const current = await clipboard.readText().catch(() => '')
+        if (expected && current === expected) {
+          clipboard.clear()
+        }
+        this.lastCopiedPassword = null
+        this.clipboardClearTimer = null
+      })()
     }, 30_000)
     return true
   }
@@ -2324,11 +2592,10 @@ export class BrowserWindowManager
     if (items.length === 0) {
       return { translatedCount: 0, mode }
     }
-    const ses = this.getWorkspaceSession(workspaceId)
     const translated = await translateTexts(
       items.map((item) => item.text),
       targetLang.trim(),
-      (url, init) => ses.fetch(url, init),
+      this.createWorkspaceFetch(workspaceId),
     )
     const entries = items.map((item, idx) => ({
       id: item.id,
@@ -2401,6 +2668,167 @@ export class BrowserWindowManager
     await this.tabLifecycle.activateTab(workspaceId, activeId, windowId)
   }
 
+  private buildManagedOriginBarDataUrl(workspaceName: string, currentUrl: string): string {
+    const escapeText = (raw: string): string =>
+      raw
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;')
+
+    let originText = currentUrl
+    let isHttps = false
+    try {
+      const parsed = new URL(currentUrl)
+      isHttps = parsed.protocol === 'https:'
+      originText = parsed.origin && parsed.origin !== 'null' ? parsed.origin : currentUrl
+    } catch {
+      originText = currentUrl
+    }
+
+    const html = `<!doctype html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 36px; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif; }
+    body {
+      display: flex; align-items: center; gap: 8px; padding: 0 12px;
+      background: #f1f5f9; color: #0f172a; border-bottom: 1px solid #cbd5e1;
+      font-size: 12px; user-select: none; -webkit-user-select: none;
+    }
+    .ws {
+      padding: 2px 8px; border-radius: 999px; background: #e2e8f0; color: #1e293b;
+      font-weight: 600; flex-shrink: 0; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .lock { color: ${isHttps ? '#15803d' : '#b91c1c'}; flex-shrink: 0; font-size: 12px; }
+    .origin {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #334155;
+    }
+  </style>
+</head>
+<body>
+  <span class="ws">${escapeText(workspaceName)}</span>
+  <span class="lock" title="${isHttps ? 'HTTPS 安全连接' : '非 HTTPS 连接'}">${isHttps ? '🔒' : '⚠️'}</span>
+  <span class="origin">${escapeText(originText)}</span>
+</body>
+</html>`
+    return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
+  }
+
+  private createManagedOAuthPopupWindow(
+    workspaceId: WorkspaceId,
+    sourceTabId: TabId,
+    initialUrl: string,
+    size: { width: number; height: number },
+    options: Electron.BrowserWindowConstructorOptions,
+  ): WebContents {
+    const ws = this.workspaceService.get(workspaceId)
+    const workspaceName = ws?.name ?? workspaceId
+    const ORIGIN_BAR_HEIGHT = 36
+
+    const popupWin = new BaseWindow({
+      width: size.width,
+      height: size.height,
+      minWidth: 360,
+      minHeight: 420,
+      autoHideMenuBar: true,
+      title: `安全登录 · ${workspaceName}`,
+    })
+
+    const originBarView = new WebContentsView({
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+        javascript: false,
+      },
+    })
+    originBarView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+
+    const oauthView = new WebContentsView({
+      webContents: (options as unknown as { webContents?: WebContents }).webContents,
+      webPreferences: options.webPreferences,
+    } as Electron.WebContentsViewConstructorOptions)
+
+    popupWin.contentView.addChildView(originBarView)
+    popupWin.contentView.addChildView(oauthView)
+
+    const syncBounds = (): void => {
+      if (popupWin.isDestroyed()) return
+      const [w, h] = popupWin.getContentSize()
+      const width = Math.max(200, w ?? size.width)
+      const height = Math.max(200, h ?? size.height)
+      originBarView.setBounds({ x: 0, y: 0, width, height: ORIGIN_BAR_HEIGHT })
+      oauthView.setBounds({
+        x: 0,
+        y: ORIGIN_BAR_HEIGHT,
+        width,
+        height: Math.max(100, height - ORIGIN_BAR_HEIGHT),
+      })
+    }
+    syncBounds()
+    popupWin.on('resize', syncBounds)
+
+    const updateOriginBar = (urlToShow: string): void => {
+      if (popupWin.isDestroyed() || originBarView.webContents.isDestroyed()) return
+      void originBarView.webContents
+        .loadURL(this.buildManagedOriginBarDataUrl(workspaceName, urlToShow))
+        .catch(() => undefined)
+    }
+    updateOriginBar(initialUrl)
+
+    const childWc = oauthView.webContents
+    const effectiveUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
+    if (!childWc.isDestroyed()) {
+      childWc.setUserAgent(effectiveUa)
+      if (ws?.isolation.webrtcPolicy) {
+        childWc.setWebRTCIPHandlingPolicy(ws.isolation.webrtcPolicy)
+      }
+      childWc.on('will-navigate', (event, navUrl) => {
+        if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true })) {
+          event.preventDefault()
+          return
+        }
+        updateOriginBar(navUrl)
+      })
+      childWc.on('did-navigate', (_e, navUrl) => updateOriginBar(navUrl))
+      childWc.on('did-navigate-in-page', (_e, navUrl) => updateOriginBar(navUrl))
+      childWc.on('did-redirect-navigation', (_e, navUrl) => updateOriginBar(navUrl))
+      childWc.on('destroyed', () => {
+        if (!popupWin.isDestroyed()) popupWin.close()
+      })
+      childWc.setWindowOpenHandler(({ url: nestedUrl }) => {
+        if (!isSafeWebNavigationUrl(nestedUrl, { allowAboutBlank: true })) {
+          return { action: 'deny' }
+        }
+        const targetWinId =
+          [...this.windows.values()].find((w) => w.attachedTabId === sourceTabId)?.id ??
+          this.windows.keys().next().value
+        void this.tabLifecycle.createTab(
+          { workspaceId, url: nestedUrl, activate: true },
+          targetWinId,
+        )
+        return { action: 'deny' }
+      })
+    }
+
+    popupWin.on('closed', () => {
+      if (!originBarView.webContents.isDestroyed()) {
+        originBarView.webContents.close({ waitForBeforeUnload: false })
+      }
+      if (!childWc.isDestroyed()) {
+        childWc.close({ waitForBeforeUnload: false })
+      }
+    })
+
+    return childWc
+  }
+
   private wireWebContentsEvents(tabId: TabId, workspaceId: WorkspaceId, view: WebContentsView): void {
     const wc = view.webContents
 
@@ -2424,44 +2852,16 @@ export class BrowserWindowManager
               sandbox: true,
             },
           },
+          createWindow: (options) =>
+            this.createManagedOAuthPopupWindow(workspaceId, tabId, url, popup, options),
         }
       }
 
-      if (!isSafeWebNavigationUrl(url)) {
-        return { action: 'deny' }
-      }
       const targetWinId =
         [...this.windows.values()].find((w) => w.attachedTabId === tabId)?.id ??
         this.windows.keys().next().value
       void this.tabLifecycle.createTab({ workspaceId, url, activate: true }, targetWinId)
       return { action: 'deny' }
-    })
-
-    wc.on('did-create-window', (childWindow) => {
-      const ws = this.workspaceService.get(workspaceId)
-      const effectiveUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
-      const childWc = childWindow.webContents
-      if (!childWc.isDestroyed()) {
-        childWc.setUserAgent(effectiveUa)
-        if (ws?.isolation.webrtcPolicy) {
-          childWc.setWebRTCIPHandlingPolicy(ws.isolation.webrtcPolicy)
-        }
-        childWc.on('will-navigate', (event, navUrl) => {
-          if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true })) {
-            event.preventDefault()
-          }
-        })
-        childWc.setWindowOpenHandler(({ url: nestedUrl }) => {
-          if (!isSafeWebNavigationUrl(nestedUrl)) {
-            return { action: 'deny' }
-          }
-          const targetWinId =
-            [...this.windows.values()].find((w) => w.attachedTabId === tabId)?.id ??
-            this.windows.keys().next().value
-          void this.tabLifecycle.createTab({ workspaceId, url: nestedUrl, activate: true }, targetWinId)
-          return { action: 'deny' }
-        })
-      }
     })
 
     const syncNav = (): void => {
@@ -2473,6 +2873,21 @@ export class BrowserWindowManager
       }
       this.pendingCertErrors.delete(tabId)
       this.failedTabUrls.delete(tabId)
+      const certEntry = this.allowedInsecureCertByTab.get(tabId)
+      if (certEntry) {
+        let currentHost = ''
+        try {
+          currentHost = new URL(currentUrl).hostname.toLowerCase()
+        } catch {
+          currentHost = ''
+        }
+        if (!currentHost || currentHost !== certEntry.hostname) {
+          this.allowedInsecureCertByTab.delete(tabId)
+          for (const winId of this.windows.keys()) {
+            this.pushSnapshotToWindow(winId, true)
+          }
+        }
+      }
       void this.tabLifecycle.updateTabMeta(workspaceId, tabId, {
         url: currentUrl,
         title: currentUrl === NEW_TAB_URL ? '新标签页' : wc.getTitle() || currentUrl,
@@ -2507,7 +2922,7 @@ export class BrowserWindowManager
       } catch {
         hostname = ''
       }
-      if (hostname && this.allowedInsecureCertHosts.get(workspaceId)?.has(hostname)) {
+      if (hostname && this.allowedInsecureCertByTab.get(tabId)?.hostname === hostname) {
         event.preventDefault()
         callback(true)
         return
@@ -2528,6 +2943,25 @@ export class BrowserWindowManager
     })
 
     wc.on('will-navigate', (event, navUrl) => {
+      if (navUrl.startsWith('http://mulspace.internal/open-proxy-settings')) {
+        event.preventDefault()
+        let token = ''
+        try {
+          token = new URL(navUrl).searchParams.get('token') ?? ''
+        } catch {
+          return
+        }
+        const expected = this.pendingProxyActionTokens.get(tabId)
+        if (!expected || !token || expected !== token) return
+        const targetWin =
+          [...this.windows.values()].find((w) => w.attachedTabId === tabId) ??
+          this.getFocusedManagedWindow() ??
+          this.windows.values().next().value
+        if (targetWin && !targetWin.chromeView.webContents.isDestroyed()) {
+          targetWin.chromeView.webContents.send(IPC_CHANNELS.CHROME_OPEN_PROXY_DIALOG)
+        }
+        return
+      }
       if (navUrl.startsWith('http://mulspace.internal/proceed-unsafe')) {
         event.preventDefault()
         let token = ''
@@ -2539,19 +2973,28 @@ export class BrowserWindowManager
         const pending = this.pendingCertErrors.get(tabId)
         if (!pending || !token || pending.token !== token) return
 
-        let allowed = this.allowedInsecureCertHosts.get(workspaceId)
-        if (!allowed) {
-          allowed = new Set<string>()
-          this.allowedInsecureCertHosts.set(workspaceId, allowed)
-        }
-        allowed.add(pending.hostname)
+        this.allowedInsecureCertByTab.set(tabId, {
+          hostname: pending.hostname,
+          url: pending.url,
+        })
         this.pendingCertErrors.delete(tabId)
+        for (const winId of this.windows.keys()) {
+          this.pushSnapshotToWindow(winId, true)
+        }
         void wc.loadURL(pending.url).catch(() => undefined)
         return
       }
       if (navUrl.startsWith('data:text/html')) return
       if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true, allowViewSource: true })) {
         event.preventDefault()
+        return
+      }
+      if (/^https?:\/\//i.test(navUrl)) {
+        const blockReason = this.getWorkspaceProxyBlockReason(workspaceId)
+        if (blockReason) {
+          event.preventDefault()
+          this.renderProxyBlockedErrorPage(workspaceId, tabId, wc, navUrl, blockReason)
+        }
       }
     })
 
@@ -2560,16 +3003,35 @@ export class BrowserWindowManager
     wc.on('page-title-updated', (_e, title) => {
       const currentUrl = wc.getURL()
       if (currentUrl === NEW_TAB_URL) return
-      void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { title })
-      void this.historyService?.updateMetadata(workspaceId, currentUrl, { title })
+      const safeTitle = sanitizeTabTitle(title)
+      void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { title: safeTitle })
+      void this.historyService?.updateMetadata(workspaceId, currentUrl, { title: safeTitle })
     })
     wc.on('page-favicon-updated', (_e, favicons) => {
-      if (favicons[0]) {
-        void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { faviconUrl: favicons[0] })
-        void this.historyService?.updateMetadata(workspaceId, wc.getURL(), {
-          faviconUrl: favicons[0],
-        })
-      }
+      const rawFavicon = favicons[0]
+      if (!rawFavicon) return
+      const pageUrlAtEvent = wc.getURL()
+      void this.fetchWorkspaceIconDataUrl(workspaceId, rawFavicon).then((dataUrl) => {
+        if (!dataUrl || wc.isDestroyed()) return
+        const safeFavicon = sanitizeFaviconUrl(dataUrl)
+        if (!safeFavicon) return
+        const currentUrl = wc.getURL()
+        let sameOrigin = currentUrl === pageUrlAtEvent
+        if (!sameOrigin && currentUrl && pageUrlAtEvent) {
+          try {
+            sameOrigin = new URL(currentUrl).origin === new URL(pageUrlAtEvent).origin
+          } catch {
+            sameOrigin = false
+          }
+        }
+        if (pageUrlAtEvent && currentUrl && !currentUrl.startsWith('data:') && !sameOrigin) return
+        void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { faviconUrl: safeFavicon })
+        if (pageUrlAtEvent && !pageUrlAtEvent.startsWith('data:')) {
+          void this.historyService?.updateMetadata(workspaceId, pageUrlAtEvent, {
+            faviconUrl: safeFavicon,
+          })
+        }
+      })
     })
     wc.on('did-start-loading', () => {
       void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { loading: true })
@@ -2603,6 +3065,11 @@ export class BrowserWindowManager
       if (wc.isDestroyed() || !isMainFrame) return
       if (errorCode === -3 || !validatedURL || validatedURL.startsWith('data:')) return
       const ws = this.workspaceService.get(workspaceId)
+      const blockReason = this.getWorkspaceProxyBlockReason(workspaceId)
+      if (blockReason && /^https?:\/\//i.test(validatedURL)) {
+        this.renderProxyBlockedErrorPage(workspaceId, tabId, wc, validatedURL, blockReason)
+        return
+      }
 
       let pendingCert = this.pendingCertErrors.get(tabId)
       if (!pendingCert && errorCode <= -200 && errorCode >= -217) {
@@ -2653,6 +3120,10 @@ export class BrowserWindowManager
 
     wc.on('before-input-event', (event, input) => {
       if (input.type !== 'keyDown') return
+      const hostWin =
+        [...this.windows.values()].find((w) => w.attachedTabId === tabId) ??
+        this.getFocusedManagedWindow()
+      if (hostWin?.overlayOpen) return
       if (input.key === 'F5') {
         event.preventDefault()
         this.reload(tabId, Boolean(input.control || input.shift || input.meta))
@@ -2697,7 +3168,9 @@ export class BrowserWindowManager
             if (!isSafeWebNavigationUrl(url)) return
             void this.tabLifecycle.createTab({ workspaceId, url, activate: true }, targetWin.id)
           },
-          copyText: (text) => clipboard.writeText(text),
+          copyText: (text) => {
+            void clipboard.writeText(text)
+          },
           copyImageAt: () => wc.copyImageAt(params.x, params.y),
           downloadUrl: (url) => {
             if (!isSafeWebNavigationUrl(url)) return

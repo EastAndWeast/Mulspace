@@ -1,18 +1,19 @@
 # Code Signing Policy / 代码签名政策
 
-Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+## Current Signing Status
 
-## Scope of Signed Artifacts
+- **macOS Releases (`.dmg`, `.zip`)**: Official macOS release artifacts are signed in GitHub Actions with an Apple Developer ID certificate (`TeamIdentifier: WU36744G2A`) and notarized with Apple. The in-app updater verifies SHA-512 checksums (`SHA512SUMS.txt`), `codesign` Team ID, Gatekeeper assessment, and Apple notarization tickets before applying updates.
+- **Windows Releases (`.exe`, `.zip`, `.appx`)**: Official Windows builds in [.github/workflows/release.yml](./.github/workflows/release.yml) are **currently unsigned** (`CSC_IDENTITY_AUTO_DISCOVERY: false`). SignPath.io / Authenticode signing is not yet integrated into the GitHub Actions workflow because SignPath account onboarding and signing secrets have not yet been provisioned. Until Windows signing is enabled, the in-app silent updater will refuse automatic `.exe` execution on Windows if a valid Authenticode signature is absent.
 
-This policy covers official Windows release binaries (`.exe` NSIS installer and `.zip` portable archive) built from the public source repository:
+## Scope of Policy
+
 - Repository: `https://github.com/EastAndWeast/Mulspace`
 - License: `GNU General Public License v3.0` (`GPL-3.0-only`, see [LICENSE](./LICENSE))
 
-## Build & Signing Process
+## Planned Windows Signing Process (SignPath.io)
 
-1. All release binaries are built exclusively in a clean, reproducible **GitHub Actions** CI/CD environment defined in [.github/workflows/release.yml](./.github/workflows/release.yml) when a version tag (`v*`) is pushed or a release workflow is manually dispatched by a maintainer.
-2. Unsigned build artifacts are submitted directly from GitHub Actions to SignPath.io for signing via SignPath's managed Hardware Security Module (HSM).
-3. Local developer builds are never signed with the SignPath Foundation certificate.
+1. Once SignPath.io onboarding and repository secrets are configured, all official Windows release binaries will be built in **GitHub Actions** ([.github/workflows/release.yml](./.github/workflows/release.yml)) and submitted directly for signing via SignPath's managed Hardware Security Module (HSM).
+2. Local developer builds are never signed with release certificates.
 
 ## Team Roles
 
@@ -23,15 +24,13 @@ This policy covers official Windows release binaries (`.exe` NSIS installer and 
 
 Please see [PRIVACY.md](./PRIVACY.md).
 
-This program will not transfer any information to other networked systems unless specifically requested by the user or the person installing or operating it.
-
 ## Key Security & Incident Response
 
-Signing private keys are generated, stored, and used strictly within SignPath's HSM infrastructure and are never accessible to maintainers or stored in source control. If a vulnerability, compromised build, or suspicious release binary is discovered, please report it immediately via [GitHub Issues](https://github.com/EastAndWeast/Mulspace/issues) or GitHub Security Advisories so the affected release can be revoked and replaced.
+Release signing private keys and notarization credentials are stored strictly in CI secrets / HSM infrastructure and are never stored in source control. If a vulnerability, compromised build, or suspicious release binary is discovered, please report it immediately via [GitHub Issues](https://github.com/EastAndWeast/Mulspace/issues) or GitHub Security Advisories so the affected release can be revoked and replaced.
 
 ---
 
 ## 中文说明
 
-- Windows 官方发布包由 **SignPath.io** 提供免费开源代码签名，证书由 **SignPath Foundation** 签发。
-- 所有发布包均通过 GitHub Actions 公开工作流自动构建并直接送交 SignPath HSM 签名，源码仓库与构建过程全程公开可审计。
+- **macOS 发布包（`.dmg`、`.zip`）**：由 GitHub Actions 自动使用 Apple Developer ID 证书（`TeamIdentifier: WU36744G2A`）进行签名并完成 Apple 公证；应用内自动更新器会在安装前校验 `SHA512SUMS.txt`、开发者 Team ID 与公证票据。
+- **Windows 发布包（`.exe`、`.zip`、`.appx`）**：当前 `.github/workflows/release.yml` 中的 Windows 构建**尚未启用代码签名**（`CSC_IDENTITY_AUTO_DISCOVERY: false`），尚待完成 **SignPath.io** 账号与 Secrets 配置后再接入工作流；在正式启用签名之前，应用内静默更新器会在执行 `.exe` 前校验 Authenticode 签名并拒绝无有效签名的静默安装。

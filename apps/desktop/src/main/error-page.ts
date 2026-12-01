@@ -14,6 +14,8 @@ export interface BuildLoadErrorHtmlParams {
   hostname?: string
   certSubject?: string
   certIssuer?: string
+  proxyBlockedReason?: string
+  openProxySettingsUrl?: string
 }
 
 function escapeHtml(raw: string): string {
@@ -33,7 +35,7 @@ export function diagnoseChromiumError(
     return {
       title: 'TLS / SSL 安全连接失败',
       summary:
-        '目标服务器未能完成 HTTPS 握手（例如站点未配置有效的 SSL 证书或仅开放了 HTTP 服务）。如果这是内网或测试站点，可尝试改用 HTTP 访问。',
+        '目标服务器未能完成 HTTPS 握手（例如站点未配置有效的 SSL 证书或 TLS 协议版本不兼容）。出于安全要求，已禁止自动降级为 HTTP 明文连接。',
       isSslOrConnection: true,
     }
   }
@@ -41,7 +43,7 @@ export function diagnoseChromiumError(
     return {
       title: '您的连接不是私密连接（网站安全证书无效）',
       summary:
-        '目标站点的 HTTPS 证书不受信任、已过期、自签名或与域名不匹配。如果您确认目标站点安全，可以选择仅在当前工作区临时信任该证书并继续访问。',
+        '目标站点的 HTTPS 证书不受信任、已过期、自签名或与域名不匹配。如果您确认目标站点安全，可以选择仅对当前标签页的本次导航临时放行，工具栏会保留撤销入口。',
       isSslOrConnection: true,
     }
   }
@@ -87,15 +89,22 @@ export function diagnoseChromiumError(
 }
 
 export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
-  const diag = diagnoseChromiumError(params.errorCode, params.errorDescription)
+  const diag = params.proxyBlockedReason
+    ? {
+        title: '已阻断网络访问（工作区代理未就绪）',
+        summary:
+          '为防止绕过代理直连泄露真实出口 IP，Mulspace 已阻断当前工作区的外部网络请求。请修复代理配置或显式切换代理模式后重试。',
+        isSslOrConnection: false,
+      }
+    : diagnoseChromiumError(params.errorCode, params.errorDescription)
   const safeUrl = escapeHtml(params.url)
   const safeDesc = escapeHtml(params.errorDescription || `CODE_${params.errorCode}`)
   const safeWs = escapeHtml(params.workspaceName)
   const safeProxy = escapeHtml(params.proxyMode)
-  const canTryHttp = params.url.startsWith('https://') && diag.isSslOrConnection
-  const httpFallback = canTryHttp ? params.url.replace(/^https:\/\//i, 'http://') : ''
   const hasProceedUnsafe = Boolean(params.proceedUnsafeUrl && params.hostname)
   const safeHost = params.hostname ? escapeHtml(params.hostname) : ''
+  const safeBlockedReason = params.proxyBlockedReason ? escapeHtml(params.proxyBlockedReason) : ''
+  const openProxySettingsUrl = params.openProxySettingsUrl || ''
 
   return `<!doctype html>
 <html lang="zh-CN">
@@ -224,30 +233,35 @@ export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
       <div><strong>目标地址：</strong>${safeUrl}</div>
       <div><strong>当前工作区：</strong>${safeWs}（代理模式：${safeProxy}）</div>
       ${
+        safeBlockedReason
+          ? `<div><strong>阻断原因：</strong>${safeBlockedReason}</div>`
+          : ''
+      }
+      ${
         params.certSubject || params.certIssuer
           ? `<div><strong>证书信息：</strong>${escapeHtml(params.certSubject || '-')} / 颁发者：${escapeHtml(params.certIssuer || '-')}</div>`
           : ''
       }
       ${
         hasProceedUnsafe
-          ? `<div><strong>隔离说明：</strong>信任该证书仅在当前工作区「${safeWs}」本次会话内生效，不会影响其他账号工作区。</div>`
+          ? `<div><strong>隔离说明：</strong>该放行仅对当前标签页的本次访问生效，其它标签页或工作区不受影响，随时可在地址栏撤销。</div>`
           : ''
       }
     </div>
     <div class="actions">
       ${
+        openProxySettingsUrl
+          ? `<button id="wb-open-proxy-settings" class="primary" onclick="window.location.href=${escapeHtml(JSON.stringify(openProxySettingsUrl))}">打开代理设置</button>`
+          : ''
+      }
+      ${
         /^https?:\/\//i.test(params.url)
-          ? `<button class="primary" onclick="window.location.href=${escapeHtml(JSON.stringify(params.url))}">重新加载</button>`
+          ? `<button class="${openProxySettingsUrl ? '' : 'primary'}" onclick="window.location.href=${escapeHtml(JSON.stringify(params.url))}">${openProxySettingsUrl ? '重试加载' : '重新加载'}</button>`
           : ''
       }
       ${
         hasProceedUnsafe
-          ? `<button id="wb-proceed-unsafe" class="unsafe" onclick="window.location.href=${escapeHtml(JSON.stringify(params.proceedUnsafeUrl!))}">继续前往 ${safeHost}（不安全）</button>`
-          : ''
-      }
-      ${
-        canTryHttp
-          ? `<button onclick="window.location.href=${escapeHtml(JSON.stringify(httpFallback))}">尝试改用 HTTP 访问</button>`
+          ? `<button id="wb-proceed-unsafe" class="unsafe" onclick="window.location.href=${escapeHtml(JSON.stringify(params.proceedUnsafeUrl!))}">继续前往 ${safeHost}（仅本次导航，不安全）</button>`
           : ''
       }
     </div>

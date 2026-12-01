@@ -14,18 +14,23 @@ import {
   type WorkspaceProxyBinding,
   type WorkspaceProxyStatus,
 } from '@wb/contracts'
-import { MihomoCoreAdapter } from './mihomo-adapter.js'
+import {
+  MihomoCoreAdapter,
+  type MihomoCoreAdapterOptions,
+  type MihomoCoreStatusEvent,
+} from './mihomo-adapter.js'
 import { parseCustomProxyUrl, parseProxyImport } from './parsers.js'
 import { PortAllocator } from './port-allocator.js'
-import type { WorkspaceListenerMapping } from './config-generator.js'
+import { getCoreProxyName, type WorkspaceListenerMapping } from './config-generator.js'
 
 export const ProxyServiceToken = createServiceToken<ProxyService>('ProxyService')
 
 export interface SessionProxyConfig {
-  mode: 'direct' | 'system' | 'fixed_servers'
+  mode: 'direct' | 'system' | 'fixed_servers' | 'blocked'
   proxyRules?: string
   proxyBypassRules?: string
   auth?: { username: string; password: string }
+  blockReason?: string
 }
 
 export interface ISessionProxyApplier {
@@ -39,6 +44,7 @@ export interface ProxyServiceOptions {
   getProxyBinaryPath(): string | undefined
   updateWorkspaceProxy(workspaceId: WorkspaceId, binding: WorkspaceProxyBinding): Promise<Workspace>
   applier: ISessionProxyApplier
+  coreAdapterOptions?: Omit<MihomoCoreAdapterOptions, 'onStatusChange'>
 }
 
 async function measureTcpConnectLatency(host: string, port: number, timeoutMs = 3500): Promise<number | null> {
@@ -74,7 +80,12 @@ export class ProxyService implements IKernelModule {
     private readonly storage: IStorageRepository,
     private readonly options: ProxyServiceOptions,
   ) {
-    this.core = new MihomoCoreAdapter(options.runtimeDir)
+    this.core = new MihomoCoreAdapter(options.runtimeDir, {
+      ...options.coreAdapterOptions,
+      onStatusChange: (ev) => {
+        void this.handleCoreStatusChange(ev)
+      },
+    })
   }
 
   async init(ctx: IKernelContext): Promise<void> {
@@ -201,7 +212,7 @@ export class ProxyService implements IKernelModule {
     const node = this.nodes.find((n) => n.id === nodeId)
     if (!node) return null
 
-    let latency = await this.core.testNodeDelay(node.name)
+    let latency = await this.core.testNodeDelay(getCoreProxyName(node))
     if (latency === null) {
       latency = await measureTcpConnectLatency(node.server, node.port)
     }
@@ -223,6 +234,39 @@ export class ProxyService implements IKernelModule {
     return this.getStatus()
   }
 
+  private async handleCoreStatusChange(ev: MihomoCoreStatusEvent): Promise<void> {
+    if (!ev.running) {
+      const baseReason = ev.error || 'mihomo 代理内核已停止运行'
+      const blockReason = ev.restarting ? `${baseReason}（正在自动重启…）` : baseReason
+      const workspaces = this.options.getWorkspaces()
+      await Promise.all(
+        workspaces
+          .filter((ws) => ws.proxy.mode === 'managed-node')
+          .map(async (ws) => {
+            const prev = this.workspaceStatuses.get(ws.id)
+            this.workspaceStatuses.set(ws.id, {
+              workspaceId: ws.id,
+              mode: 'managed-node',
+              localProxyUrl: prev?.localProxyUrl ?? null,
+              nodeId: prev?.nodeId ?? ws.proxy.nodeId,
+              nodeName: prev?.nodeName,
+              latencyMs: prev?.latencyMs,
+              blocked: true,
+              error: blockReason,
+            })
+            await this.options.applier.applySessionProxy(ws, {
+              mode: 'blocked',
+              blockReason,
+            })
+          }),
+      )
+      this.emitUpdated()
+      return
+    }
+
+    await this.reconcileAllWorkspaces()
+  }
+
   async reconcileAllWorkspaces(extraWorkspaces: Workspace[] = []): Promise<void> {
     const byId = new Map<WorkspaceId, Workspace>()
     for (const ws of this.options.getWorkspaces()) byId.set(ws.id, ws)
@@ -239,6 +283,7 @@ export class ProxyService implements IKernelModule {
           workspaceId: ws.id,
           mode: 'direct',
           localProxyUrl: null,
+          blocked: false,
         })
         pendingSessionApplies.push({ ws, cfg: { mode: 'direct' } })
       } else if (binding.mode === 'system') {
@@ -247,48 +292,67 @@ export class ProxyService implements IKernelModule {
           workspaceId: ws.id,
           mode: 'system',
           localProxyUrl: null,
+          blocked: false,
         })
         pendingSessionApplies.push({ ws, cfg: { mode: 'system' } })
-      } else if (binding.mode === 'custom' && binding.customUrl) {
+      } else if (binding.mode === 'custom') {
         this.portAllocator.releaseWorkspace(ws.id)
-        try {
-          const parsed = parseCustomProxyUrl(binding.customUrl)
-          this.workspaceStatuses.set(ws.id, {
-            workspaceId: ws.id,
-            mode: 'custom',
-            localProxyUrl: parsed.proxyRules,
-          })
-          pendingSessionApplies.push({
-            ws,
-            cfg: {
-              mode: 'fixed_servers',
-              proxyRules: parsed.proxyRules,
-              proxyBypassRules: 'localhost,127.0.0.1,::1',
-              auth:
-                parsed.username !== undefined
-                  ? { username: parsed.username, password: parsed.password ?? '' }
-                  : undefined,
-            },
-          })
-        } catch (err) {
+        if (!binding.customUrl?.trim()) {
+          const reason = '未填写自定义代理地址，已阻断该工作区网络以防直连泄露'
           this.workspaceStatuses.set(ws.id, {
             workspaceId: ws.id,
             mode: 'custom',
             localProxyUrl: null,
-            error: err instanceof Error ? err.message : String(err),
+            blocked: true,
+            error: reason,
           })
+          pendingSessionApplies.push({ ws, cfg: { mode: 'blocked', blockReason: reason } })
+        } else {
+          try {
+            const parsed = parseCustomProxyUrl(binding.customUrl)
+            this.workspaceStatuses.set(ws.id, {
+              workspaceId: ws.id,
+              mode: 'custom',
+              localProxyUrl: parsed.proxyRules,
+              blocked: false,
+            })
+            pendingSessionApplies.push({
+              ws,
+              cfg: {
+                mode: 'fixed_servers',
+                proxyRules: parsed.proxyRules,
+                proxyBypassRules: 'localhost,127.0.0.1,::1',
+                auth:
+                  parsed.username !== undefined
+                    ? { username: parsed.username, password: parsed.password ?? '' }
+                    : undefined,
+              },
+            })
+          } catch (err) {
+            const reason = err instanceof Error ? err.message : String(err)
+            this.workspaceStatuses.set(ws.id, {
+              workspaceId: ws.id,
+              mode: 'custom',
+              localProxyUrl: null,
+              blocked: true,
+              error: reason,
+            })
+            pendingSessionApplies.push({ ws, cfg: { mode: 'blocked', blockReason: reason } })
+          }
         }
       } else if (binding.mode === 'managed-node' && binding.nodeId) {
         const node = this.nodes.find((n) => n.id === binding.nodeId)
         if (!node) {
           this.portAllocator.releaseWorkspace(ws.id)
+          const reason = '绑定的节点已不存在，已阻断该工作区网络以防直连泄露，请重新选择节点或切换代理模式'
           this.workspaceStatuses.set(ws.id, {
             workspaceId: ws.id,
             mode: 'managed-node',
             localProxyUrl: null,
-            error: '绑定的节点已不存在，请重新选择',
+            blocked: true,
+            error: reason,
           })
-          pendingSessionApplies.push({ ws, cfg: { mode: 'direct' } })
+          pendingSessionApplies.push({ ws, cfg: { mode: 'blocked', blockReason: reason } })
         } else {
           const port = await this.portAllocator.allocateForWorkspace(ws.id)
           const localProxyUrl = `http://127.0.0.1:${port}`
@@ -300,6 +364,7 @@ export class ProxyService implements IKernelModule {
             nodeId: node.id,
             nodeName: node.name,
             latencyMs: node.latencyMs ?? null,
+            blocked: false,
           })
           pendingSessionApplies.push({
             ws,
@@ -312,12 +377,15 @@ export class ProxyService implements IKernelModule {
         }
       } else {
         this.portAllocator.releaseWorkspace(ws.id)
+        const reason = '代理配置不完整，已阻断该工作区网络以防直连泄露'
         this.workspaceStatuses.set(ws.id, {
           workspaceId: ws.id,
           mode: binding.mode,
           localProxyUrl: null,
+          blocked: true,
+          error: reason,
         })
-        pendingSessionApplies.push({ ws, cfg: { mode: 'direct' } })
+        pendingSessionApplies.push({ ws, cfg: { mode: 'blocked', blockReason: reason } })
       }
     }
 
@@ -329,20 +397,31 @@ export class ProxyService implements IKernelModule {
     )
 
     const coreSnap = this.core.getStatusSnapshot()
-    if (managedMappings.length > 0 && !coreSnap.binaryFound) {
+    if (managedMappings.length > 0 && (!coreSnap.binaryFound || !coreSnap.running)) {
+      const reason =
+        coreSnap.lastError ||
+        'mihomo 代理内核不可用或未运行，已阻断该工作区网络以防直连泄露'
       for (const m of managedMappings) {
         const prev = this.workspaceStatuses.get(m.workspaceId)
         if (prev) {
-          prev.error = coreSnap.lastError
+          prev.blocked = true
+          prev.error = reason
         }
       }
     }
 
     await Promise.all(
       pendingSessionApplies.map((item) => {
-        // Only enforce managed-node proxy when core binary is actually available, else keep direct so pages still load safely
-        if (item.ws.proxy.mode === 'managed-node' && !coreSnap.binaryFound) {
-          return this.options.applier.applySessionProxy(item.ws, { mode: 'direct' })
+        // Fail-closed: if a managed-node workspace lacks a running core, block egress instead of falling back to direct
+        if (item.ws.proxy.mode === 'managed-node' && (!coreSnap.binaryFound || !coreSnap.running)) {
+          const blockReason =
+            this.workspaceStatuses.get(item.ws.id)?.error ??
+            coreSnap.lastError ??
+            'mihomo 代理内核不可用，已阻断该工作区网络以防直连泄露'
+          return this.options.applier.applySessionProxy(item.ws, {
+            mode: 'blocked',
+            blockReason,
+          })
         }
         return this.options.applier.applySessionProxy(item.ws, item.cfg)
       }),

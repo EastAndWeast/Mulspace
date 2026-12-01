@@ -1,7 +1,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { McpHostConfig, McpHostStatus, Workspace, WorkspaceId } from '@wb/contracts'
-import type { ICdpAutomationBridge } from './cdp-automation.js'
+import { detectHumanTakeoverNeeded, type ICdpAutomationBridge } from './cdp-automation.js'
 import { WorkspaceBoundaryGuard } from './security-guard.js'
 
 class McpRpcError extends Error {
@@ -98,10 +98,14 @@ const MCP_TOOLS = [
   },
 ]
 
+const AUTH_FAIL_WINDOW_MS = 60_000
+const MAX_AUTH_FAILURES_PER_WINDOW = 10
+
 export class BrowserMcpServer {
   private server: Server | null = null
   private listeningPort: number | null = null
   private lastError: string | undefined
+  private readonly authFailuresByIp = new Map<string, { count: number; resetAt: number }>()
 
   constructor(private readonly deps: BrowserMcpServerDeps) {}
 
@@ -111,7 +115,7 @@ export class BrowserMcpServer {
       await this.stop()
       return
     }
-    if (this.server && this.listeningPort === cfg.port) {
+    if (this.server && (cfg.port === 0 || this.listeningPort === cfg.port)) {
       return
     }
     await this.stop()
@@ -199,8 +203,35 @@ export class BrowserMcpServer {
         return
       }
 
+      const remoteIp = req.socket?.remoteAddress || '127.0.0.1'
+      const now = Date.now()
+      const failState = this.authFailuresByIp.get(remoteIp)
+      if (failState) {
+        if (now >= failState.resetAt) {
+          this.authFailuresByIp.delete(remoteIp)
+        } else if (failState.count >= MAX_AUTH_FAILURES_PER_WINDOW) {
+          const retryAfter = Math.max(1, Math.ceil((failState.resetAt - now) / 1000))
+          res.writeHead(429, {
+            'Content-Type': 'application/json',
+            'Retry-After': String(retryAfter),
+          })
+          res.end(JSON.stringify({ error: 'Too Many Requests: repeated authentication failures' }))
+          return
+        }
+      }
+
+      const recordAuthFailure = (): void => {
+        const cur = this.authFailuresByIp.get(remoteIp)
+        if (!cur || now >= cur.resetAt) {
+          this.authFailuresByIp.set(remoteIp, { count: 1, resetAt: now + AUTH_FAIL_WINDOW_MS })
+        } else {
+          cur.count += 1
+        }
+      }
+
       const cfg = this.deps.getConfig()
       if (!cfg.authToken || cfg.authToken.length < 8) {
+        recordAuthFailure()
         res.writeHead(401, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'Unauthorized: invalid MCP configuration' }))
         return
@@ -209,10 +240,12 @@ export class BrowserMcpServer {
       const expectedDigest = createHash('sha256').update(`Bearer ${cfg.authToken}`).digest()
       const actualDigest = createHash('sha256').update(authHeader).digest()
       if (!timingSafeEqual(expectedDigest, actualDigest)) {
+        recordAuthFailure()
         res.writeHead(401, { 'Content-Type': 'application/json' })
         res.end(JSON.stringify({ error: 'Unauthorized: invalid MCP Bearer token' }))
         return
       }
+      this.authFailuresByIp.delete(remoteIp)
 
       const pathname = (req.url ?? '/').split('?')[0] ?? '/'
 
@@ -374,13 +407,29 @@ export class BrowserMcpServer {
     }
 
     const tabId = this.resolveTargetTabId(workspaceId, args.tabId ? String(args.tabId) : undefined)
-    if (name === 'navigate') {
-      const safeUrl = this.deps.guard.assertSafeNavigationUrl(String(args.url ?? ''))
-      return this.deps.bridge.navigate(tabId, safeUrl)
-    }
     if (name === 'get_page_snapshot') {
       const snap = await this.deps.bridge.getAccessibilitySnapshot(tabId)
       return JSON.stringify(snap, null, 2)
+    }
+
+    if (name === 'navigate' || name === 'click_element' || name === 'type_text') {
+      let snapText = ''
+      try {
+        const snap = await this.deps.bridge.getAccessibilitySnapshot(tabId)
+        snapText = `${snap.title}\n${snap.url}\n${snap.textExcerpt}`
+      } catch (err) {
+        if (name !== 'navigate') throw err
+      }
+      if (snapText && detectHumanTakeoverNeeded(snapText)) {
+        throw new Error(
+          '安全护栏拦截：检测到当前页面存在验证码、人机校验或二次验证（2FA），已暂停执行，请人工完成验证后继续。',
+        )
+      }
+    }
+
+    if (name === 'navigate') {
+      const safeUrl = this.deps.guard.assertSafeNavigationUrl(String(args.url ?? ''))
+      return this.deps.bridge.navigate(tabId, safeUrl)
     }
     if (name === 'click_element') {
       return this.deps.bridge.clickRef(tabId, String(args.ref ?? ''))

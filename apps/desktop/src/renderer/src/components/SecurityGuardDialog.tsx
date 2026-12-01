@@ -3,6 +3,7 @@ import type { WebRtcPolicy, Workspace, WorkspaceIsolationConfig } from '@wb/cont
 import { Badge, Button, Dialog, Input } from '@wb/ui-kit'
 import { ShieldCheck, Trash2 } from 'lucide-react'
 import { formatIpcError } from '../utils/format-error.js'
+import { ConfirmDialog } from './ConfirmDialog.js'
 
 const UA_PRESETS: Array<{ label: string; value: string }> = [
   { label: '恢复默认', value: '' },
@@ -54,11 +55,15 @@ export function SecurityGuardDialog({
   const [webrtcPolicy, setWebrtcPolicy] = useState<WebRtcPolicy>('disable_non_proxied_udp')
   const [persistSessionCookies, setPersistSessionCookies] = useState(true)
   const [busy, setBusy] = useState(false)
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setConfirmClearOpen(false)
+      return
+    }
     setSelectedWsId(activeWorkspace.id)
     setNotice(null)
     setError(null)
@@ -67,7 +72,10 @@ export function SecurityGuardDialog({
   const selectedWs = workspaces.find((w) => w.id === selectedWsId) ?? activeWorkspace
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setConfirmClearOpen(false)
+      return
+    }
     setUserAgent(selectedWs.isolation.userAgent ?? '')
     setAcceptLanguage(selectedWs.isolation.acceptLanguage ?? '')
     setWebrtcPolicy(selectedWs.isolation.webrtcPolicy)
@@ -173,12 +181,26 @@ export function SecurityGuardDialog({
         </div>
 
         <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
-          <Button variant="danger" disabled={busy} onClick={() => void handleClearData()}>
+          <Button variant="danger" disabled={busy} onClick={() => setConfirmClearOpen(true)}>
             <Trash2 size={13} />
             清除该空间缓存与 Cookie
           </Button>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmClearOpen}
+        title="确认清除工作区数据"
+        description={`确定要清空工作区「${selectedWs.name}」的 Cookie、LocalStorage、缓存与已保存密码吗？相关站点登录状态将会失效。`}
+        confirmLabel="确认清除"
+        danger
+        busy={busy}
+        onCancel={() => setConfirmClearOpen(false)}
+        onConfirm={async () => {
+          await handleClearData()
+          setConfirmClearOpen(false)
+        }}
+      />
 
       <label className="wb-check-row">
         <input

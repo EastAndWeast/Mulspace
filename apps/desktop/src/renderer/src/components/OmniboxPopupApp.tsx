@@ -29,14 +29,18 @@ function renderHighlightedText(text: string, query: string): ReactNode {
 
 function SuggestionIcon({ suggestion }: { suggestion: OmniboxSuggestion }) {
   const [failedUrl, setFailedUrl] = useState<string | null>(null)
+  const safeFaviconUrl =
+    suggestion.faviconUrl && suggestion.faviconUrl.startsWith('data:image/')
+      ? suggestion.faviconUrl
+      : undefined
 
-  if (suggestion.faviconUrl && failedUrl !== suggestion.faviconUrl) {
+  if (safeFaviconUrl && failedUrl !== safeFaviconUrl) {
     return (
       <img
         className="wb-omnibox-item__favicon"
-        src={suggestion.faviconUrl}
+        src={safeFaviconUrl}
         alt=""
-        onError={() => setFailedUrl(suggestion.faviconUrl ?? null)}
+        onError={() => setFailedUrl(safeFaviconUrl ?? null)}
       />
     )
   }

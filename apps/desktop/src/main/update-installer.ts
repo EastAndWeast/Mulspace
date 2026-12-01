@@ -1,4 +1,5 @@
 import type { UpdateInstallResult } from '@wb/contracts'
+import { computeFileSha512, isSha512Equal, normalizeSha512Hex } from '@wb/updater'
 import { shell } from 'electron'
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
@@ -8,6 +9,30 @@ import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFile)
 const EXPECTED_MAC_BUNDLE_ID = 'com.eastandweast.mulspace'
+export const EXPECTED_MAC_TEAM_ID = 'WU36744G2A'
+
+const DEFAULT_WIN_SIGNER_PATTERNS: readonly RegExp[] = [
+  /\bCN\s*=\s*SignPath Foundation\b/i,
+  /\bSignPath Foundation\b/i,
+  /\bEastAndWeast\b/i,
+]
+
+export type ExecFileLike = (
+  file: string,
+  args: readonly string[],
+  options?: { env?: NodeJS.ProcessEnv },
+) => Promise<{ stdout: string; stderr: string }>
+
+const execFileText: ExecFileLike = async (file, args, options) => {
+  const res = await execFileAsync(file, [...args], {
+    encoding: 'utf8',
+    env: options?.env,
+  })
+  return {
+    stdout: String(res.stdout ?? ''),
+    stderr: String(res.stderr ?? ''),
+  }
+}
 
 export function resolveMacAppBundlePath(execPath: string): string | null {
   const match = /^(.+\.app)\/Contents\/MacOS\/[^/]+$/.exec(execPath)
@@ -26,12 +51,116 @@ function isMacBundleWritableAndEligible(
   return filePath.toLowerCase().endsWith('.zip')
 }
 
-async function isSignedBundle(bundlePath: string): Promise<boolean> {
+/** Extracts the TeamIdentifier field from `codesign -dvv` output. */
+export function parseCodesignTeamId(output: string): string | null {
+  const match = /^TeamIdentifier=(.+)$/m.exec(output)
+  if (!match) return null
+  const value = match[1]!.trim()
+  if (!value || value.toLowerCase() === 'not set') return null
+  return value
+}
+
+/**
+ * Verifies a macOS `.app` bundle signature, Developer Team ID (`WU36744G2A`),
+ * Gatekeeper acceptance, and Apple notarization ticket.
+ */
+export async function verifyMacBundleSignature(
+  bundlePath: string,
+  execFn: ExecFileLike = execFileText,
+): Promise<void> {
   try {
-    await execFileAsync('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundlePath])
-    return true
+    await execFn('/usr/bin/codesign', ['--verify', '--deep', '--strict', bundlePath])
   } catch {
-    return false
+    throw new Error('更新包 macOS 代码签名验证未通过，已中止安装')
+  }
+
+  let codesignInfo = ''
+  try {
+    const info = await execFn('/usr/bin/codesign', ['-dvv', bundlePath])
+    codesignInfo = `${info.stdout}\n${info.stderr}`
+  } catch {
+    throw new Error('无法读取更新包代码签名信息，已中止安装')
+  }
+
+  const teamId = parseCodesignTeamId(codesignInfo)
+  if (teamId !== EXPECTED_MAC_TEAM_ID) {
+    throw new Error(`更新包开发者 TeamIdentifier 不匹配（实际 ${teamId ?? '未知'}），已中止安装`)
+  }
+
+  let spctlOutput = ''
+  try {
+    const res = await execFn('/usr/sbin/spctl', [
+      '--assess',
+      '--type',
+      'execute',
+      '--verbose=4',
+      bundlePath,
+    ])
+    spctlOutput = `${res.stdout}\n${res.stderr}`
+  } catch {
+    throw new Error('更新包未通过 macOS Gatekeeper / 公证校验，已中止安装')
+  }
+
+  if (!/accepted/i.test(spctlOutput) || !/notarized\s+developer\s+id/i.test(spctlOutput)) {
+    throw new Error('更新包缺少有效的 Notarized Developer ID 公证状态，已中止安装')
+  }
+
+  try {
+    await execFn('/usr/bin/xcrun', ['stapler', 'validate', bundlePath])
+  } catch {
+    throw new Error('更新包 Apple 公证票据 (stapler validate) 验证失败，已中止安装')
+  }
+}
+
+/**
+ * Verifies Windows Authenticode signature status (`Valid`) and trusted signer subject.
+ */
+export async function verifyWindowsAuthenticode(
+  exePath: string,
+  options?: {
+    execFn?: ExecFileLike
+    allowedSignerPatterns?: readonly RegExp[]
+  },
+): Promise<void> {
+  const execFn = options?.execFn ?? execFileText
+  const allowedPatterns = options?.allowedSignerPatterns ?? DEFAULT_WIN_SIGNER_PATTERNS
+
+  const script = [
+    '$sig = Get-AuthenticodeSignature -LiteralPath $env:WB_INSTALLER_PATH',
+    'if (-not $sig) { exit 2 }',
+    'Write-Output $sig.Status.ToString()',
+    'if ($sig.SignerCertificate) { Write-Output $sig.SignerCertificate.Subject }',
+  ].join('; ')
+
+  let output = ''
+  try {
+    const res = await execFn(
+      'powershell.exe',
+      ['-NoProfile', '-NonInteractive', '-Command', script],
+      {
+        env: {
+          ...process.env,
+          WB_INSTALLER_PATH: exePath,
+        },
+      },
+    )
+    output = `${res.stdout}\n${res.stderr}`
+  } catch {
+    throw new Error('Windows 安装包 Authenticode 签名校验执行失败，已拒绝安装')
+  }
+
+  const lines = output
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+  const status = lines[0] ?? ''
+  const signerSubject = lines.slice(1).join(' ')
+
+  if (!/^(valid|0)$/i.test(status)) {
+    throw new Error(`Windows 安装包未包含有效 Authenticode 签名 (${status || 'Unknown'})，已拒绝安装`)
+  }
+  if (!allowedPatterns.some((pattern) => pattern.test(signerSubject))) {
+    throw new Error('Windows 安装包签名者不在受信任发布者列表中，已拒绝安装')
   }
 }
 
@@ -40,6 +169,7 @@ async function applyMacZipInPlace(
   updatesDir: string,
   appBundle: string,
   requestQuit: () => void,
+  verifyMacBundle: (bundlePath: string) => Promise<void>,
 ): Promise<UpdateInstallResult> {
   try {
     await access(appBundle, constants.W_OK)
@@ -80,13 +210,7 @@ async function applyMacZipInPlace(
       throw new Error('更新包 Bundle Identifier 校验不匹配')
     }
 
-    const currentSigned = await isSignedBundle(appBundle)
-    if (currentSigned) {
-      const stagedSigned = await isSignedBundle(stagedApp)
-      if (!stagedSigned) {
-        throw new Error('更新包代码签名校验未通过，已中止替换')
-      }
-    }
+    await verifyMacBundle(stagedApp)
   } catch (err) {
     await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
     throw err
@@ -110,8 +234,6 @@ async function applyMacZipInPlace(
     '  fi',
     '  sleep 0.2',
     'done',
-    '',
-    '/usr/bin/xattr -dr com.apple.quarantine "$STAGED_APP" 2>/dev/null || true',
     '',
     'BACKUP="$APP_BUNDLE/.Contents.bak.$$"',
     'rm -rf "$BACKUP"',
@@ -152,11 +274,14 @@ async function applyMacZipInPlace(
 
 export async function installDownloadedUpdate(options: {
   filePath: string
+  expectedSha512: string
   updatesDir: string
   isPackaged: boolean
   execPath?: string
   platform?: NodeJS.Platform
   requestQuit: () => void
+  verifyMacBundle?: (bundlePath: string) => Promise<void>
+  verifyWinAuthenticode?: (exePath: string) => Promise<void>
 }): Promise<UpdateInstallResult> {
   const resolvedUpdatesDir = resolve(options.updatesDir)
   const resolvedFile = resolve(options.filePath)
@@ -169,11 +294,23 @@ export async function installDownloadedUpdate(options: {
     throw new Error('已下载的更新包不存在或已损坏')
   }
 
+  const expectedSha512 = normalizeSha512Hex(options.expectedSha512)
+  if (!expectedSha512) {
+    throw new Error('缺少安装包 SHA-512 校验摘要，已拒绝安装')
+  }
+  const actualSha512 = await computeFileSha512(resolvedFile)
+  if (!isSha512Equal(expectedSha512, actualSha512)) {
+    throw new Error('安装包安装前 SHA-512 校验未通过，文件可能已被篡改')
+  }
+
   const platform = options.platform ?? process.platform
   const lower = resolvedFile.toLowerCase()
+  const verifyMac = options.verifyMacBundle ?? verifyMacBundleSignature
+  const verifyWin = options.verifyWinAuthenticode ?? verifyWindowsAuthenticode
 
   if (platform === 'win32') {
     if (lower.endsWith('.exe')) {
+      await verifyWin(resolvedFile)
       const child = spawn(resolvedFile, ['/S', '--updated', '--force-run'], {
         detached: true,
         stdio: 'ignore',
@@ -199,7 +336,13 @@ export async function installDownloadedUpdate(options: {
   if (platform === 'darwin') {
     const appBundle = resolveMacAppBundlePath(options.execPath ?? process.execPath)
     if (isMacBundleWritableAndEligible(appBundle, resolvedFile, options.isPackaged)) {
-      return applyMacZipInPlace(resolvedFile, resolvedUpdatesDir, appBundle, options.requestQuit)
+      return applyMacZipInPlace(
+        resolvedFile,
+        resolvedUpdatesDir,
+        appBundle,
+        options.requestQuit,
+        verifyMac,
+      )
     }
 
     if (lower.endsWith('.dmg')) {

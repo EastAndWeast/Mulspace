@@ -1230,11 +1230,11 @@
 }
 
 .wb-multab-code-input {
-  text-align: center;
+  text-align: left;
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 16px;
-  font-weight: 650;
-  letter-spacing: 0.16em;
+  font-size: 12px;
+  font-weight: 560;
+  letter-spacing: 0.03em;
 }
 
 .wb-multab-code-row {
@@ -1246,9 +1246,10 @@
 
 .wb-multab-code {
   font-family: var(--wb-sys-font-mono);
-  font-size: 18px;
+  font-size: 13px;
   font-weight: 700;
-  letter-spacing: 0.14em;
+  letter-spacing: 0.06em;
+  word-break: break-all;
   color: var(--wb-sys-color-primary);
 }
 

@@ -14,6 +14,77 @@ import {
 export const WorkspaceServiceToken = createServiceToken<WorkspaceService>('WorkspaceService')
 
 const DEFAULT_SEED_COLORS = ['#3B82F6', '#8B5CF6', '#10B981', '#F59E0B', '#EC4899', '#06B6D4']
+const VALID_WEBRTC_POLICIES = new Set(['default', 'disable_non_proxied_udp'])
+const VALID_PROXY_MODES = new Set(['direct', 'system', 'custom', 'managed-node'])
+
+function assertOptionalStringField(value: unknown, fieldName: string, maxLen = 512): string | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string') {
+    throw new Error(`工作区字段 ${fieldName} 必须为字符串`)
+  }
+  const trimmed = value.trim()
+  if (trimmed.length > maxLen) {
+    throw new Error(`工作区字段 ${fieldName} 长度不能超过 ${maxLen} 个字符`)
+  }
+  return trimmed || undefined
+}
+
+function validateIsolationInput(
+  input: Partial<Workspace['isolation']> | undefined,
+  base: Workspace['isolation'],
+): Workspace['isolation'] {
+  if (!input) return base
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('workspace.isolation 必须为对象')
+  }
+  const webrtcPolicy = input.webrtcPolicy !== undefined ? input.webrtcPolicy : base.webrtcPolicy
+  if (typeof webrtcPolicy !== 'string' || !VALID_WEBRTC_POLICIES.has(webrtcPolicy)) {
+    throw new Error(`无效的 webrtcPolicy: ${String(webrtcPolicy)}`)
+  }
+  const persistSessionCookies =
+    input.persistSessionCookies !== undefined ? input.persistSessionCookies : base.persistSessionCookies
+  if (persistSessionCookies !== undefined && typeof persistSessionCookies !== 'boolean') {
+    throw new Error('workspace.isolation.persistSessionCookies 必须为布尔值')
+  }
+  return {
+    userAgent:
+      'userAgent' in input
+        ? assertOptionalStringField(input.userAgent, 'isolation.userAgent', 512)
+        : base.userAgent,
+    acceptLanguage:
+      'acceptLanguage' in input
+        ? assertOptionalStringField(input.acceptLanguage, 'isolation.acceptLanguage', 128)
+        : base.acceptLanguage,
+    timezone:
+      'timezone' in input
+        ? assertOptionalStringField(input.timezone, 'isolation.timezone', 64)
+        : base.timezone,
+    webrtcPolicy: webrtcPolicy as Workspace['isolation']['webrtcPolicy'],
+    persistSessionCookies: persistSessionCookies ?? true,
+  }
+}
+
+function validateProxyBinding(
+  input: Partial<Workspace['proxy']> | undefined,
+  base: Workspace['proxy'],
+): Workspace['proxy'] {
+  if (!input) return base
+  if (typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('workspace.proxy 必须为对象')
+  }
+  const mode = input.mode !== undefined ? input.mode : base.mode
+  if (typeof mode !== 'string' || !VALID_PROXY_MODES.has(mode)) {
+    throw new Error(`无效的代理模式: ${String(mode)}`)
+  }
+  return {
+    mode: mode as Workspace['proxy']['mode'],
+    customUrl:
+      'customUrl' in input ? assertOptionalStringField(input.customUrl, 'proxy.customUrl', 1024) : base.customUrl,
+    nodeId: 'nodeId' in input ? assertOptionalStringField(input.nodeId, 'proxy.nodeId', 128) : base.nodeId,
+    groupName:
+      'groupName' in input ? assertOptionalStringField(input.groupName, 'proxy.groupName', 128) : base.groupName,
+  }
+}
 
 function sanitizeHexColor(input?: string): string {
   if (input && /^#[0-9a-fA-F]{6}$/.test(input)) {
@@ -97,32 +168,33 @@ export class WorkspaceService implements IKernelModule {
   }
 
   async create(input: CreateWorkspaceInput): Promise<Workspace> {
-    const trimmedName = input.name.trim()
-    if (!trimmedName) {
+    if (!input || typeof input !== 'object' || typeof input.name !== 'string') {
       throw new Error('Workspace name cannot be empty')
+    }
+    const trimmedName = input.name.trim()
+    if (!trimmedName || trimmedName.length > 64) {
+      throw new Error('Workspace name cannot be empty')
+    }
+    if (input.icon !== undefined && typeof input.icon !== 'string') {
+      throw new Error('Workspace icon must be a string')
     }
 
     const now = Date.now()
     const id = `ws_${randomUUID().slice(0, 8)}`
+    const isolation = validateIsolationInput(input.isolation, {
+      webrtcPolicy: 'disable_non_proxied_udp',
+      persistSessionCookies: true,
+    })
+    const proxy = validateProxyBinding(input.proxy, { mode: 'system' })
+
     const workspace: Workspace = {
       id,
       name: trimmedName,
       icon: input.icon?.trim() || '🌐',
       seedColor: sanitizeHexColor(input.seedColor),
       partition: `persist:ws-${id}`,
-      isolation: {
-        userAgent: input.isolation?.userAgent?.trim() || undefined,
-        acceptLanguage: input.isolation?.acceptLanguage?.trim() || undefined,
-        timezone: input.isolation?.timezone?.trim() || undefined,
-        webrtcPolicy: input.isolation?.webrtcPolicy ?? 'disable_non_proxied_udp',
-        persistSessionCookies: input.isolation?.persistSessionCookies ?? true,
-      },
-      proxy: {
-        mode: input.proxy?.mode ?? 'system',
-        customUrl: input.proxy?.customUrl,
-        nodeId: input.proxy?.nodeId,
-        groupName: input.proxy?.groupName,
-      },
+      isolation,
+      proxy,
       agentPolicy: {
         enabled: true,
         isolatedMemory: true,
@@ -147,30 +219,32 @@ export class WorkspaceService implements IKernelModule {
     if (idx < 0) {
       throw new Error(`Workspace not found: ${workspaceId}`)
     }
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new Error('Invalid workspace update patch')
+    }
 
     const current = this.workspaces[idx]!
+    if (patch.name !== undefined && typeof patch.name !== 'string') {
+      throw new Error('Workspace name must be a string')
+    }
+    if (patch.icon !== undefined && typeof patch.icon !== 'string') {
+      throw new Error('Workspace icon must be a string')
+    }
     const nextName = patch.name !== undefined ? patch.name.trim() : current.name
-    if (!nextName) {
+    if (!nextName || nextName.length > 64) {
       throw new Error('Workspace name cannot be empty')
     }
+
+    const nextIsolation = validateIsolationInput(patch.isolation, current.isolation)
+    const nextProxy = validateProxyBinding(patch.proxy, current.proxy)
 
     const updated: Workspace = {
       ...current,
       name: nextName,
       icon: patch.icon !== undefined ? patch.icon.trim() || current.icon : current.icon,
       seedColor: patch.seedColor !== undefined ? sanitizeHexColor(patch.seedColor) : current.seedColor,
-      isolation: patch.isolation
-        ? {
-            ...current.isolation,
-            ...patch.isolation,
-          }
-        : current.isolation,
-      proxy: patch.proxy
-        ? {
-            ...current.proxy,
-            ...patch.proxy,
-          }
-        : current.proxy,
+      isolation: nextIsolation,
+      proxy: nextProxy,
       agentPolicy: patch.agentPolicy
         ? {
             ...current.agentPolicy,
@@ -185,7 +259,13 @@ export class WorkspaceService implements IKernelModule {
 
     this.workspaces[idx] = updated
     await this.storage.saveWorkspace(updated)
-    this.ctx.events.emit('workspace:updated', { workspace: structuredClone(updated) })
+    try {
+      this.ctx.events.emit('workspace:updated', { workspace: structuredClone(updated) })
+    } catch (err) {
+      this.workspaces[idx] = current
+      await this.storage.saveWorkspace(current).catch(() => undefined)
+      throw err
+    }
     return structuredClone(updated)
   }
 

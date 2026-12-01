@@ -80,6 +80,11 @@ const api: BrowserApi = {
     ipcRenderer.on(IPC_CHANNELS.CHROME_FOCUS_OMNIBOX, wrapped)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.CHROME_FOCUS_OMNIBOX, wrapped)
   },
+  onOpenProxyDialog: (listener: () => void) => {
+    const wrapped = (): void => listener()
+    ipcRenderer.on(IPC_CHANNELS.CHROME_OPEN_PROXY_DIALOG, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.CHROME_OPEN_PROXY_DIALOG, wrapped)
+  },
   togglePinTab: (workspaceId: WorkspaceId, tabId: TabId) =>
     ipcRenderer.invoke(IPC_CHANNELS.TAB_PIN, workspaceId, tabId),
   discardTab: (workspaceId: WorkspaceId, tabId: TabId) =>
@@ -88,6 +93,8 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.TAB_RESTORE, workspaceId, tabId),
   openDevTools: (workspaceId: WorkspaceId, tabId: TabId) =>
     ipcRenderer.invoke(IPC_CHANNELS.TAB_OPEN_DEVTOOLS, workspaceId, tabId),
+  revokeTabCertBypass: (workspaceId: WorkspaceId, tabId: TabId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TAB_REVOKE_CERT_BYPASS, workspaceId, tabId),
   sweepMemoryNow: () => ipcRenderer.invoke(IPC_CHANNELS.TAB_SWEEP_MEMORY),
   setViewportBounds: (bounds: ViewportBounds) =>
     ipcRenderer.invoke(IPC_CHANNELS.VIEWPORT_SET_BOUNDS, bounds),
@@ -113,6 +120,8 @@ const api: BrowserApi = {
   // Phase 3: AI / Skills / MCP / Batch
   sendAgentMessage: (workspaceId: WorkspaceId, prompt: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_SEND_MESSAGE, workspaceId, prompt),
+  resolveAgentToolConfirmation: (workspaceId: WorkspaceId, nonce: string, approved: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AI_RESOLVE_TOOL_CONFIRMATION, workspaceId, nonce, approved),
   getAgentMessages: (workspaceId: WorkspaceId) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_GET_MESSAGES, workspaceId),
   clearAgentMessages: (workspaceId: WorkspaceId) =>
@@ -223,10 +232,13 @@ const api: BrowserApi = {
   importMultabBookmarksHtml: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_HTML_FILE),
   importMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_JSON_FILE),
   exportMultabJson: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_EXPORT_JSON_FILE),
-  fetchMultabSiteMeta: (url: string) => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_FETCH_SITE_META, url),
-  listMultabWallpapers: (forceRefresh?: boolean) =>
-    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_LIST_WALLPAPERS, forceRefresh),
+  fetchMultabSiteMeta: (url: string, workspaceId?: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_FETCH_SITE_META, url, workspaceId),
+  listMultabWallpapers: (forceRefresh?: boolean, workspaceId?: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_LIST_WALLPAPERS, forceRefresh, workspaceId),
   pickCustomWallpaper: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_PICK_CUSTOM_WALLPAPER),
+  resolveWorkspaceIcon: (workspaceId: WorkspaceId, iconUrl: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_RESOLVE_ICON, workspaceId, iconUrl),
   // Downloads Manager
   listDownloads: () => ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_LIST),
   onDownloadsUpdated: (listener) => {

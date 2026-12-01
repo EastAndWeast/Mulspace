@@ -51,8 +51,8 @@ export function parseSkillMarkdown(rawMarkdown: string, sourcePath?: string): Sk
   }
 
   const rawTools = Array.isArray(frontmatter.tools)
-    ? frontmatter.tools.map(String)
-    : ['get_page_snapshot']
+    ? frontmatter.tools.map((t) => String(t).trim()).filter(Boolean)
+    : []
 
   const rawScope = frontmatter.scope ? String(frontmatter.scope) : 'global'
   const id =
@@ -117,7 +117,7 @@ export class SkillRegistry {
       .map((s) => structuredClone(s))
   }
 
-  get(skillId: string): SkillDefinition | undefined {
-    return this.list().find((s) => s.id === skillId)
+  get(skillId: string, workspaceId?: WorkspaceId): SkillDefinition | undefined {
+    return this.list(workspaceId).find((s) => s.id === skillId)
   }
 }

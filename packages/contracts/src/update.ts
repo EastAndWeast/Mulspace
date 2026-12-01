@@ -12,6 +12,7 @@ export interface UpdateAsset {
   name: string
   downloadUrl: string
   sizeBytes: number
+  sha512?: string
 }
 
 export interface UpdateState {
@@ -31,6 +32,7 @@ export interface UpdateState {
   totalBytes?: number
   downloadedFilePath?: string | null
   downloadedVersion?: string | null
+  downloadedSha512?: string | null
   managedByStore?: boolean
 }
 

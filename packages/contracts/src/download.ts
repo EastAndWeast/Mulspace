@@ -19,6 +19,7 @@ export interface DownloadRecord {
   speedBytesPerSec: number
   status: DownloadStatus
   canResume: boolean
+  isDangerous?: boolean
   startedAt: number
   updatedAt: number
   completedAt?: number

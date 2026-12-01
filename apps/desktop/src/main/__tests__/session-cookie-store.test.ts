@@ -195,4 +195,43 @@ describe('SessionCookieStore', () => {
     const { ses: afterClearSes } = createMockSession()
     expect(await store.restoreToSession('ws_a', afterClearSes)).toBe(0)
   })
+
+  it('refuses to overwrite existing session cookies when decryption fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-cookie-lock-'))
+    tempDirs.push(dir)
+
+    let unlocked = true
+    const lockableCipher: VaultCipher = {
+      encrypt: (plain) => TEST_CIPHER.encrypt(plain),
+      decrypt: (ct) => {
+        if (!unlocked) throw new Error('Keychain locked')
+        return TEST_CIPHER.decrypt(ct)
+      },
+    }
+
+    const s1 = new SessionCookieStore(dir, lockableCipher)
+    const { ses } = createMockSession([
+      {
+        name: 'AUTH',
+        value: 'keep-me',
+        domain: 'example.com',
+        hostOnly: true,
+        path: '/',
+        secure: true,
+        httpOnly: true,
+        session: true,
+        sameSite: 'lax',
+      },
+    ])
+    expect(await s1.captureFromSession('ws_cookie_lock', ses)).toBe(1)
+
+    unlocked = false
+    const s2 = new SessionCookieStore(dir, lockableCipher)
+    const { ses: emptySes } = createMockSession()
+    await expect(s2.restoreToSession('ws_cookie_lock', emptySes)).rejects.toThrow(/解密/)
+    await expect(s2.captureFromSession('ws_cookie_lock', emptySes)).rejects.toThrow(/拒绝覆盖/)
+
+    unlocked = true
+    expect(await s2.restoreToSession('ws_cookie_lock', emptySes)).toBe(1)
+  })
 })

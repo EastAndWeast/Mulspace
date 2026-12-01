@@ -1,7 +1,13 @@
 import { EventEmitter } from 'node:events'
 import { describe, expect, it } from 'vitest'
 import type { DownloadRecord } from '@wb/contracts'
-import { DownloadManager, resolveUniqueDownloadPath, type DownloadItemLike } from '../download-manager.js'
+import {
+  DownloadManager,
+  isDangerousDownloadFile,
+  resolveUniqueDownloadPath,
+  sanitizeDownloadFilename,
+  type DownloadItemLike,
+} from '../download-manager.js'
 
 class MockDownloadItem extends EventEmitter implements DownloadItemLike {
   private savePath = ''
@@ -118,5 +124,15 @@ describe('download-manager', () => {
 
     const afterClear = mgr.clearCompleted()
     expect(afterClear).toHaveLength(0)
+  })
+
+  it('strips RTL/bidi spoof characters and flags dangerous executable download types', () => {
+    expect(sanitizeDownloadFilename('invoice_\u202Egpj.exe')).toBe('invoice_gpj.exe')
+    expect(sanitizeDownloadFilename('normal\u200F-doc.pdf')).toBe('normal-doc.pdf')
+    expect(isDangerousDownloadFile('payload.command')).toBe(true)
+    expect(isDangerousDownloadFile('installer.dmg')).toBe(true)
+    expect(isDangerousDownloadFile('evil\u202Etxt.exe')).toBe(true)
+    expect(isDangerousDownloadFile('report.pdf')).toBe(false)
+    expect(isDangerousDownloadFile('archive.zip')).toBe(false)
   })
 })

@@ -1,0 +1,631 @@
+import { isValidSearchEngineId } from '@wb/contracts'
+import type {
+  AppSettings,
+  CreateWorkspaceInput,
+  ImportProxySubscriptionInput,
+  LLMProviderConfig,
+  McpHostConfig,
+  McpServerConfig,
+  MultabPrefsPatch,
+  OmniboxPopupAction,
+  OmniboxPopupUpdateInput,
+  RunBatchJobInput,
+  SaveMultabCategoryInput,
+  SaveMultabItemInput,
+  SavePasswordCredentialInput,
+  SkillDefinition,
+  TranslatePageMode,
+  UpdateWorkspaceInput,
+  ViewportBounds,
+  WorkspaceProxyBinding,
+} from '@wb/contracts'
+
+const SAFE_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
+const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/
+const LANG_RE = /^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{2,8})?$/
+const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+const VALID_THEME_MODES = new Set(['light', 'dark', 'system'])
+const VALID_LLM_KINDS = new Set(['openai-compatible', 'anthropic', 'gemini', 'ollama'])
+const VALID_PROXY_MODES = new Set(['direct', 'system', 'custom', 'managed-node'])
+const VALID_WEBRTC_POLICIES = new Set(['default', 'disable_non_proxied_udp'])
+const VALID_TRANSLATE_MODES = new Set<TranslatePageMode>(['replace', 'bilingual'])
+const VALID_WALLPAPER_ROTATES = new Set(['off', 'newtab', 'hourly', 'daily'])
+
+export class IpcValidationError extends Error {
+  constructor(message: string) {
+    super(`IPC 参数校验失败: ${message}`)
+    this.name = 'IpcValidationError'
+  }
+}
+
+export function assertPlainObject(val: unknown, name: string): Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) {
+    throw new IpcValidationError(`${name} 必须是对象`)
+  }
+  const proto = Object.getPrototypeOf(val)
+  if (proto !== Object.prototype && proto !== null) {
+    throw new IpcValidationError(`${name} 必须是纯 JSON 对象`)
+  }
+  for (const key of Object.getOwnPropertyNames(val)) {
+    if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+      throw new IpcValidationError(`${name} 包含非法属性键: ${key}`)
+    }
+  }
+  return val as Record<string, unknown>
+}
+
+export function assertSafeId(val: unknown, name: string): string {
+  if (typeof val !== 'string' || !SAFE_ID_RE.test(val) || val.includes('..')) {
+    throw new IpcValidationError(`${name} 必须是合法 ID 字符串`)
+  }
+  return val
+}
+
+export function assertString(
+  val: unknown,
+  name: string,
+  opts: { maxLen?: number; allowEmpty?: boolean } = {},
+): string {
+  if (typeof val !== 'string') {
+    throw new IpcValidationError(`${name} 必须是字符串`)
+  }
+  const maxLen = opts.maxLen ?? 4096
+  if (!opts.allowEmpty && val.trim().length === 0) {
+    throw new IpcValidationError(`${name} 不能为空`)
+  }
+  if (val.length > maxLen) {
+    throw new IpcValidationError(`${name} 长度不能超过 ${maxLen} 个字符`)
+  }
+  return val
+}
+
+export function assertOptionalString(
+  val: unknown,
+  name: string,
+  opts: { maxLen?: number; allowEmpty?: boolean } = {},
+): string | undefined {
+  if (val === undefined) return undefined
+  return assertString(val, name, { allowEmpty: opts.allowEmpty ?? true, maxLen: opts.maxLen })
+}
+
+export function assertBoolean(val: unknown, name: string): boolean {
+  if (typeof val !== 'boolean') {
+    throw new IpcValidationError(`${name} 必须是布尔值`)
+  }
+  return val
+}
+
+export function assertOptionalBoolean(val: unknown, name: string): boolean | undefined {
+  if (val === undefined) return undefined
+  return assertBoolean(val, name)
+}
+
+export function assertFiniteInt(val: unknown, name: string, min: number, max: number): number {
+  if (typeof val !== 'number' || !Number.isInteger(val) || !Number.isFinite(val)) {
+    throw new IpcValidationError(`${name} 必须是整数`)
+  }
+  if (val < min || val > max) {
+    throw new IpcValidationError(`${name} 超出允许范围 [${min}, ${max}]`)
+  }
+  return val
+}
+
+export function assertStringArray(val: unknown, name: string, maxItems = 500, maxItemLen = 128): string[] {
+  if (!Array.isArray(val) || val.length > maxItems) {
+    throw new IpcValidationError(`${name} 必须是长度不超过 ${maxItems} 的数组`)
+  }
+  return val.map((item, idx) => assertSafeId(item, `${name}[${idx}]`).slice(0, maxItemLen))
+}
+
+export function assertBoundedStringArray(val: unknown, name: string, maxItems = 500, maxItemLen = 512): string[] {
+  if (!Array.isArray(val) || val.length > maxItems) {
+    throw new IpcValidationError(`${name} 必须是长度不超过 ${maxItems} 的数组`)
+  }
+  return val.map((item, idx) => assertString(item, `${name}[${idx}]`, { allowEmpty: true, maxLen: maxItemLen }))
+}
+
+function validateLlmProviders(val: unknown): LLMProviderConfig[] {
+  if (!Array.isArray(val) || val.length > 32) {
+    throw new IpcValidationError('llmProviders 必须是数组且最多 32 项')
+  }
+  return val.map((item, i) => {
+    const obj = assertPlainObject(item, `llmProviders[${i}]`)
+    const kind = obj.kind
+    if (typeof kind !== 'string' || !VALID_LLM_KINDS.has(kind)) {
+      throw new IpcValidationError(`llmProviders[${i}].kind 无效`)
+    }
+    return {
+      id: assertSafeId(obj.id, `llmProviders[${i}].id`),
+      name: assertString(obj.name, `llmProviders[${i}].name`, { maxLen: 128 }),
+      kind: kind as LLMProviderConfig['kind'],
+      baseUrl: assertString(obj.baseUrl, `llmProviders[${i}].baseUrl`, { maxLen: 1024 }),
+      ...(obj.apiKey !== undefined
+        ? { apiKey: assertString(obj.apiKey, `llmProviders[${i}].apiKey`, { allowEmpty: true, maxLen: 2048 }) }
+        : {}),
+      model: assertString(obj.model, `llmProviders[${i}].model`, { maxLen: 128 }),
+      enabled: assertBoolean(obj.enabled, `llmProviders[${i}].enabled`),
+    }
+  })
+}
+
+export function validateMcpHostConfigPatch(raw: unknown): Partial<McpHostConfig> {
+  const obj = assertPlainObject(raw, 'mcpHostConfig')
+  const out: Partial<McpHostConfig> = {}
+  if ('enabled' in obj && obj.enabled !== undefined) {
+    out.enabled = assertBoolean(obj.enabled, 'mcpHost.enabled')
+  }
+  if ('port' in obj && obj.port !== undefined) {
+    out.port = assertFiniteInt(obj.port, 'mcpHost.port', 0, 65535)
+  }
+  if ('authToken' in obj && obj.authToken !== undefined) {
+    out.authToken = assertString(obj.authToken, 'mcpHost.authToken', { maxLen: 512 })
+  }
+  if ('allowedWorkspaceIds' in obj && obj.allowedWorkspaceIds !== undefined) {
+    if (obj.allowedWorkspaceIds === 'all') {
+      out.allowedWorkspaceIds = 'all'
+    } else {
+      out.allowedWorkspaceIds = assertStringArray(obj.allowedWorkspaceIds, 'mcpHost.allowedWorkspaceIds')
+    }
+  }
+  return out
+}
+
+export function validateAppSettingsPatch(raw: unknown): Partial<AppSettings> {
+  const obj = assertPlainObject(raw, 'settings')
+  const out: Partial<AppSettings> = {}
+
+  if ('themeId' in obj && obj.themeId !== undefined) {
+    out.themeId = assertSafeId(obj.themeId, 'settings.themeId')
+  }
+  if ('themeMode' in obj && obj.themeMode !== undefined) {
+    if (typeof obj.themeMode !== 'string' || !VALID_THEME_MODES.has(obj.themeMode)) {
+      throw new IpcValidationError('settings.themeMode 无效')
+    }
+    out.themeMode = obj.themeMode as AppSettings['themeMode']
+  }
+  if ('customSeedColor' in obj && obj.customSeedColor !== undefined) {
+    const color = assertString(obj.customSeedColor, 'settings.customSeedColor', { maxLen: 16 })
+    if (!HEX_COLOR_RE.test(color)) throw new IpcValidationError('settings.customSeedColor 格式无效')
+    out.customSeedColor = color
+  }
+  if ('followWorkspaceColor' in obj && obj.followWorkspaceColor !== undefined) {
+    out.followWorkspaceColor = assertBoolean(obj.followWorkspaceColor, 'settings.followWorkspaceColor')
+  }
+  if ('freezeAfterMs' in obj && obj.freezeAfterMs !== undefined) {
+    out.freezeAfterMs = assertFiniteInt(obj.freezeAfterMs, 'settings.freezeAfterMs', 5_000, 86_400_000)
+  }
+  if ('discardAfterMs' in obj && obj.discardAfterMs !== undefined) {
+    out.discardAfterMs = assertFiniteInt(obj.discardAfterMs, 'settings.discardAfterMs', 10_000, 604_800_000)
+  }
+  if ('maxLiveTabs' in obj && obj.maxLiveTabs !== undefined) {
+    out.maxLiveTabs = assertFiniteInt(obj.maxLiveTabs, 'settings.maxLiveTabs', 1, 200)
+  }
+  if ('proxyCoreBinaryPath' in obj && obj.proxyCoreBinaryPath !== undefined) {
+    out.proxyCoreBinaryPath = assertString(obj.proxyCoreBinaryPath, 'settings.proxyCoreBinaryPath', {
+      allowEmpty: true,
+      maxLen: 1024,
+    })
+  }
+  if ('autoCheckUpdates' in obj && obj.autoCheckUpdates !== undefined) {
+    out.autoCheckUpdates = assertBoolean(obj.autoCheckUpdates, 'settings.autoCheckUpdates')
+  }
+  if ('autoDownloadUpdates' in obj && obj.autoDownloadUpdates !== undefined) {
+    out.autoDownloadUpdates = assertBoolean(obj.autoDownloadUpdates, 'settings.autoDownloadUpdates')
+  }
+  if ('defaultSearchEngine' in obj && obj.defaultSearchEngine !== undefined) {
+    if (!isValidSearchEngineId(obj.defaultSearchEngine)) {
+      throw new IpcValidationError('settings.defaultSearchEngine 无效')
+    }
+    out.defaultSearchEngine = obj.defaultSearchEngine
+  }
+  if ('mcpHost' in obj && obj.mcpHost !== undefined) {
+    const patch = validateMcpHostConfigPatch(obj.mcpHost)
+    out.mcpHost = patch as McpHostConfig
+  }
+  if ('llmProviders' in obj && obj.llmProviders !== undefined) {
+    out.llmProviders = validateLlmProviders(obj.llmProviders)
+  }
+  if ('activeLlmProviderId' in obj && obj.activeLlmProviderId !== undefined) {
+    out.activeLlmProviderId = assertSafeId(obj.activeLlmProviderId, 'settings.activeLlmProviderId')
+  }
+  return out
+}
+
+function validateWorkspaceIsolationPatch(raw: unknown): CreateWorkspaceInput['isolation'] {
+  if (raw === undefined) return undefined
+  const obj = assertPlainObject(raw, 'workspace.isolation')
+  const out: NonNullable<CreateWorkspaceInput['isolation']> = {}
+  if ('userAgent' in obj && obj.userAgent !== undefined) {
+    out.userAgent = assertString(obj.userAgent, 'isolation.userAgent', { allowEmpty: true, maxLen: 512 })
+  }
+  if ('acceptLanguage' in obj && obj.acceptLanguage !== undefined) {
+    out.acceptLanguage = assertString(obj.acceptLanguage, 'isolation.acceptLanguage', {
+      allowEmpty: true,
+      maxLen: 128,
+    })
+  }
+  if ('timezone' in obj && obj.timezone !== undefined) {
+    out.timezone = assertString(obj.timezone, 'isolation.timezone', { allowEmpty: true, maxLen: 64 })
+  }
+  if ('webrtcPolicy' in obj && obj.webrtcPolicy !== undefined) {
+    if (typeof obj.webrtcPolicy !== 'string' || !VALID_WEBRTC_POLICIES.has(obj.webrtcPolicy)) {
+      throw new IpcValidationError(`isolation.webrtcPolicy 无效: ${String(obj.webrtcPolicy)}`)
+    }
+    out.webrtcPolicy = obj.webrtcPolicy as NonNullable<CreateWorkspaceInput['isolation']>['webrtcPolicy']
+  }
+  if ('persistSessionCookies' in obj && obj.persistSessionCookies !== undefined) {
+    out.persistSessionCookies = assertBoolean(obj.persistSessionCookies, 'isolation.persistSessionCookies')
+  }
+  return out
+}
+
+export function validateProxyBinding(raw: unknown, allowPartial = false): WorkspaceProxyBinding {
+  const obj = assertPlainObject(raw, 'proxy')
+  const mode = obj.mode
+  if (!allowPartial || mode !== undefined) {
+    if (typeof mode !== 'string' || !VALID_PROXY_MODES.has(mode)) {
+      throw new IpcValidationError(`proxy.mode 无效: ${String(mode)}`)
+    }
+  }
+  return {
+    ...(mode !== undefined ? { mode: mode as WorkspaceProxyBinding['mode'] } : ({} as { mode: WorkspaceProxyBinding['mode'] })),
+    ...(obj.customUrl !== undefined
+      ? { customUrl: assertString(obj.customUrl, 'proxy.customUrl', { allowEmpty: true, maxLen: 1024 }) }
+      : {}),
+    ...(obj.nodeId !== undefined ? { nodeId: assertSafeId(obj.nodeId, 'proxy.nodeId') } : {}),
+    ...(obj.groupName !== undefined
+      ? { groupName: assertString(obj.groupName, 'proxy.groupName', { allowEmpty: true, maxLen: 128 }) }
+      : {}),
+  }
+}
+
+export function validateCreateWorkspaceInput(raw: unknown): CreateWorkspaceInput {
+  const obj = assertPlainObject(raw, 'createWorkspaceInput')
+  return {
+    name: assertString(obj.name, 'workspace.name', { maxLen: 64 }),
+    ...(obj.icon !== undefined ? { icon: assertString(obj.icon, 'workspace.icon', { allowEmpty: true, maxLen: 16 }) } : {}),
+    ...(obj.seedColor !== undefined
+      ? { seedColor: assertString(obj.seedColor, 'workspace.seedColor', { allowEmpty: true, maxLen: 16 }) }
+      : {}),
+    ...(obj.isolation !== undefined ? { isolation: validateWorkspaceIsolationPatch(obj.isolation) } : {}),
+    ...(obj.proxy !== undefined ? { proxy: validateProxyBinding(obj.proxy, true) } : {}),
+  }
+}
+
+export function validateUpdateWorkspaceInput(raw: unknown): UpdateWorkspaceInput {
+  const obj = assertPlainObject(raw, 'updateWorkspaceInput')
+  const out: UpdateWorkspaceInput = {}
+  if ('name' in obj && obj.name !== undefined) {
+    out.name = assertString(obj.name, 'workspace.name', { maxLen: 64 })
+  }
+  if ('icon' in obj && obj.icon !== undefined) {
+    out.icon = assertString(obj.icon, 'workspace.icon', { allowEmpty: true, maxLen: 16 })
+  }
+  if ('seedColor' in obj && obj.seedColor !== undefined) {
+    out.seedColor = assertString(obj.seedColor, 'workspace.seedColor', { allowEmpty: true, maxLen: 16 })
+  }
+  if ('isolation' in obj && obj.isolation !== undefined) {
+    out.isolation = validateWorkspaceIsolationPatch(obj.isolation)
+  }
+  if ('proxy' in obj && obj.proxy !== undefined) {
+    out.proxy = validateProxyBinding(obj.proxy, true)
+  }
+  if ('agentPolicy' in obj && obj.agentPolicy !== undefined) {
+    const ap = assertPlainObject(obj.agentPolicy, 'workspace.agentPolicy')
+    out.agentPolicy = {
+      ...(ap.enabled !== undefined ? { enabled: assertBoolean(ap.enabled, 'agentPolicy.enabled') } : {}),
+      ...(ap.isolatedMemory !== undefined
+        ? { isolatedMemory: assertBoolean(ap.isolatedMemory, 'agentPolicy.isolatedMemory') }
+        : {}),
+      ...(ap.enabledSkillIds !== undefined
+        ? { enabledSkillIds: assertStringArray(ap.enabledSkillIds, 'agentPolicy.enabledSkillIds') }
+        : {}),
+      ...(ap.enabledMcpServerIds !== undefined
+        ? { enabledMcpServerIds: assertStringArray(ap.enabledMcpServerIds, 'agentPolicy.enabledMcpServerIds') }
+        : {}),
+    }
+  }
+  if ('pinnedTabIds' in obj && obj.pinnedTabIds !== undefined) {
+    out.pinnedTabIds = assertStringArray(obj.pinnedTabIds, 'workspace.pinnedTabIds', 200)
+  }
+  if ('activeTabId' in obj) {
+    out.activeTabId = obj.activeTabId === null ? null : assertSafeId(obj.activeTabId, 'workspace.activeTabId')
+  }
+  return out
+}
+
+export function validateSkillDefinition(raw: unknown): SkillDefinition {
+  const obj = assertPlainObject(raw, 'skill')
+  const scopeRaw = obj.scope
+  const scope = scopeRaw === 'global' ? 'global' : assertSafeId(scopeRaw, 'skill.scope')
+  if (!Array.isArray(obj.allowedTools) || obj.allowedTools.length > 32) {
+    throw new IpcValidationError('skill.allowedTools 必须是数组')
+  }
+  const allowedTools = obj.allowedTools.map((t, idx) =>
+    assertSafeId(t, `skill.allowedTools[${idx}]`),
+  )
+  return {
+    id: assertSafeId(obj.id, 'skill.id'),
+    name: assertString(obj.name, 'skill.name', { maxLen: 128 }),
+    description: assertString(obj.description, 'skill.description', { allowEmpty: true, maxLen: 1024 }),
+    promptTemplate: assertString(obj.promptTemplate, 'skill.promptTemplate', { maxLen: 20_000 }),
+    allowedTools,
+    scope,
+    ...(obj.builtIn !== undefined ? { builtIn: assertBoolean(obj.builtIn, 'skill.builtIn') } : {}),
+    ...(obj.sourcePath !== undefined
+      ? { sourcePath: assertString(obj.sourcePath, 'skill.sourcePath', { allowEmpty: true, maxLen: 1024 }) }
+      : {}),
+  }
+}
+
+export function validateMcpServerConfig(raw: unknown): McpServerConfig {
+  const obj = assertPlainObject(raw, 'mcpServer')
+  if (obj.transport !== 'stdio' && obj.transport !== 'http') {
+    throw new IpcValidationError('mcpServer.transport 必须是 stdio 或 http')
+  }
+  const scope = obj.scope === 'global' ? 'global' : assertSafeId(obj.scope, 'mcpServer.scope')
+  let headers: Record<string, string> | undefined
+  if (obj.headers !== undefined) {
+    const hdrObj = assertPlainObject(obj.headers, 'mcpServer.headers')
+    headers = {}
+    for (const [k, v] of Object.entries(hdrObj)) {
+      headers[assertString(k, 'mcpServer.headerKey', { maxLen: 128 })] = assertString(
+        v,
+        'mcpServer.headerValue',
+        { allowEmpty: true, maxLen: 2048 },
+      )
+    }
+  }
+  return {
+    id: assertSafeId(obj.id, 'mcpServer.id'),
+    name: assertString(obj.name, 'mcpServer.name', { maxLen: 128 }),
+    transport: obj.transport,
+    ...(obj.command !== undefined ? { command: assertString(obj.command, 'mcpServer.command', { maxLen: 512 }) } : {}),
+    ...(obj.args !== undefined ? { args: assertBoundedStringArray(obj.args, 'mcpServer.args', 64, 512) } : {}),
+    ...(obj.url !== undefined ? { url: assertString(obj.url, 'mcpServer.url', { maxLen: 2048 }) } : {}),
+    ...(headers ? { headers } : {}),
+    enabled: assertBoolean(obj.enabled, 'mcpServer.enabled'),
+    scope,
+  }
+}
+
+export function validateRunBatchJobInput(raw: unknown): RunBatchJobInput {
+  const obj = assertPlainObject(raw, 'runBatchJobInput')
+  return {
+    name: assertString(obj.name, 'batchJob.name', { maxLen: 128 }),
+    prompt: assertString(obj.prompt, 'batchJob.prompt', { maxLen: 20_000 }),
+    ...(obj.skillId !== undefined ? { skillId: assertSafeId(obj.skillId, 'batchJob.skillId') } : {}),
+    workspaceIds: assertStringArray(obj.workspaceIds, 'batchJob.workspaceIds', 100),
+  }
+}
+
+export function validateTranslateMode(raw: unknown): TranslatePageMode {
+  if (typeof raw !== 'string' || !VALID_TRANSLATE_MODES.has(raw as TranslatePageMode)) {
+    throw new IpcValidationError(`无效的翻译模式: ${String(raw)}`)
+  }
+  return raw as TranslatePageMode
+}
+
+export function validateLanguageCode(raw: unknown, name = 'targetLang'): string {
+  if (typeof raw !== 'string' || !LANG_RE.test(raw.trim())) {
+    throw new IpcValidationError(`${name} 必须是合法语言代码`)
+  }
+  return raw.trim()
+}
+
+export function validateViewportBounds(raw: unknown): ViewportBounds {
+  const obj = assertPlainObject(raw, 'viewportBounds')
+  return {
+    x: assertFiniteInt(Math.round(assertFiniteNumber(obj.x, 'bounds.x', -10_000, 20_000)), 'bounds.x', -10_000, 20_000),
+    y: assertFiniteInt(Math.round(assertFiniteNumber(obj.y, 'bounds.y', -10_000, 20_000)), 'bounds.y', -10_000, 20_000),
+    width: assertFiniteInt(Math.round(assertFiniteNumber(obj.width, 'bounds.width', 0, 20_000)), 'bounds.width', 0, 20_000),
+    height: assertFiniteInt(Math.round(assertFiniteNumber(obj.height, 'bounds.height', 0, 20_000)), 'bounds.height', 0, 20_000),
+  }
+}
+
+function assertFiniteNumber(val: unknown, name: string, min: number, max: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) {
+    throw new IpcValidationError(`${name} 必须是有效数字`)
+  }
+  if (val < min || val > max) {
+    throw new IpcValidationError(`${name} 超出范围 [${min}, ${max}]`)
+  }
+  return val
+}
+
+export function validateProxyImportInput(raw: unknown): ImportProxySubscriptionInput {
+  const obj = assertPlainObject(raw, 'importProxySubscriptionInput')
+  return {
+    name: assertString(obj.name, 'proxyImport.name', { maxLen: 128 }),
+    ...(obj.url !== undefined ? { url: assertString(obj.url, 'proxyImport.url', { allowEmpty: true, maxLen: 2048 }) } : {}),
+    ...(obj.content !== undefined
+      ? { content: assertString(obj.content, 'proxyImport.content', { allowEmpty: true, maxLen: 10 * 1024 * 1024 }) }
+      : {}),
+  }
+}
+
+export function validateSavePasswordInput(raw: unknown): SavePasswordCredentialInput {
+  const obj = assertPlainObject(raw, 'savePasswordCredentialInput')
+  return {
+    workspaceId: assertSafeId(obj.workspaceId, 'password.workspaceId'),
+    origin: assertString(obj.origin, 'password.origin', { maxLen: 1024 }),
+    username: assertString(obj.username, 'password.username', { allowEmpty: true, maxLen: 256 }),
+    password: assertString(obj.password, 'password.password', { maxLen: 1024 }),
+    ...(obj.title !== undefined ? { title: assertString(obj.title, 'password.title', { allowEmpty: true, maxLen: 256 }) } : {}),
+  }
+}
+
+export function validateSaveMultabCategoryInput(raw: unknown): SaveMultabCategoryInput {
+  const obj = assertPlainObject(raw, 'saveMultabCategoryInput')
+  return {
+    ...(obj.id !== undefined ? { id: assertSafeId(obj.id, 'category.id') } : {}),
+    name: assertString(obj.name, 'category.name', { maxLen: 64 }),
+    ...(obj.icon !== undefined ? { icon: assertString(obj.icon, 'category.icon', { allowEmpty: true, maxLen: 32 }) } : {}),
+  }
+}
+
+export function validateSaveMultabItemInput(raw: unknown): SaveMultabItemInput {
+  const obj = assertPlainObject(raw, 'saveMultabItemInput')
+  return {
+    ...(obj.id !== undefined ? { id: assertSafeId(obj.id, 'item.id') } : {}),
+    categoryId: assertSafeId(obj.categoryId, 'item.categoryId'),
+    title: assertString(obj.title, 'item.title', { allowEmpty: true, maxLen: 256 }),
+    url: assertString(obj.url, 'item.url', { maxLen: 4096 }),
+    ...(obj.iconUrl !== undefined ? { iconUrl: assertString(obj.iconUrl, 'item.iconUrl', { allowEmpty: true, maxLen: 32_768 }) } : {}),
+    ...(obj.iconBg !== undefined ? { iconBg: assertString(obj.iconBg, 'item.iconBg', { allowEmpty: true, maxLen: 32 }) } : {}),
+    ...(obj.pinned !== undefined ? { pinned: assertBoolean(obj.pinned, 'item.pinned') } : {}),
+  }
+}
+
+export function validateMultabPrefsPatch(raw: unknown): MultabPrefsPatch {
+  const obj = assertPlainObject(raw, 'multabPrefsPatch')
+  const out: MultabPrefsPatch = {}
+  if ('searchEngine' in obj && obj.searchEngine !== undefined) {
+    if (!isValidSearchEngineId(obj.searchEngine)) {
+      throw new IpcValidationError('multab.searchEngine 无效')
+    }
+    out.searchEngine = obj.searchEngine
+  }
+  if ('viewMode' in obj && obj.viewMode !== undefined) {
+    if (obj.viewMode !== 'icons' && obj.viewMode !== 'cards') {
+      throw new IpcValidationError('multab.viewMode 无效')
+    }
+    out.viewMode = obj.viewMode
+  }
+  if ('widgetsHidden' in obj && obj.widgetsHidden !== undefined) {
+    out.widgetsHidden = assertBoolean(obj.widgetsHidden, 'multab.widgetsHidden')
+  }
+  if ('wallpaperEnabled' in obj && obj.wallpaperEnabled !== undefined) {
+    out.wallpaperEnabled = assertBoolean(obj.wallpaperEnabled, 'multab.wallpaperEnabled')
+  }
+  if ('bingWallpaperEnabled' in obj && obj.bingWallpaperEnabled !== undefined) {
+    out.bingWallpaperEnabled = assertBoolean(obj.bingWallpaperEnabled, 'multab.bingWallpaperEnabled')
+  }
+  if ('wallpaperId' in obj && obj.wallpaperId !== undefined) {
+    out.wallpaperId = assertString(obj.wallpaperId, 'multab.wallpaperId', { maxLen: 128 })
+  }
+  if ('wallpaperAutoRotate' in obj && obj.wallpaperAutoRotate !== undefined) {
+    if (typeof obj.wallpaperAutoRotate !== 'string' || !VALID_WALLPAPER_ROTATES.has(obj.wallpaperAutoRotate)) {
+      throw new IpcValidationError('multab.wallpaperAutoRotate 无效')
+    }
+    out.wallpaperAutoRotate = obj.wallpaperAutoRotate as MultabPrefsPatch['wallpaperAutoRotate']
+  }
+  if ('wallpaperLastRotatedAt' in obj && obj.wallpaperLastRotatedAt !== undefined) {
+    out.wallpaperLastRotatedAt = assertFiniteInt(
+      obj.wallpaperLastRotatedAt,
+      'multab.wallpaperLastRotatedAt',
+      0,
+      Number.MAX_SAFE_INTEGER,
+    )
+  }
+  if ('wallpaperCustomFile' in obj) {
+    out.wallpaperCustomFile =
+      obj.wallpaperCustomFile === null
+        ? null
+        : assertSafeId(obj.wallpaperCustomFile, 'multab.wallpaperCustomFile')
+  }
+  if ('notes' in obj && obj.notes !== undefined) {
+    out.notes = assertString(obj.notes, 'multab.notes', { allowEmpty: true, maxLen: 100_000 })
+  }
+  if ('syncRelayUrl' in obj && obj.syncRelayUrl !== undefined) {
+    out.syncRelayUrl = assertString(obj.syncRelayUrl, 'multab.syncRelayUrl', { allowEmpty: true, maxLen: 1024 })
+  }
+  return out
+}
+
+export function validateOmniboxSuggestInput(raw: unknown): {
+  workspaceId: string
+  activeTabId?: string | null
+  query: string
+  includeRemote?: boolean
+} {
+  const obj = assertPlainObject(raw, 'omniboxSuggestInput')
+  return {
+    workspaceId: assertSafeId(obj.workspaceId, 'omnibox.workspaceId'),
+    ...('activeTabId' in obj
+      ? {
+          activeTabId:
+            obj.activeTabId === null
+              ? null
+              : obj.activeTabId === undefined
+                ? undefined
+                : assertSafeId(obj.activeTabId, 'omnibox.activeTabId'),
+        }
+      : {}),
+    query: assertString(obj.query, 'omnibox.query', { allowEmpty: true, maxLen: 2048 }),
+    ...(obj.includeRemote !== undefined
+      ? { includeRemote: assertBoolean(obj.includeRemote, 'omnibox.includeRemote') }
+      : {}),
+  }
+}
+
+export function validateOmniboxPopupUpdateInput(raw: unknown): OmniboxPopupUpdateInput {
+  const obj = assertPlainObject(raw, 'omniboxPopupUpdateInput')
+  if (!Array.isArray(obj.suggestions) || obj.suggestions.length > 50) {
+    throw new IpcValidationError('omniboxPopup.suggestions 无效')
+  }
+  const anchor = obj.anchor !== undefined ? assertPlainObject(obj.anchor, 'omniboxPopup.anchor') : undefined
+  const themeObj = obj.theme !== undefined ? assertPlainObject(obj.theme, 'omniboxPopup.theme') : undefined
+  return {
+    open: assertBoolean(obj.open, 'omniboxPopup.open'),
+    query: assertString(obj.query, 'omniboxPopup.query', { allowEmpty: true, maxLen: 2048 }),
+    selectedIndex: assertFiniteInt(obj.selectedIndex, 'omniboxPopup.selectedIndex', -1, 100),
+    suggestions: obj.suggestions as OmniboxPopupUpdateInput['suggestions'],
+    ...(obj.workspaceId !== undefined
+      ? { workspaceId: assertSafeId(obj.workspaceId, 'omniboxPopup.workspaceId') }
+      : {}),
+    ...(themeObj
+      ? {
+          theme: {
+            themeId: assertSafeId(themeObj.themeId, 'omniboxPopup.theme.themeId'),
+            themeMode: assertString(themeObj.themeMode, 'omniboxPopup.theme.themeMode', { maxLen: 16 }) as NonNullable<
+              OmniboxPopupUpdateInput['theme']
+            >['themeMode'],
+            ...(themeObj.seedColorOverride !== undefined
+              ? { seedColorOverride: assertString(themeObj.seedColorOverride, 'omniboxPopup.theme.seedColorOverride', { allowEmpty: true, maxLen: 32 }) }
+              : {}),
+          },
+        }
+      : {}),
+    ...(anchor
+      ? {
+          anchor: {
+            x: assertFiniteNumber(anchor.x, 'anchor.x', -10_000, 20_000),
+            y: assertFiniteNumber(anchor.y, 'anchor.y', -10_000, 20_000),
+            width: assertFiniteNumber(anchor.width, 'anchor.width', 0, 20_000),
+          },
+        }
+      : {}),
+  }
+}
+
+export function validateOmniboxPopupAction(raw: unknown): OmniboxPopupAction {
+  const obj = assertPlainObject(raw, 'omniboxPopupAction')
+  if (obj.type === 'select') {
+    const sug = assertPlainObject(obj.suggestion, 'omniboxAction.suggestion')
+    return {
+      type: 'select',
+      suggestion: sug as unknown as OmniboxPopupUpdateInput['suggestions'][number],
+    }
+  }
+  if (obj.type === 'delete-history') {
+    return {
+      type: 'delete-history',
+      entryId: assertSafeId(obj.entryId, 'omniboxAction.entryId'),
+      workspaceId: assertSafeId(obj.workspaceId, 'omniboxAction.workspaceId'),
+    }
+  }
+  if (obj.type === 'history-deleted') {
+    return {
+      type: 'history-deleted',
+      entryId: assertSafeId(obj.entryId, 'omniboxAction.entryId'),
+    }
+  }
+  if (obj.type === 'open-history') {
+    return { type: 'open-history' }
+  }
+  if (obj.type === 'close') {
+    return { type: 'close' }
+  }
+  throw new IpcValidationError('omniboxAction.type 无效')
+}

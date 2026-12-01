@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, mkdir, open, readFile, rename, rm, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { NEW_TAB_URL } from '@wb/contracts'
 import type {
@@ -18,6 +18,39 @@ import type {
   WorkspaceId,
 } from '@wb/contracts'
 
+const MAX_PERSISTED_TITLE_CHARS = 512
+const MAX_PERSISTED_FAVICON_DATA_URL_CHARS = 16_384
+const MAX_PERSISTED_FAVICON_HTTP_URL_CHARS = 2_048
+const ROLLING_BACKUP_COUNT = 3
+const SAFE_DATA_IMAGE_RE = /^data:image\/(?:png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/i
+
+function normalizePersistedTab(tab: Tab): Tab {
+  let title = typeof tab.title === 'string' ? tab.title.trim() : ''
+  if (title.length > MAX_PERSISTED_TITLE_CHARS) {
+    title = title.slice(0, MAX_PERSISTED_TITLE_CHARS)
+  }
+  let faviconUrl = tab.faviconUrl
+  if (typeof faviconUrl !== 'string' || !faviconUrl) {
+    faviconUrl = undefined
+  } else if (faviconUrl.startsWith('data:')) {
+    if (faviconUrl.length > MAX_PERSISTED_FAVICON_DATA_URL_CHARS || !SAFE_DATA_IMAGE_RE.test(faviconUrl)) {
+      faviconUrl = undefined
+    }
+  } else if (
+    (faviconUrl.startsWith('https://') || faviconUrl.startsWith('http://')) &&
+    faviconUrl.length <= MAX_PERSISTED_FAVICON_HTTP_URL_CHARS
+  ) {
+    // Keep bounded http(s) URL
+  } else {
+    faviconUrl = undefined
+  }
+  return {
+    ...tab,
+    title,
+    ...(faviconUrl ? { faviconUrl } : { faviconUrl: undefined }),
+  }
+}
+
 export function createDefaultAppSettings(): AppSettings {
   return {
     themeId: 'material-you',
@@ -30,10 +63,10 @@ export function createDefaultAppSettings(): AppSettings {
     autoDownloadUpdates: true,
     defaultSearchEngine: 'baidu',
     mcpHost: {
-      enabled: true,
-      port: 19789,
+      enabled: false,
+      port: 0,
       authToken: `wb_${randomUUID().replace(/-/g, '')}`,
-      allowedWorkspaceIds: 'all',
+      allowedWorkspaceIds: [],
     },
     llmProviders: [
       {
@@ -144,6 +177,8 @@ export class JsonStorageRepository implements IStorageRepository {
   private writeInFlight: Promise<void> | null = null
   private pendingFlushResolvers: Array<{ resolve: () => void; reject: (err: unknown) => void }> = []
   private readonly encryptedSecretCache = new Map<string, string>()
+  private recoveryNotice: string | null = null
+  private diskFileHealthy = false
 
   constructor(
     dataDir: string,
@@ -151,6 +186,16 @@ export class JsonStorageRepository implements IStorageRepository {
     private readonly cipher?: StorageSecretCipher,
   ) {
     this.filePath = join(dataDir, fileName)
+  }
+
+  getRecoveryNotice(): string | null {
+    return this.recoveryNotice
+  }
+
+  consumeRecoveryNotice(): string | null {
+    const notice = this.recoveryNotice
+    this.recoveryNotice = null
+    return notice
   }
 
   private encryptSecret(plain: string): string {
@@ -222,12 +267,15 @@ export class JsonStorageRepository implements IStorageRepository {
     }
     if (Array.isArray(state.mcpServers) && state.mcpServers.length > 0) {
       copy.mcpServers = state.mcpServers.map((srv) => {
-        if (!srv.headers) return srv
+        const nextUrl = srv.url ? this.encryptSecret(srv.url) : srv.url
+        if (!srv.headers) {
+          return nextUrl !== srv.url ? { ...srv, url: nextUrl } : srv
+        }
         const nextHeaders: Record<string, string> = {}
         for (const [hk, hv] of Object.entries(srv.headers)) {
           nextHeaders[hk] = hv ? this.encryptSecret(hv) : hv
         }
-        return { ...srv, headers: nextHeaders }
+        return { ...srv, url: nextUrl, headers: nextHeaders }
       })
     }
     if (state.multab?.syncVault?.vaultKey) {
@@ -280,12 +328,15 @@ export class JsonStorageRepository implements IStorageRepository {
     }
     if (Array.isArray(state.mcpServers)) {
       state.mcpServers = state.mcpServers.map((srv) => {
-        if (!srv.headers) return srv
+        const nextUrl = srv.url?.startsWith(ENC_PREFIX) ? this.decryptSecret(srv.url) : srv.url
+        if (!srv.headers) {
+          return nextUrl !== srv.url ? { ...srv, url: nextUrl } : srv
+        }
         const nextHeaders: Record<string, string> = {}
         for (const [hk, hv] of Object.entries(srv.headers)) {
           nextHeaders[hk] = hv?.startsWith(ENC_PREFIX) ? this.decryptSecret(hv) : hv
         }
-        return { ...srv, headers: nextHeaders }
+        return { ...srv, url: nextUrl, headers: nextHeaders }
       })
     }
     if (state.multab?.syncVault?.vaultKey?.startsWith(ENC_PREFIX)) {
@@ -300,48 +351,144 @@ export class JsonStorageRepository implements IStorageRepository {
     return state
   }
 
+  private normalizeLoadedTabsByWorkspace(
+    rawMap: Record<WorkspaceId, Tab[]> | undefined,
+  ): Record<WorkspaceId, Tab[]> {
+    const normalized: Record<WorkspaceId, Tab[]> = {}
+    if (!rawMap || typeof rawMap !== 'object') return normalized
+    for (const [wsId, tabs] of Object.entries(rawMap)) {
+      normalized[wsId] = Array.isArray(tabs) ? tabs.map((tab) => normalizePersistedTab(tab)) : []
+    }
+    return normalized
+  }
+
+  private parseStateJson(raw: string): PersistedBrowserState | null {
+    const parsed = JSON.parse(raw) as Partial<PersistedBrowserState>
+    if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.workspaces) || parsed.workspaces.length === 0) {
+      return null
+    }
+    const defaults = createDefaultAppSettings()
+    return this.decryptSecretsFromDisk({
+      schemaVersion: 1,
+      workspaces: parsed.workspaces,
+      tabsByWorkspace: this.normalizeLoadedTabsByWorkspace(parsed.tabsByWorkspace),
+      lastActiveWorkspaceId: parsed.lastActiveWorkspaceId ?? parsed.workspaces[0]!.id,
+      settings: {
+        ...defaults,
+        ...(parsed.settings ?? {}),
+        mcpHost: {
+          ...defaults.mcpHost,
+          ...(parsed.settings?.mcpHost ?? {}),
+        },
+        llmProviders:
+          Array.isArray(parsed.settings?.llmProviders) && parsed.settings.llmProviders.length > 0
+            ? parsed.settings.llmProviders
+            : defaults.llmProviders,
+      },
+      proxySubscriptions: parsed.proxySubscriptions ?? [],
+      proxyNodes: parsed.proxyNodes ?? [],
+      skills: parsed.skills ?? [],
+      mcpServers: parsed.mcpServers ?? [],
+      extensions: parsed.extensions ?? [],
+      customThemes: parsed.customThemes ?? [],
+      multab: parsed.multab,
+    })
+  }
+
+  private async preserveCorruptStateFile(): Promise<void> {
+    const ts = Date.now()
+    await copyFile(this.filePath, `${this.filePath}.corrupt.${ts}`).catch(() => undefined)
+    await copyFile(this.filePath, `${this.filePath}.bak`).catch(() => undefined)
+  }
+
+  private async tryRecoverFromBackups(): Promise<PersistedBrowserState | null> {
+    for (let i = 1; i <= ROLLING_BACKUP_COUNT; i++) {
+      const bakPath = `${this.filePath}.bak.${i}`
+      try {
+        const raw = await readFile(bakPath, 'utf8')
+        const parsed = this.parseStateJson(raw)
+        if (parsed) return parsed
+      } catch {
+        // Backup missing or corrupt; try older generation.
+      }
+    }
+    return null
+  }
+
+  private async rotateRollingBackups(): Promise<void> {
+    if (!this.diskFileHealthy) return
+    try {
+      await stat(this.filePath)
+    } catch {
+      return
+    }
+    for (let i = ROLLING_BACKUP_COUNT - 1; i >= 1; i--) {
+      const src = `${this.filePath}.bak.${i}`
+      const dst = `${this.filePath}.bak.${i + 1}`
+      await rename(src, dst).catch(() => undefined)
+    }
+    await copyFile(this.filePath, `${this.filePath}.bak.1`).catch(() => undefined)
+    await chmod(`${this.filePath}.bak.1`, 0o600).catch(() => undefined)
+  }
+
+  private async atomicWriteWithSync(filePath: string, payload: string): Promise<void> {
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
+    const fh = await open(tmpPath, 'w', 0o600)
+    try {
+      await fh.writeFile(payload, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close().catch(() => undefined)
+    }
+    try {
+      await chmod(tmpPath, 0o600).catch(() => undefined)
+      await rename(tmpPath, filePath)
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => undefined)
+      throw err
+    }
+  }
+
   async loadState(): Promise<PersistedBrowserState> {
     if (this.state) {
       return structuredClone(this.state)
     }
 
+    let fileExists = false
     try {
       const raw = await readFile(this.filePath, 'utf8')
-      const parsed = JSON.parse(raw) as Partial<PersistedBrowserState>
-      if (parsed && parsed.schemaVersion === 1 && Array.isArray(parsed.workspaces) && parsed.workspaces.length > 0) {
-        const defaults = createDefaultAppSettings()
-        this.state = this.decryptSecretsFromDisk({
-          schemaVersion: 1,
-          workspaces: parsed.workspaces,
-          tabsByWorkspace: parsed.tabsByWorkspace ?? {},
-          lastActiveWorkspaceId: parsed.lastActiveWorkspaceId ?? parsed.workspaces[0]!.id,
-          settings: {
-            ...defaults,
-            ...(parsed.settings ?? {}),
-            mcpHost: {
-              ...defaults.mcpHost,
-              ...(parsed.settings?.mcpHost ?? {}),
-            },
-            llmProviders:
-              Array.isArray(parsed.settings?.llmProviders) && parsed.settings.llmProviders.length > 0
-                ? parsed.settings.llmProviders
-                : defaults.llmProviders,
-          },
-          proxySubscriptions: parsed.proxySubscriptions ?? [],
-          proxyNodes: parsed.proxyNodes ?? [],
-          skills: parsed.skills ?? [],
-          mcpServers: parsed.mcpServers ?? [],
-          extensions: parsed.extensions ?? [],
-          customThemes: parsed.customThemes ?? [],
-          multab: parsed.multab,
-        })
+      fileExists = true
+      const loaded = this.parseStateJson(raw)
+      if (loaded) {
+        this.state = loaded
+        this.diskFileHealthy = true
         return structuredClone(this.state)
       }
-    } catch {
-      // File missing or corrupted -> fall back to seed state.
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'ENOENT') {
+        fileExists = true
+      }
+    }
+
+    if (fileExists) {
+      await this.preserveCorruptStateFile()
+      const recovered = await this.tryRecoverFromBackups()
+      if (recovered) {
+        this.state = recovered
+        this.diskFileHealthy = false
+        this.recoveryNotice = '检测到状态文件损坏，已自动从最近备份恢复，并保留损坏文件副本。'
+        await this.flush(this.state)
+        return structuredClone(this.state)
+      }
+      this.state = createInitialSeedState()
+      this.diskFileHealthy = false
+      this.recoveryNotice = '检测到状态文件损坏且无可用备份，已保留损坏文件副本并使用初始状态运行。'
+      return structuredClone(this.state)
     }
 
     this.state = createInitialSeedState()
+    this.diskFileHealthy = true
     await this.flush(this.state)
     return structuredClone(this.state)
   }
@@ -391,7 +538,7 @@ export class JsonStorageRepository implements IStorageRepository {
 
   async saveTabsForWorkspace(workspaceId: WorkspaceId, tabs: Tab[]): Promise<void> {
     const state = await this.ensureState()
-    state.tabsByWorkspace[workspaceId] = structuredClone(tabs)
+    state.tabsByWorkspace[workspaceId] = structuredClone(tabs).map((tab) => normalizePersistedTab(tab))
     await this.flush(state)
   }
 
@@ -482,10 +629,9 @@ export class JsonStorageRepository implements IStorageRepository {
             await mkdir(dirname(this.filePath), { recursive: true, mode: 0o700 })
             this.dirEnsured = true
           }
-          const tmpPath = `${this.filePath}.${process.pid}.${Date.now()}.tmp`
-          await writeFile(tmpPath, payload, { encoding: 'utf8', mode: 0o600 })
-          await chmod(tmpPath, 0o600).catch(() => undefined)
-          await rename(tmpPath, this.filePath)
+          await this.rotateRollingBackups()
+          await this.atomicWriteWithSync(this.filePath, payload)
+          this.diskFileHealthy = true
           for (const { resolve } of batch) resolve()
         } catch (err) {
           for (const { reject } of batch) reject(err)

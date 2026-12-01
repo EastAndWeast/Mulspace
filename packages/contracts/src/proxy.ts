@@ -39,6 +39,7 @@ export interface WorkspaceProxyStatus {
   nodeId?: string
   nodeName?: string
   latencyMs?: number | null
+  blocked?: boolean
   error?: string
 }
 

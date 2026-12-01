@@ -93,6 +93,8 @@ export interface BrowserWindowSnapshot {
   mcpHostStatus: McpHostStatus
   updateState: UpdateState
   aiMessageSeq?: number
+  storageRecoveryNotice?: string
+  insecureCertByTab?: Record<TabId, string>
 }
 
 export const IPC_CHANNELS = {
@@ -119,10 +121,12 @@ export const IPC_CHANNELS = {
   TAB_DISCARD: 'wb:tab:discard',
   TAB_RESTORE: 'wb:tab:restore',
   TAB_OPEN_DEVTOOLS: 'wb:tab:open-devtools',
+  TAB_REVOKE_CERT_BYPASS: 'wb:tab:revoke-cert-bypass',
   TAB_SHOW_CONTEXT_MENU: 'wb:tab:show-context-menu',
   TOOLBAR_SHOW_RELOAD_MENU: 'wb:toolbar:show-reload-menu',
   CHROME_FOCUS_OMNIBOX: 'wb:chrome:focus-omnibox',
   CHROME_TOGGLE_BOOKMARK: 'wb:chrome:toggle-bookmark',
+  CHROME_OPEN_PROXY_DIALOG: 'wb:chrome:open-proxy-dialog',
   OPEN_HISTORY_DIALOG: 'wb:ui:open-history-dialog',
   // History & Omnibox
   HISTORY_LIST: 'wb:history:list',
@@ -149,6 +153,7 @@ export const IPC_CHANNELS = {
   PROXY_SET_BINARY_PATH: 'wb:proxy:set-binary-path',
   // Phase 3: AI / Skills / MCP / Batch
   AI_SEND_MESSAGE: 'wb:ai:send-message',
+  AI_RESOLVE_TOOL_CONFIRMATION: 'wb:ai:resolve-tool-confirmation',
   AI_GET_MESSAGES: 'wb:ai:get-messages',
   AI_CLEAR_MESSAGES: 'wb:ai:clear-messages',
   AI_LIST_SKILLS: 'wb:ai:list-skills',
@@ -213,6 +218,7 @@ export const IPC_CHANNELS = {
   MULTAB_FETCH_SITE_META: 'wb:multab:fetch-site-meta',
   MULTAB_LIST_WALLPAPERS: 'wb:multab:list-wallpapers',
   MULTAB_PICK_CUSTOM_WALLPAPER: 'wb:multab:pick-custom-wallpaper',
+  MULTAB_RESOLVE_ICON: 'wb:multab:resolve-icon',
   // Downloads Manager
   DOWNLOAD_LIST: 'wb:download:list',
   DOWNLOAD_UPDATED: 'wb:download:updated',
@@ -262,10 +268,12 @@ export interface BrowserApi {
   showTabContextMenu(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   showReloadMenu(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   onFocusOmnibox(listener: () => void): () => void
+  onOpenProxyDialog(listener: () => void): () => void
   togglePinTab(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   discardTab(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   restoreTab(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   openDevTools(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
+  revokeTabCertBypass(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   sweepMemoryNow(): Promise<TabMemorySummary>
   setViewportBounds(bounds: ViewportBounds): Promise<void>
   setOverlayOpen(open: boolean): Promise<void>
@@ -282,6 +290,11 @@ export interface BrowserApi {
   setProxyBinaryPath(binaryPath: string): Promise<ProxyEngineStatus>
   // Phase 3: AI / Skills / MCP / Batch
   sendAgentMessage(workspaceId: WorkspaceId, prompt: string): Promise<AgentMessage[]>
+  resolveAgentToolConfirmation(
+    workspaceId: WorkspaceId,
+    nonce: string,
+    approved: boolean,
+  ): Promise<AgentMessage[]>
   getAgentMessages(workspaceId: WorkspaceId): Promise<AgentMessage[]>
   clearAgentMessages(workspaceId: WorkspaceId): Promise<void>
   listSkills(workspaceId?: WorkspaceId): Promise<SkillDefinition[]>
@@ -344,9 +357,10 @@ export interface BrowserApi {
   importMultabBookmarksHtml(): Promise<MultabImportResult | null>
   importMultabJson(): Promise<MultabImportResult | null>
   exportMultabJson(): Promise<boolean>
-  fetchMultabSiteMeta(url: string): Promise<MultabSiteMetadata>
-  listMultabWallpapers(forceRefresh?: boolean): Promise<MultabWallpaperGallery>
+  fetchMultabSiteMeta(url: string, workspaceId?: WorkspaceId): Promise<MultabSiteMetadata>
+  listMultabWallpapers(forceRefresh?: boolean, workspaceId?: WorkspaceId): Promise<MultabWallpaperGallery>
   pickCustomWallpaper(): Promise<{ dataUrl: string; state: MultabState } | null>
+  resolveWorkspaceIcon(workspaceId: WorkspaceId, iconUrl: string): Promise<string | null>
   // Downloads Manager
   listDownloads(): Promise<DownloadRecord[]>
   onDownloadsUpdated(listener: (downloads: DownloadRecord[]) => void): () => void

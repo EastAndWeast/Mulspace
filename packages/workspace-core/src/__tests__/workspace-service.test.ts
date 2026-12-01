@@ -65,4 +65,25 @@ describe('WorkspaceService', () => {
     expect(service.getActiveWorkspaceForWindow('win_1')).toBe(first.id)
     expect(service.getActiveWorkspaceForWindow('win_2')).toBe(second.id)
   })
+
+  it('validates isolation and proxy before persisting and rolls back if listener throws', async () => {
+    const { service, kernel } = await createService()
+    const ws = service.list()[0]!
+
+    await expect(
+      service.update(ws.id, { isolation: { webrtcPolicy: 'bogus-policy' as never } }),
+    ).rejects.toThrow(/webrtcPolicy/)
+    await expect(
+      service.update(ws.id, { isolation: { userAgent: { toString: 1 } as never } }),
+    ).rejects.toThrow(/userAgent/)
+    expect(service.get(ws.id)?.isolation.webrtcPolicy).toBe('disable_non_proxied_udp')
+    expect(service.get(ws.id)?.isolation.userAgent).toBeUndefined()
+
+    const off = kernel.events.on('workspace:updated', () => {
+      throw new Error('listener boom')
+    })
+    await expect(service.update(ws.id, { name: 'Should Rollback' })).rejects.toThrow('listener boom')
+    off()
+    expect(service.get(ws.id)?.name).toBe(ws.name)
+  })
 })

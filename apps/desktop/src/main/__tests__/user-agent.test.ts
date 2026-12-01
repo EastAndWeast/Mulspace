@@ -75,7 +75,7 @@ describe('applyClientHintHeaders', () => {
 })
 
 describe('parseAuthPopupOptions', () => {
-  it('allows OAuth and sized popup windows while keeping normal target=_blank links as tabs', () => {
+  it('allows only strict HTTPS OAuth allowlist popups and forces all other window.open links into tabs', () => {
     expect(
       parseAuthPopupOptions(
         'https://accounts.google.com/o/oauth2/v2/auth',
@@ -84,19 +84,30 @@ describe('parseAuthPopupOptions', () => {
       ),
     ).toEqual({ isPopup: true, width: 500, height: 650 })
 
-    expect(parseAuthPopupOptions('about:blank', 'new-window', 'popup=yes,width=600,height=700')).toEqual({
-      isPopup: true,
-      width: 600,
-      height: 700,
-    })
+    expect(
+      parseAuthPopupOptions('https://github.com/login/oauth/authorize', 'new-window', ''),
+    ).toEqual({ isPopup: true, width: 520, height: 680 })
 
-    expect(parseAuthPopupOptions('https://accounts.google.com/v3/signin', 'new-window', '')).toEqual({
-      isPopup: true,
+    // Strict allowlist: non-OAuth URLs, http://, about:blank, and arbitrary sized popups open as tabs
+    expect(parseAuthPopupOptions('about:blank', 'new-window', 'popup=yes,width=600,height=700')).toEqual({
+      isPopup: false,
       width: 520,
       height: 680,
     })
 
-    expect(parseAuthPopupOptions('https://example.com/article', 'foreground-tab', '')).toEqual({
+    expect(parseAuthPopupOptions('http://accounts.google.com/v3/signin', 'new-window', 'width=500,height=600')).toEqual({
+      isPopup: false,
+      width: 520,
+      height: 680,
+    })
+
+    expect(parseAuthPopupOptions('https://evil.example/sub/path/signin', 'new-window', 'width=500,height=600')).toEqual({
+      isPopup: false,
+      width: 520,
+      height: 680,
+    })
+
+    expect(parseAuthPopupOptions('https://example.com/article', 'foreground-tab', 'width=500,height=400')).toEqual({
       isPopup: false,
       width: 520,
       height: 680,

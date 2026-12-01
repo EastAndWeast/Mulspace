@@ -1,7 +1,11 @@
 import type { MultabSiteMetadata } from '@wb/contracts'
+import { lookup as dnsLookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 
 const MAX_HTML_BYTES = 96 * 1024
 const FETCH_TIMEOUT_MS = 4500
+
+export type MetadataDnsLookupFn = (hostname: string) => Promise<Array<{ address: string }>>
 
 export function normalizeHttpUrl(raw: string): string {
   const trimmed = raw.trim()
@@ -136,61 +140,139 @@ async function readHeadHtml(res: Response): Promise<string> {
   return result
 }
 
-/**
- * Fetches page title and best favicon URL for a Multab bookmark candidate.
- * Never throws on network or parse errors — gracefully falls back to `/favicon.ico`.
- */
-function isAlwaysBlockedMetadataHost(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
-  if (
-    host === '0.0.0.0' ||
-    host === 'metadata.google.internal' ||
-    host.startsWith('fe80:')
-  ) {
-    return true
+function parseIpv4MappedToQuad(host: string): string | null {
+  const lower = host.toLowerCase()
+  if (!lower.startsWith('::ffff:')) return null
+  const rest = lower.slice('::ffff:'.length)
+  if (/^\d+\.\d+\.\d+\.\d+$/.test(rest)) {
+    return rest
   }
-  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
-  if (!m) return false
-  const a = Number(m[1])
-  const b = Number(m[2])
-  return a === 0 || (a === 169 && b === 254)
+  const hexMatch = rest.match(/^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/)
+  if (hexMatch) {
+    const hi = Number.parseInt(hexMatch[1]!, 16)
+    const lo = Number.parseInt(hexMatch[2]!, 16)
+    return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`
+  }
+  return null
 }
 
-function isPrivateOrLocalHostname(hostname: string): boolean {
-  const host = hostname.replace(/^\[|\]$/g, '').toLowerCase()
-  if (
-    host === 'localhost' ||
-    host === '0.0.0.0' ||
-    host === '::1' ||
-    host.endsWith('.local') ||
-    host.startsWith('fe80:') ||
-    host.startsWith('fc') ||
-    host.startsWith('fd')
-  ) {
-    return true
-  }
-  const m = host.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/)
+function isPrivateOrReservedIpv4(ip: string): boolean {
+  const m = ip.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
   if (!m) return false
   const a = Number(m[1])
   const b = Number(m[2])
-  if (a === 127 || a === 10 || a === 0) return true
+  const c = Number(m[3])
+  const d = Number(m[4])
+  if (a > 255 || b > 255 || c > 255 || d > 255) return true
+  if (a === 0 || a === 10 || a === 127) return true
+  if (a === 100 && b >= 64 && b <= 127) return true
   if (a === 169 && b === 254) return true
-  if (a === 192 && b === 168) return true
   if (a === 172 && b >= 16 && b <= 31) return true
+  if (a === 192 && b === 0 && c === 0) return true
+  if (a === 192 && b === 168) return true
+  if (a === 198 && (b === 18 || b === 19)) return true
+  if (a >= 224) return true
   return false
 }
 
+export function isPrivateOrReservedHostOrIp(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase()
+  if (
+    !host ||
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host === '::' ||
+    host === '::1'
+  ) {
+    return true
+  }
+  const mappedQuad = parseIpv4MappedToQuad(host)
+  if (mappedQuad) {
+    return isPrivateOrReservedIpv4(mappedQuad)
+  }
+  if (isIP(host) === 4) {
+    return isPrivateOrReservedIpv4(host)
+  }
+  if (isIP(host) === 6) {
+    // Reject loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), 6to4/nat64 embedded
+    if (host === '::' || host === '::1') return true
+    if (host.startsWith('fe8') || host.startsWith('fe9') || host.startsWith('fea') || host.startsWith('feb')) {
+      return true
+    }
+    if (host.startsWith('fc') || host.startsWith('fd') || host.startsWith('ff')) {
+      return true
+    }
+    if (/^::0*:(?:1|0)$/.test(host) || /^0*:0*:0*:0*:0*:0*:0*:[01]$/.test(host)) {
+      return true
+    }
+  }
+  return false
+}
+
+export async function assertSafePublicMetadataUrl(
+  rawUrl: string,
+  options?: { lookupFn?: MetadataDnsLookupFn; allowUnresolvedWhenProxied?: boolean },
+): Promise<URL> {
+  const parsed = new URL(rawUrl)
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`不允许访问非 HTTP(S) 协议: ${parsed.protocol}`)
+  }
+  const host = parsed.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase()
+  if (isPrivateOrReservedHostOrIp(host)) {
+    throw new Error(`出于安全限制，禁止抓取内网或回环地址的元数据: ${host}`)
+  }
+
+  if (isIP(host) === 0) {
+    const lookupFn =
+      options?.lookupFn ?? ((h: string) => dnsLookup(h, { all: true, verbatim: true }))
+    try {
+      const addresses = await lookupFn(host)
+      if (addresses.length === 0 && !options?.allowUnresolvedWhenProxied) {
+        throw new Error(`域名未返回公网 IP 地址: ${host}`)
+      }
+      for (const entry of addresses) {
+        if (isPrivateOrReservedHostOrIp(entry.address)) {
+          throw new Error(`域名解析指向内网或回环地址，已阻断: ${host} -> ${entry.address}`)
+        }
+      }
+    } catch (err) {
+      if (
+        options?.allowUnresolvedWhenProxied &&
+        err instanceof Error &&
+        /(ENOTFOUND|EAI_AGAIN|ENODATA)/i.test(err.message)
+      ) {
+        return parsed
+      }
+      throw err
+    }
+  }
+
+  return parsed
+}
+
+/**
+ * Fetches page title and best favicon URL for a Multab bookmark candidate.
+ * Blocks all SSRF targets (loopback, private networks, link-local metadata, IPv4-mapped IPv6, and private DNS resolutions).
+ */
 export async function fetchSiteMetadata(
   rawUrl: string,
   fetchFn: typeof fetch = fetch,
+  lookupFn?: MetadataDnsLookupFn,
 ): Promise<MultabSiteMetadata> {
   const normalizedUrl = normalizeHttpUrl(rawUrl)
   const parsedInitial = new URL(normalizedUrl)
-  const fallbackIcon = `${parsedInitial.origin}/favicon.ico`
-  if (isAlwaysBlockedMetadataHost(parsedInitial.hostname)) {
-    return { url: normalizedUrl, iconUrl: fallbackIcon }
+  const isCustomOrProxiedFetch = fetchFn !== fetch && !lookupFn
+
+  try {
+    await assertSafePublicMetadataUrl(normalizedUrl, {
+      lookupFn,
+      allowUnresolvedWhenProxied: isCustomOrProxiedFetch,
+    })
+  } catch {
+    return { url: normalizedUrl }
   }
-  const initialIsPrivate = isPrivateOrLocalHostname(parsedInitial.hostname)
 
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT_MS)
@@ -198,7 +280,7 @@ export async function fetchSiteMetadata(
   try {
     let currentUrl = normalizedUrl
     let res: Response | null = null
-    for (let hop = 0; hop <= 3; hop += 1) {
+    for (let hop = 0; hop <= 5; hop += 1) {
       res = await fetchFn(currentUrl, {
         method: 'GET',
         redirect: 'manual',
@@ -212,18 +294,17 @@ export async function fetchSiteMetadata(
 
       if (res.status >= 300 && res.status < 400) {
         const location = res.headers.get('location')
-        if (!location || hop === 3) {
-          return { url: normalizedUrl, iconUrl: fallbackIcon }
+        if (!location || hop === 5) {
+          return { url: normalizedUrl }
         }
         const nextParsed = new URL(location, currentUrl)
-        if (nextParsed.protocol !== 'http:' && nextParsed.protocol !== 'https:') {
-          return { url: normalizedUrl, iconUrl: fallbackIcon }
-        }
-        if (
-          isAlwaysBlockedMetadataHost(nextParsed.hostname) ||
-          (!initialIsPrivate && isPrivateOrLocalHostname(nextParsed.hostname))
-        ) {
-          return { url: normalizedUrl, iconUrl: fallbackIcon }
+        try {
+          await assertSafePublicMetadataUrl(nextParsed.toString(), {
+            lookupFn,
+            allowUnresolvedWhenProxied: isCustomOrProxiedFetch,
+          })
+        } catch {
+          return { url: normalizedUrl }
         }
         currentUrl = nextParsed.toString()
         continue
@@ -232,16 +313,21 @@ export async function fetchSiteMetadata(
     }
 
     if (!res) {
-      return { url: normalizedUrl, iconUrl: fallbackIcon }
+      return { url: normalizedUrl }
     }
 
     const finalUrl = res.url || currentUrl
     let finalOrigin = parsedInitial.origin
     try {
-      finalOrigin = new URL(finalUrl).origin
+      const checkedFinal = await assertSafePublicMetadataUrl(finalUrl, {
+        lookupFn,
+        allowUnresolvedWhenProxied: isCustomOrProxiedFetch,
+      })
+      finalOrigin = checkedFinal.origin
     } catch {
-      // keep initial origin
+      return { url: normalizedUrl }
     }
+
     const contentType = res.headers.get('content-type')?.toLowerCase() ?? ''
     if (!res.ok || (contentType && !contentType.includes('html') && !contentType.includes('xml'))) {
       return { url: normalizedUrl, iconUrl: `${finalOrigin}/favicon.ico` }
@@ -258,7 +344,6 @@ export async function fetchSiteMetadata(
   } catch {
     return {
       url: normalizedUrl,
-      iconUrl: fallbackIcon,
     }
   } finally {
     clearTimeout(timer)

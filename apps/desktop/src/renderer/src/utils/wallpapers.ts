@@ -56,8 +56,13 @@ export const BUILTIN_WALLPAPERS: WallpaperPresetInfo[] = [
   },
 ]
 
-export function getWallpaperRotationPool(gallery: MultabWallpaperGallery): WallpaperPresetInfo[] {
-  return [...gallery.bingWallpapers, ...BUILTIN_WALLPAPERS]
+export function getWallpaperRotationPool(
+  gallery: MultabWallpaperGallery,
+  bingEnabled = false,
+): WallpaperPresetInfo[] {
+  return bingEnabled
+    ? [...gallery.bingWallpapers, ...BUILTIN_WALLPAPERS]
+    : [...BUILTIN_WALLPAPERS]
 }
 
 export function shouldRotateWallpaper(
@@ -89,6 +94,7 @@ export function pickNextWallpaperId(
 export function resolveActiveWallpaper(
   wallpaperId: string | undefined,
   gallery: MultabWallpaperGallery,
+  bingEnabled = false,
 ): WallpaperPresetInfo {
   if (wallpaperId === 'custom' && gallery.customWallpaperDataUrl) {
     return {
@@ -100,15 +106,17 @@ export function resolveActiveWallpaper(
   }
 
   if (wallpaperId) {
-    const bingMatch = gallery.bingWallpapers.find((w) => w.id === wallpaperId)
-    if (bingMatch) return bingMatch
+    if (bingEnabled) {
+      const bingMatch = gallery.bingWallpapers.find((w) => w.id === wallpaperId)
+      if (bingMatch) return bingMatch
+    }
 
     const builtinMatch = BUILTIN_WALLPAPERS.find((w) => w.id === wallpaperId)
     if (builtinMatch) return builtinMatch
   }
 
-  // Default to today's Bing wallpaper when online, otherwise built-in Night Harbor
-  if (!wallpaperId || wallpaperId.startsWith('bing:')) {
+  // Built-in offline wallpaper is the privacy-preserving default; only show Bing when explicitly enabled
+  if (bingEnabled && (!wallpaperId || wallpaperId.startsWith('bing:'))) {
     if (gallery.bingWallpapers[0]) return gallery.bingWallpapers[0]
   }
   return BUILTIN_WALLPAPERS[0]!

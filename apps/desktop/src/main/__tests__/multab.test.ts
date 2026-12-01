@@ -5,7 +5,13 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { BrowserKernel } from '@wb/kernel'
 import { JsonStorageRepository } from '@wb/storage'
-import { decryptMultabPayload, deriveSyncSlotId, encryptMultabPayload, generateSixDigitCode } from '../multab/multab-crypto.js'
+import {
+  decryptMultabPayload,
+  encryptMultabPayload,
+  formatPairingToken,
+  generatePairingCode,
+  generateSyncSlotId,
+} from '../multab/multab-crypto.js'
 import { parseChromeBookmarksHtml } from '../multab/multab-import.js'
 import { MultabService } from '../multab/multab-service.js'
 import { createSyncServer } from '../../../../../servers/mulspace-sync/server.mjs'
@@ -103,40 +109,51 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     await kernel2.stop()
   })
 
-  it('fetches website title and best favicon URL cleanly with fallback on error', async () => {
-    const server = createServer((req, res) => {
-      if (req.url === '/') {
-        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' })
-        res.end(`<!doctype html><html><head>
+  it('fetches website title and best favicon URL cleanly while blocking loopback/private SSRF targets', async () => {
+    const { fetchSiteMetadata } = await import('../multab/multab-metadata.js')
+    const publicBaseUrl = 'https://ops.example.com'
+    let serverHits = 0
+    const mockFetch = (async (url: string) => {
+      serverHits += 1
+      if (url === `${publicBaseUrl}/`) {
+        return new Response(
+          `<!doctype html><html><head>
           <title>Aurellix &amp; Ops Console</title>
           <link rel="shortcut icon" href="/old.ico">
           <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
-        </head><body>ok</body></html>`)
-        return
+        </head><body>ok</body></html>`,
+          { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } },
+        )
       }
-      res.writeHead(404)
-      res.end()
-    })
-    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
-    closeCallbacks.push(() => new Promise((r) => server.close(() => r())))
-    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+      return new Response(null, { status: 404 })
+    }) as unknown as typeof fetch
 
-    const dir = await mkdtemp(join(tmpdir(), 'wb-multab-meta-'))
-    tempDirs.push(dir)
-    const kernel = new BrowserKernel()
-    const service = new MultabService(new JsonStorageRepository(dir))
-    kernel.use(service)
-    await kernel.start()
-
-    const meta = await service.fetchSiteMeta(baseUrl)
-    expect(meta.url).toBe(`${baseUrl}/`)
+    const publicLookup = async () => [{ address: '93.184.216.34' }]
+    const meta = await fetchSiteMetadata(publicBaseUrl, mockFetch, publicLookup)
+    expect(meta.url).toBe(`${publicBaseUrl}/`)
     expect(meta.title).toBe('Aurellix & Ops Console')
-    expect(meta.iconUrl).toBe(`${baseUrl}/assets/apple-touch-icon.png`)
+    expect(meta.iconUrl).toBe(`${publicBaseUrl}/assets/apple-touch-icon.png`)
+    expect(serverHits).toBe(1)
 
-    const unreachable = await service.fetchSiteMeta('http://127.0.0.1:1/unreachable')
-    expect(unreachable.iconUrl).toBe('http://127.0.0.1:1/favicon.ico')
-
-    await kernel.stop()
+    // Block loopback, private LAN, IPv4-mapped IPv6, link-local metadata, and private DNS resolution without hitting network
+    const blockedUrls = [
+      'http://127.0.0.1:8080/admin',
+      'http://[::ffff:127.0.0.1]:8080/admin',
+      'http://192.168.1.1/',
+      'http://10.0.0.1/',
+      'http://169.254.169.254/latest/meta-data/',
+    ]
+    for (const url of blockedUrls) {
+      const blockedMeta = await fetchSiteMetadata(url, mockFetch, publicLookup)
+      expect(blockedMeta.title).toBeUndefined()
+      expect(blockedMeta.iconUrl).toBeUndefined()
+    }
+    const rebindMeta = await fetchSiteMetadata('https://rebind.example.com/', mockFetch, async () => [
+      { address: '127.0.0.1' },
+    ])
+    expect(rebindMeta.title).toBeUndefined()
+    expect(rebindMeta.iconUrl).toBeUndefined()
+    expect(serverHits).toBe(1)
   })
 
   it('parses Chrome bookmarks.html folders cleanly and ignores non-http links', () => {
@@ -216,13 +233,15 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     const health = await svcB.testSyncRelay(relayUrl)
     expect(health.ok).toBe(true)
 
-    // Crypto negative check
-    const testCode = generateSixDigitCode()
-    const env = encryptMultabPayload(testCode, svcA.getState())
-    expect(() => decryptMultabPayload('999999', env)).toThrow(/同步码错误/)
-    expect(deriveSyncSlotId(testCode)).toMatch(/^[a-f0-9]{64}$/)
+    // Crypto negative check & rejection of legacy 6-digit codes
+    const testCode = generatePairingCode()
+    const testSlotId = generateSyncSlotId()
+    const env = encryptMultabPayload(testCode, svcA.getState(), testSlotId)
+    expect(() => decryptMultabPayload(generatePairingCode(), env, testSlotId)).toThrow(/同步码错误/)
+    expect(() => decryptMultabPayload('123456', env, testSlotId)).toThrow(/20 位 Base32/)
+    expect(testSlotId).toMatch(/^[a-f0-9]{32}$/)
 
-    // Device A creates a category + item and pushes 6-digit sync code
+    // Device A creates a category + item and pushes 20-char Base32 + 128-bit slot pairing token
     await svcA.saveCategory({ name: 'Synced Space', icon: 'globe' })
     const catA = svcA.getState().categories.find((c) => c.name === 'Synced Space')!
     await svcA.saveItem({ categoryId: catA.id, title: 'Sync Target', url: 'https://sync.example.com' })
@@ -231,12 +250,18 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     await svcA.deleteItem('item_x')
 
     const pushed = await svcA.pushSyncCode(relayUrl)
-    expect(pushed.code).toMatch(/^\d{6}$/)
+    expect(pushed.code).toMatch(
+      /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}){4}$/,
+    )
+    expect(pushed.slotId).toMatch(/^[a-f0-9]{32}$/)
+    expect(pushed.pairingToken).toBe(formatPairingToken(pushed.slotId, pushed.code))
 
-    // Device B pulls with wrong code first (fails gracefully), then pulls with real code
-    await expect(svcB.pullSyncCode('000001', relayUrl)).rejects.toThrow(/不存在或已过期/)
+    // Device B rejects legacy 6-digit codes and nonexistent pairing tokens cleanly
+    await expect(svcB.pullSyncCode('000001', relayUrl)).rejects.toThrow(/配对口令/)
+    const wrongToken = formatPairingToken(generateSyncSlotId(), generatePairingCode())
+    await expect(svcB.pullSyncCode(wrongToken, relayUrl)).rejects.toThrow(/不存在或已过期/)
 
-    const pulled = await svcB.pullSyncCode(pushed.code, relayUrl)
+    const pulled = await svcB.pullSyncCode(pushed.pairingToken, relayUrl)
     expect(pulled.addedCategories).toBeGreaterThanOrEqual(1)
     expect(pulled.addedItems).toBeGreaterThanOrEqual(1)
 
@@ -284,16 +309,19 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     kB.use(svcB)
     await kB.start()
 
-    // Device A pairs via 6-digit code
+    // Device A pairs via 20-char Base32 code + 128-bit slot ID
     const afterCat = await svcA.saveCategory({ name: '阿里云客户', icon: 'briefcase' })
     const catA = afterCat.categories.find((c) => c.name === '阿里云客户')!
     await svcA.saveItem({ categoryId: catA.id, title: '主节点控制台', url: 'https://aliyun.example.com' })
 
     const pushed = await svcA.pushSyncCode()
-    expect(pushed.code).toMatch(/^\d{6}$/)
+    expect(pushed.code).toMatch(
+      /^[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}(?:-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{4}){4}$/,
+    )
+    expect(pushed.slotId).toMatch(/^[a-f0-9]{32}$/)
 
-    // Device B pairs once with the 6-digit code
-    const pulled = await svcB.pullSyncCode(pushed.code)
+    // Device B pairs once with the pairing token
+    const pulled = await svcB.pullSyncCode(pushed.pairingToken)
     expect(pulled.paired).toBe(true)
     expect(pulled.state.syncPaired).toBe(true)
     expect(pulled.state.syncVault).toBeUndefined()
@@ -302,8 +330,8 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     expect(svcB.exportJson()).not.toContain('vaultKey')
     expect(pulled.state.items.some((i) => i.title === '主节点控制台')).toBe(true)
 
-    // Burn-after-read: a second pull with the same 6-digit code must fail
-    await expect(svcB.pullSyncCode(pushed.code)).rejects.toThrow(/不存在或已过期/)
+    // Burn-after-read: a second pull with the same pairing token must fail
+    await expect(svcB.pullSyncCode(pushed.pairingToken)).rejects.toThrow(/不存在或已过期/)
 
     // Wrong auth token on vault must be rejected with 403
     const persistedA = await storageA.loadState()
@@ -344,5 +372,38 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
 
     await kA.stop()
     await kB.stop()
+  })
+
+  it('routes fetchSiteMeta through an injected workspace-scoped fetch function when provided', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-multab-meta-ws-'))
+    tempDirs.push(dir)
+    const storage = new JsonStorageRepository(dir)
+    const kernel = new BrowserKernel()
+    const calls: string[] = []
+    const defaultFetch = (async () => {
+      throw new Error('default global fetch must not be called when override is supplied')
+    }) as unknown as typeof fetch
+
+    const service = new MultabService(storage, {
+      fetchFn: defaultFetch,
+      disableAutoSync: true,
+    })
+    kernel.use(service)
+    await kernel.start()
+
+    const workspaceFetch = (async (url: string) => {
+      calls.push(url)
+      return new Response(
+        '<html><head><title>Workspace Proxied Page</title><link rel="icon" href="/ws-icon.png"></head></html>',
+        { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } },
+      )
+    }) as unknown as typeof fetch
+
+    const meta = await service.fetchSiteMeta('https://proxied.example.com/', workspaceFetch)
+    expect(calls).toEqual(['https://proxied.example.com/'])
+    expect(meta.title).toBe('Workspace Proxied Page')
+    expect(meta.iconUrl).toBe('https://proxied.example.com/ws-icon.png')
+
+    await kernel.stop()
   })
 })

@@ -14,18 +14,23 @@ export interface GenerateCoreConfigInput {
   controllerSecret: string
 }
 
+export function getCoreProxyName(node: Pick<ProxyNode, 'id' | 'name'>): string {
+  const base = node.name.trim() || 'node'
+  return `${base}::${node.id}`
+}
+
 export function generateMihomoConfig(input: GenerateCoreConfigInput): string {
   const uniqueNodesMap = new Map<string, ProxyNode>()
   for (const node of input.nodes) {
-    uniqueNodesMap.set(node.name, node)
+    uniqueNodesMap.set(node.id, node)
   }
   for (const mapping of input.workspaceMappings) {
-    uniqueNodesMap.set(mapping.node.name, mapping.node)
+    uniqueNodesMap.set(mapping.node.id, mapping.node)
   }
 
   const proxies = [...uniqueNodesMap.values()].map((n) => ({
     ...n.rawConfig,
-    name: n.name,
+    name: getCoreProxyName(n),
   }))
 
   const listeners = input.workspaceMappings.map((m) => ({
@@ -33,7 +38,7 @@ export function generateMihomoConfig(input: GenerateCoreConfigInput): string {
     type: 'mixed',
     port: m.port,
     listen: '127.0.0.1',
-    proxy: m.node.name,
+    proxy: getCoreProxyName(m.node),
   }))
 
   const configObj = {
@@ -73,7 +78,7 @@ export function generateSingBoxConfig(input: GenerateCoreConfigInput): string {
   for (const node of uniqueNodesMap.values()) {
     const base: Record<string, unknown> = {
       type: node.protocol === 'ss' ? 'shadowsocks' : node.protocol,
-      tag: node.name,
+      tag: getCoreProxyName(node),
       server: node.server,
       server_port: node.port,
     }
@@ -92,7 +97,7 @@ export function generateSingBoxConfig(input: GenerateCoreConfigInput): string {
 
   const rules = input.workspaceMappings.map((m) => ({
     inbound: [`ws-in-${m.workspaceId}`],
-    outbound: m.node.name,
+    outbound: getCoreProxyName(m.node),
   }))
 
   return JSON.stringify(

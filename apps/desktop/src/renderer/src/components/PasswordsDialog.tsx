@@ -3,6 +3,7 @@ import type { PasswordVaultStatus, Tab, Workspace } from '@wb/contracts'
 import { Badge, Button, Dialog, IconButton, Input } from '@wb/ui-kit'
 import { Copy, Eye, EyeOff, KeyRound, Plus, Search, ShieldAlert, ShieldCheck, Trash2 } from 'lucide-react'
 import { formatIpcError } from '../utils/format-error.js'
+import { ConfirmDialog } from './ConfirmDialog.js'
 
 export interface PasswordsDialogProps {
   open: boolean
@@ -49,6 +50,7 @@ export function PasswordsDialog({
   const [addPassword, setAddPassword] = useState('')
   const [addShowPassword, setAddShowPassword] = useState(false)
   const [revealed, setRevealed] = useState<{ id: string; value: string } | null>(null)
+  const [confirmDeleteEntryId, setConfirmDeleteEntryId] = useState<string | null>(null)
   const revealTimerRef = useRef<number | null>(null)
 
   const clearRevealed = useCallback(() => {
@@ -72,6 +74,7 @@ export function PasswordsDialog({
     clearRevealed()
     setError(null)
     setAddOpen(false)
+    setConfirmDeleteEntryId(null)
     setAddPassword('')
     setAddUsername('')
     setAddShowPassword(false)
@@ -211,7 +214,7 @@ export function PasswordsDialog({
 
       {status && !status.available ? (
         <div className="wb-multab-error">
-          当前运行环境系统密钥链加密不可用，出于安全底线已禁止明文落盘保存密码。
+          {status.error ?? '当前运行环境系统密钥链加密不可用，出于安全底线已禁止明文落盘保存密码。'}
         </div>
       ) : null}
       {error ? <div className="wb-multab-error">{error}</div> : null}
@@ -378,7 +381,7 @@ export function PasswordsDialog({
                     <IconButton
                       title="删除此条密码"
                       disabled={busy}
-                      onClick={() => void handleDelete(entry.id)}
+                      onClick={() => setConfirmDeleteEntryId(entry.id)}
                     >
                       <Trash2 size={14} />
                     </IconButton>
@@ -389,6 +392,22 @@ export function PasswordsDialog({
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(confirmDeleteEntryId)}
+        title="确认删除保存的密码"
+        description="确定要从当前工作区密码库中删除这条登录凭据吗？删除后无法恢复。"
+        confirmLabel="确认删除"
+        danger
+        busy={busy}
+        onCancel={() => setConfirmDeleteEntryId(null)}
+        onConfirm={async () => {
+          if (!confirmDeleteEntryId) return
+          const targetId = confirmDeleteEntryId
+          await handleDelete(targetId)
+          setConfirmDeleteEntryId(null)
+        }}
+      />
     </Dialog>
   )
 }

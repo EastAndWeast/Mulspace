@@ -6,6 +6,7 @@ directories:
   output: release
 asar: true
 npmRebuild: false
+afterPack: build/after-pack.cjs
 artifactName: "${productName}-${version}-${os}-${arch}.${ext}"
 files:
   - out/**/*

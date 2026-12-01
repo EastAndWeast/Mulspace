@@ -28,6 +28,36 @@ const PERSISTED_TAB_META_KEYS = new Set<string>([
   'lockedFromDiscard',
 ])
 
+const MAX_TAB_TITLE_CHARS = 512
+const MAX_TAB_FAVICON_DATA_CHARS = 16_384
+const MAX_TAB_FAVICON_HTTP_CHARS = 2_048
+const SAFE_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/i
+
+function capTabTitle(raw: unknown): string {
+  if (typeof raw !== 'string') return ''
+  const trimmed = raw.trim()
+  return trimmed.length > MAX_TAB_TITLE_CHARS ? trimmed.slice(0, MAX_TAB_TITLE_CHARS) : trimmed
+}
+
+function capTabFaviconUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined
+  const trimmed = raw.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('data:')) {
+    return trimmed.length <= MAX_TAB_FAVICON_DATA_CHARS && SAFE_DATA_IMAGE_RE.test(trimmed)
+      ? trimmed
+      : undefined
+  }
+  if (
+    (trimmed.startsWith('https://') || trimmed.startsWith('http://')) &&
+    trimmed.length <= MAX_TAB_FAVICON_HTTP_CHARS
+  ) {
+    return trimmed
+  }
+  return undefined
+}
+
 export interface ITabViewAdapter {
   createView(tab: Tab, workspace: Workspace): Promise<void> | void
   attachView(tabId: TabId, windowId: WindowId): Promise<void> | void
@@ -73,6 +103,8 @@ export class TabLifecycleManager implements IKernelModule {
     for (const ws of state.workspaces) {
       const persistedTabs = (state.tabsByWorkspace[ws.id] ?? []).map((t) => ({
         ...t,
+        title: capTabTitle(t.title),
+        ...(capTabFaviconUrl(t.faviconUrl) ? { faviconUrl: capTabFaviconUrl(t.faviconUrl) } : { faviconUrl: undefined }),
         state: 'discarded' as TabLifecycleState,
         loading: false,
         audible: false,
@@ -138,7 +170,7 @@ export class TabLifecycleManager implements IKernelModule {
       id: `tab_${randomUUID().slice(0, 8)}`,
       workspaceId: input.workspaceId,
       url: input.url ?? NEW_TAB_URL,
-      title: input.title ?? '新标签页',
+      title: capTabTitle(input.title ?? '新标签页') || '新标签页',
       state: 'discarded',
       pinned: input.pinned ?? false,
       muted: false,
@@ -325,7 +357,22 @@ export class TabLifecycleManager implements IKernelModule {
 
     let changed = false
     let persistedChanged = false
-    for (const [key, value] of Object.entries(patch) as Array<[keyof typeof patch, unknown]>) {
+    for (const [key, rawValue] of Object.entries(patch) as Array<[keyof typeof patch, unknown]>) {
+      if (rawValue === undefined) continue
+      const value =
+        key === 'title'
+          ? capTabTitle(rawValue)
+          : key === 'faviconUrl'
+            ? capTabFaviconUrl(rawValue)
+            : rawValue
+      if (key === 'faviconUrl' && value === undefined) {
+        if (tab.faviconUrl !== undefined) {
+          tab.faviconUrl = undefined
+          changed = true
+          persistedChanged = true
+        }
+        continue
+      }
       if (value !== undefined && tab[key] !== value) {
         ;(tab as unknown as Record<string, unknown>)[key] = value
         changed = true
@@ -358,8 +405,8 @@ export class TabLifecycleManager implements IKernelModule {
 
     tab.snapshot = {
       url: snapshotPatch?.url ?? tab.url,
-      title: snapshotPatch?.title ?? tab.title,
-      faviconUrl: snapshotPatch?.faviconUrl ?? tab.faviconUrl,
+      title: capTabTitle(snapshotPatch?.title ?? tab.title),
+      faviconUrl: capTabFaviconUrl(snapshotPatch?.faviconUrl ?? tab.faviconUrl),
       scrollX: snapshotPatch?.scrollX,
       scrollY: snapshotPatch?.scrollY,
       capturedAt: Date.now(),

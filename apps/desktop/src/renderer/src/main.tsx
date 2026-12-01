@@ -4,6 +4,7 @@ import '@wb/ui-kit/styles.css'
 import './styles/shell.css'
 import './styles/new-tab.css'
 import { App } from './App.js'
+import { ErrorBoundary } from './components/ErrorBoundary.js'
 import { OmniboxPopupApp } from './components/OmniboxPopupApp.js'
 
 const isOmniboxSurface =
@@ -14,5 +15,7 @@ if (isOmniboxSurface) {
 }
 
 createRoot(document.getElementById('root')!).render(
-  <StrictMode>{isOmniboxSurface ? <OmniboxPopupApp /> : <App />}</StrictMode>,
+  <StrictMode>
+    <ErrorBoundary>{isOmniboxSurface ? <OmniboxPopupApp /> : <App />}</ErrorBoundary>
+  </StrictMode>,
 )

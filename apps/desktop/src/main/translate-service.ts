@@ -18,11 +18,17 @@ export async function translateSingleText(
   const trimmed = text.trim()
   if (!trimmed) return text
 
+  const createSignal = (): AbortSignal | undefined =>
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(10_000)
+      : undefined
+
   try {
     const googleUrl =
       `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`
     const res = await fetchFn(googleUrl, {
       headers: { Accept: 'application/json' },
+      signal: createSignal(),
     })
     if (res.ok) {
       const data = (await res.json()) as unknown
@@ -42,6 +48,7 @@ export async function translateSingleText(
       `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 500))}&langpair=${encodeURIComponent(`autodetect|${targetLang}`)}`
     const res = await fetchFn(myMemoryUrl, {
       headers: { Accept: 'application/json' },
+      signal: createSignal(),
     })
     if (res.ok) {
       const data = (await res.json()) as {

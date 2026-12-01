@@ -22,14 +22,16 @@ import {
   type SaveMultabItemInput,
 } from '@wb/contracts'
 import {
-  decryptPairingOrLegacyPayload,
+  decryptPairingPayload,
   decryptVaultPayload,
-  deriveSyncSlotId,
-  deriveVaultAuthToken,
   encryptPairingPayload,
   encryptVaultPayload,
-  generateSixDigitCode,
+  formatPairingToken,
+  generatePairingCode,
+  generateSyncSlotId,
   generateVaultCredentials,
+  deriveVaultAuthToken,
+  parsePairingToken,
 } from './multab-crypto.js'
 import { parseChromeBookmarksHtml } from './multab-import.js'
 import { fetchSiteMetadata, normalizeHttpUrl } from './multab-metadata.js'
@@ -67,10 +69,15 @@ const STARTER_ICON_URLS: Record<string, string> = {
   item_claude: 'https://claude.ai/favicon.ico',
 }
 
-function normalizeRelayUrl(raw?: string): string {
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
+const MAX_SMALL_JSON_BYTES = 16 * 1024
+const MAX_PAIRING_JSON_BYTES = 768 * 1024
+const MAX_VAULT_JSON_BYTES = 1_572_864 // 1.5 MiB
+
+export function normalizeRelayUrl(raw?: string): string {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '')
   if (!trimmed) {
-    throw new Error('请先配置同步中转服务地址（支持一键部署 Cloudflare Workers 免费服务）')
+    throw new Error('请先配置同步中转服务地址')
   }
   let parsed: URL
   try {
@@ -78,10 +85,53 @@ function normalizeRelayUrl(raw?: string): string {
   } catch {
     throw new Error('同步服务地址格式无效，请输入完整的 https:// 链接')
   }
-  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new Error('同步服务地址必须使用 http 或 https 协议')
+  const proto = parsed.protocol.toLowerCase()
+  const host = parsed.hostname.toLowerCase()
+  if (proto === 'https:') {
+    return parsed.toString().replace(/\/+$/, '')
   }
-  return parsed.toString().replace(/\/+$/, '')
+  if (proto === 'http:' && LOOPBACK_HOSTS.has(host)) {
+    return parsed.toString().replace(/\/+$/, '')
+  }
+  throw new Error('同步服务仅允许 https:// 协议（仅本机回环地址可使用 http://）')
+}
+
+export async function readBoundedJson<T = unknown>(res: Response, maxBytes: number): Promise<T> {
+  const headerLen = Number(res.headers.get('content-length') || '0')
+  if (Number.isFinite(headerLen) && headerLen > maxBytes) {
+    try {
+      await res.body?.cancel()
+    } catch {
+      // ignore
+    }
+    throw new Error(`同步响应体积超出 ${maxBytes} 字节安全上限`)
+  }
+
+  let rawText: string
+  if (!res.body) {
+    rawText = await res.text()
+    if (Buffer.byteLength(rawText, 'utf8') > maxBytes) {
+      throw new Error(`同步响应体积超出 ${maxBytes} 字节安全上限`)
+    }
+  } else {
+    const reader = res.body.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value || value.byteLength === 0) continue
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error(`同步响应体积超出 ${maxBytes} 字节安全上限`)
+      }
+      chunks.push(value)
+    }
+    rawText = Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8')
+  }
+
+  return JSON.parse(rawText || 'null') as T
 }
 
 const STARTER_PINNED_IDS = new Set([
@@ -188,7 +238,8 @@ function createInitialMultabState(now = Date.now()): MultabState {
     viewMode: 'icons',
     widgetsHidden: false,
     wallpaperEnabled: true,
-    wallpaperId: 'bing:0',
+    bingWallpaperEnabled: false,
+    wallpaperId: 'builtin:night-harbor',
     wallpaperAutoRotate: 'daily',
     wallpaperLastRotatedAt: now,
     wallpaperCustomFile: null,
@@ -303,10 +354,11 @@ export class MultabService implements IKernelModule {
             : 'icons',
         widgetsHidden: Boolean(persisted.multab.widgetsHidden),
         wallpaperEnabled: persisted.multab.wallpaperEnabled ?? true,
+        bingWallpaperEnabled: Boolean(persisted.multab.bingWallpaperEnabled),
         wallpaperId:
           typeof persisted.multab.wallpaperId === 'string' && persisted.multab.wallpaperId.trim()
             ? persisted.multab.wallpaperId.trim()
-            : 'bing:0',
+            : 'builtin:night-harbor',
         wallpaperAutoRotate:
           persisted.multab.wallpaperAutoRotate &&
           VALID_WALLPAPER_ROTATE.has(persisted.multab.wallpaperAutoRotate)
@@ -366,7 +418,8 @@ export class MultabService implements IKernelModule {
       viewMode: this.state.viewMode ?? 'icons',
       widgetsHidden: Boolean(this.state.widgetsHidden),
       wallpaperEnabled: this.state.wallpaperEnabled ?? true,
-      wallpaperId: this.state.wallpaperId ?? 'bing:0',
+      bingWallpaperEnabled: Boolean(this.state.bingWallpaperEnabled),
+      wallpaperId: this.state.wallpaperId ?? 'builtin:night-harbor',
       wallpaperAutoRotate: this.state.wallpaperAutoRotate ?? 'daily',
       wallpaperLastRotatedAt: this.state.wallpaperLastRotatedAt,
       wallpaperCustomFile: this.state.wallpaperCustomFile ?? null,
@@ -630,6 +683,16 @@ export class MultabService implements IKernelModule {
       this.state.wallpaperEnabled = Boolean(patch.wallpaperEnabled)
       changed = true
     }
+    if (
+      patch.bingWallpaperEnabled !== undefined &&
+      Boolean(patch.bingWallpaperEnabled) !== Boolean(this.state.bingWallpaperEnabled)
+    ) {
+      this.state.bingWallpaperEnabled = Boolean(patch.bingWallpaperEnabled)
+      if (!this.state.bingWallpaperEnabled && this.state.wallpaperId?.startsWith('bing:')) {
+        this.state.wallpaperId = 'builtin:night-harbor'
+      }
+      changed = true
+    }
     if (typeof patch.wallpaperId === 'string' && patch.wallpaperId.trim() && patch.wallpaperId.trim() !== this.state.wallpaperId) {
       this.state.wallpaperId = patch.wallpaperId.trim()
       changed = true
@@ -671,8 +734,8 @@ export class MultabService implements IKernelModule {
     return this.getState()
   }
 
-  fetchSiteMeta(rawUrl: string): Promise<MultabSiteMetadata> {
-    return fetchSiteMetadata(rawUrl, this.fetchFn)
+  fetchSiteMeta(rawUrl: string, fetchFnOverride?: typeof fetch): Promise<MultabSiteMetadata> {
+    return fetchSiteMetadata(rawUrl, fetchFnOverride ?? this.fetchFn)
   }
 
   private resolveEndpoints(relayUrlInput?: string): string[] {
@@ -741,7 +804,9 @@ export class MultabService implements IKernelModule {
           lastErr = `服务返回 HTTP ${res.status}`
           continue
         }
-        const data = (await res.json().catch(() => null)) as { ok?: boolean } | null
+        const data = await readBoundedJson<{ ok?: boolean } | null>(res, MAX_SMALL_JSON_BYTES).catch(
+          () => null,
+        )
         if (!data?.ok) {
           lastErr = '该地址未返回有效的 Multab 同步服务响应'
           continue
@@ -772,9 +837,10 @@ export class MultabService implements IKernelModule {
     // Best-effort ensure cloud vault has latest local data before pairing
     await this.pushVaultEnvelopeWithFailover(endpoints, vault).catch(() => undefined)
 
-    const code = generateSixDigitCode()
-    const slotId = deriveSyncSlotId(code)
-    const envelope = encryptPairingPayload(code, vault, this.state)
+    const code = generatePairingCode()
+    const slotId = generateSyncSlotId()
+    const pairingToken = formatPairingToken(slotId, code)
+    const envelope = encryptPairingPayload(code, vault, this.state, slotId)
 
     let pushed = false
     let lastError = '同步服务暂不可用，请稍后重试'
@@ -794,7 +860,10 @@ export class MultabService implements IKernelModule {
           signal: controller.signal,
         })
         if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as { error?: string } | null
+          const body = await readBoundedJson<{ error?: string } | null>(
+            res,
+            MAX_SMALL_JSON_BYTES,
+          ).catch(() => null)
           lastError = body?.error || `上传同步包失败（HTTP ${res.status}）`
           continue
         }
@@ -818,19 +887,21 @@ export class MultabService implements IKernelModule {
 
     return {
       code,
+      slotId,
+      pairingToken,
       expiresAt: now + SYNC_TTL_SECONDS * 1000,
       categoryCount: this.state.categories.filter((c) => !c.deletedAt).length,
       itemCount: this.state.items.filter((i) => !i.deletedAt).length,
     }
   }
 
-  async pullSyncCode(rawCode: string, relayUrlInput?: string): Promise<MultabSyncPullResult> {
+  async pullSyncCode(rawToken: string, relayUrlInput?: string): Promise<MultabSyncPullResult> {
     const endpoints = this.resolveEndpoints(relayUrlInput)
-    const slotId = deriveSyncSlotId(rawCode)
+    const { slotId, code } = parsePairingToken(rawToken)
 
     let envelope: unknown = null
     let found = false
-    let lastError = '同步码不存在或已过期'
+    let lastError = '配对口令不存在或已过期'
 
     for (const endpoint of endpoints) {
       const controller = new AbortController()
@@ -843,12 +914,15 @@ export class MultabService implements IKernelModule {
           signal: controller.signal,
         })
         if (!res.ok) {
-          const body = (await res.json().catch(() => null)) as { error?: string } | null
+          const body = await readBoundedJson<{ error?: string } | null>(
+            res,
+            MAX_SMALL_JSON_BYTES,
+          ).catch(() => null)
           lastError =
-            body?.error || (res.status === 404 ? '同步码不存在或已过期' : `拉取失败（HTTP ${res.status}）`)
+            body?.error || (res.status === 404 ? '配对口令不存在或已过期' : `拉取失败（HTTP ${res.status}）`)
           continue
         }
-        const data = (await res.json()) as { envelope?: unknown }
+        const data = await readBoundedJson<{ envelope?: unknown }>(res, MAX_PAIRING_JSON_BYTES)
         envelope = data.envelope
         found = true
         break
@@ -863,7 +937,7 @@ export class MultabService implements IKernelModule {
       throw new Error(lastError)
     }
 
-    const decoded = decryptPairingOrLegacyPayload(rawCode, envelope)
+    const decoded = decryptPairingPayload(code, envelope, slotId)
     const stats = this.mergeRemoteState(decoded.snapshot)
 
     let paired = false
@@ -906,7 +980,7 @@ export class MultabService implements IKernelModule {
 
   async syncVaultNow(relayUrlInput?: string): Promise<MultabVaultSyncResult> {
     if (!this.state.syncVault) {
-      throw new Error('尚未配对任何同步设备，请先生成或输入 6 位同步码')
+      throw new Error('尚未配对任何同步设备，请先生成或粘贴配对口令')
     }
     if (this.syncInFlight) {
       return this.syncInFlight
@@ -1017,7 +1091,10 @@ export class MultabService implements IKernelModule {
           lastError = `拉取云端配置失败（HTTP ${res.status}）`
           continue
         }
-        const data = (await res.json()) as { revision?: number; envelope?: unknown }
+        const data = await readBoundedJson<{ revision?: number; envelope?: unknown }>(
+          res,
+          MAX_VAULT_JSON_BYTES,
+        )
         if (typeof data.revision !== 'number' || !data.envelope) {
           lastError = '云端返回的同步数据无效'
           continue
@@ -1068,10 +1145,10 @@ export class MultabService implements IKernelModule {
           })
 
           if (res.status === 409) {
-            const conflict = (await res.json().catch(() => null)) as {
+            const conflict = await readBoundedJson<{
               revision?: number
               envelope?: unknown
-            } | null
+            } | null>(res, MAX_VAULT_JSON_BYTES).catch(() => null)
             if (typeof conflict?.revision === 'number' && conflict.envelope) {
               this.mergeRemoteState(decryptVaultPayload(vault.vaultKey, conflict.envelope))
               vault.revision = conflict.revision
@@ -1088,7 +1165,7 @@ export class MultabService implements IKernelModule {
             break
           }
 
-          const okBody = (await res.json()) as { revision?: number }
+          const okBody = await readBoundedJson<{ revision?: number }>(res, MAX_SMALL_JSON_BYTES)
           if (typeof okBody.revision === 'number') {
             vault.revision = okBody.revision
           } else {

@@ -39,7 +39,11 @@ export function installApplicationMenu(windowManager: BrowserWindowManager): voi
         {
           label: '新建窗口',
           accelerator: 'CmdOrCtrl+N',
-          click: () => void windowManager.createBrowserWindow(),
+          click: () => {
+            if (!windowManager.isFocusedWindowOverlayOpen()) {
+              void windowManager.createBrowserWindow()
+            }
+          },
         },
         ...(!isMac ? [{ type: 'separator' as const }, { role: 'quit' as const, label: '退出' }] : []),
       ],

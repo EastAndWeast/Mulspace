@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { CreateWorkspaceInput, UpdateWorkspaceInput, Workspace } from '@wb/contracts'
 import { Button, Dialog, Input } from '@wb/ui-kit'
 import { Check } from 'lucide-react'
+import { ConfirmDialog } from './ConfirmDialog.js'
 import { WorkspaceGlyph, workspaceColors, workspaceGlyphs } from './WorkspaceGlyph.js'
 
 export interface WorkspaceEditorDialogProps {
@@ -27,9 +28,13 @@ export function WorkspaceEditorDialog({
   const [icon, setIcon] = useState('🌐')
   const [seedColor, setSeedColor] = useState('#1F5AE0')
   const [busy, setBusy] = useState(false)
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setConfirmDeleteOpen(false)
+      return
+    }
     if (workspace) {
       setName(workspace.name)
       setIcon(workspace.icon)
@@ -78,15 +83,7 @@ export function WorkspaceEditorDialog({
             <Button
               variant="danger"
               disabled={busy}
-              onClick={async () => {
-                setBusy(true)
-                try {
-                  await onDelete(workspace.id)
-                  onClose()
-                } finally {
-                  setBusy(false)
-                }
-              }}
+              onClick={() => setConfirmDeleteOpen(true)}
             >
               删除工作区
             </Button>
@@ -157,6 +154,26 @@ export function WorkspaceEditorDialog({
           })}
         </div>
       </div>
+      <ConfirmDialog
+        open={confirmDeleteOpen && Boolean(workspace)}
+        title="确认删除工作区"
+        description={`确定要删除工作区「${workspace?.name ?? ''}」及其全部已打开标签页状态吗？此操作不可撤销。`}
+        confirmLabel="确认删除"
+        danger
+        busy={busy}
+        onCancel={() => setConfirmDeleteOpen(false)}
+        onConfirm={async () => {
+          if (!workspace) return
+          setBusy(true)
+          try {
+            await onDelete(workspace.id)
+            setConfirmDeleteOpen(false)
+            onClose()
+          } finally {
+            setBusy(false)
+          }
+        }}
+      />
     </Dialog>
   )
 }

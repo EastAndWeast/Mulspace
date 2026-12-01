@@ -105,7 +105,7 @@ export function applyClientHintHeaders(
   return next ?? requestHeaders
 }
 
-const AUTH_POPUP_HOSTS = new Set([
+const OAUTH_POPUP_HOSTS = new Set([
   'accounts.google.com',
   'accounts.youtube.com',
   'appleid.apple.com',
@@ -113,14 +113,14 @@ const AUTH_POPUP_HOSTS = new Set([
   'login.live.com',
 ])
 
-function isKnownAuthUrl(rawUrl: string): boolean {
+export function isStrictOAuthPopupUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl)
-    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false
+    if (parsed.protocol !== 'https:') return false
     const host = parsed.hostname.toLowerCase()
-    if (AUTH_POPUP_HOSTS.has(host)) return true
+    if (OAUTH_POPUP_HOSTS.has(host)) return true
     if (host === 'github.com' && parsed.pathname.startsWith('/login/oauth')) return true
-    return /oauth|authorize|signin/i.test(parsed.pathname)
+    return false
   } catch {
     return false
   }
@@ -134,18 +134,10 @@ function clampDimension(raw: string | undefined, fallback: number, min: number, 
 
 export function parseAuthPopupOptions(
   url: string,
-  disposition: string,
+  _disposition: string,
   features: string,
 ): { isPopup: boolean; width: number; height: number } {
-  const hasPopupFeature = /\b(width|height|popup)\s*=/i.test(features)
-  const isAboutBlank = url === '' || url === 'about:blank'
-  const isHttp = /^https?:\/\//i.test(url)
-
-  const allow =
-    (hasPopupFeature && (isHttp || isAboutBlank)) ||
-    (disposition === 'new-window' && isHttp && isKnownAuthUrl(url))
-
-  if (!allow) {
+  if (!isStrictOAuthPopupUrl(url)) {
     return { isPopup: false, width: 520, height: 680 }
   }
 

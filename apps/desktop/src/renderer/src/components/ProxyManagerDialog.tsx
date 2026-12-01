@@ -130,12 +130,40 @@ export function ProxyManagerDialog({
       >
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
           <strong style={{ fontSize: 13 }}>当前工作区出站模式</strong>
-          <Badge tone="primary">
-            {wsStatus?.mode === 'managed-node' && wsStatus.nodeName
-              ? `${wsStatus.nodeName} (${wsStatus.localProxyUrl ?? '待启动'})`
-              : wsStatus?.mode ?? workspace.proxy.mode}
+          <Badge
+            tone={wsStatus?.blocked ? 'neutral' : 'primary'}
+            style={
+              wsStatus?.blocked
+                ? {
+                    backgroundColor: 'var(--wb-sys-color-error-container)',
+                    color: 'var(--wb-sys-color-on-error-container)',
+                  }
+                : undefined
+            }
+          >
+            {wsStatus?.blocked
+              ? '已阻断（fail-closed）'
+              : wsStatus?.mode === 'managed-node' && wsStatus.nodeName
+                ? `${wsStatus.nodeName} (${wsStatus.localProxyUrl ?? '待启动'})`
+                : wsStatus?.mode ?? workspace.proxy.mode}
           </Badge>
         </div>
+
+        {wsStatus?.blocked ? (
+          <div
+            style={{
+              padding: 10,
+              borderRadius: 'var(--wb-sys-radius-sm)',
+              backgroundColor: 'var(--wb-sys-color-error-container)',
+              color: 'var(--wb-sys-color-on-error-container)',
+              fontSize: 12,
+              lineHeight: 1.5,
+            }}
+          >
+            <strong>安全阻断：</strong>
+            {wsStatus.error || '当前工作区代理未就绪，已阻止外部网络请求以防直连泄露。'}
+          </div>
+        ) : null}
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
           {(
@@ -190,7 +218,7 @@ export function ProxyManagerDialog({
             应用自定义代理
           </Button>
         </div>
-        {wsStatus?.error ? (
+        {wsStatus?.error && !wsStatus?.blocked ? (
           <div style={{ fontSize: 11, color: 'var(--wb-sys-color-error)' }}>{wsStatus.error}</div>
         ) : null}
       </div>

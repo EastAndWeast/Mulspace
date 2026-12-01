@@ -1,11 +1,29 @@
 name = "multab-sync-relay"
 main = "src/index.ts"
-compatibility_date = "2025-10-01"
+compatibility_date = "2026-12-01"
 
 routes = [
   { pattern = "sync.tianao1128.xyz", custom_domain = true }
 ]
 
-[[kv_namespaces]]
-binding = "MULTAB_SYNC_KV"
-id = "355d7f14b37e4a299af0f9053f1032f5"
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+
+[[durable_objects.bindings]]
+name = "SYNC_SLOTS"
+class_name = "SyncSlotDO"
+
+[[durable_objects.bindings]]
+name = "SYNC_VAULTS"
+class_name = "SyncVaultDO"
+
+[[durable_objects.bindings]]
+name = "RATE_LIMITER"
+class_name = "RateLimiterDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SyncSlotDO", "SyncVaultDO", "RateLimiterDO"]

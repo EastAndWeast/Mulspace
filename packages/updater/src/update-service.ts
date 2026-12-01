@@ -1,4 +1,5 @@
-import { createWriteStream } from 'node:fs'
+import { createHash, timingSafeEqual } from 'node:crypto'
+import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import {
@@ -14,10 +15,54 @@ import { isNewerVersion } from './semver.js'
 export const UpdateServiceToken = createServiceToken<UpdateService>('UpdateService')
 
 export const DEFAULT_GITHUB_REPO = 'EastAndWeast/Mulspace'
+export const SHA512_MANIFEST_ASSET_NAME = 'SHA512SUMS.txt'
 
 const MAX_UPDATE_BYTES = 512 * 1024 * 1024
+const MAX_MANIFEST_BYTES = 256 * 1024
 const MAX_REDIRECT_HOPS = 5
 const PROGRESS_THROTTLE_MS = 350
+
+/** Normalizes a 128-character hex SHA-512 string, or returns null if invalid. */
+export function normalizeSha512Hex(raw: string): string | null {
+  const clean = raw.trim().toLowerCase()
+  return /^[a-f0-9]{128}$/.test(clean) ? clean : null
+}
+
+/** Constant-time equality comparison for two normalized SHA-512 hex strings. */
+export function isSha512Equal(expectedHex: string, actualHex: string): boolean {
+  const a = normalizeSha512Hex(expectedHex)
+  const b = normalizeSha512Hex(actualHex)
+  if (!a || !b) return false
+  return timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex'))
+}
+
+/** Parses a standard `sha512sum` manifest text into a filename -> sha512 hex map. */
+export function parseSha512Manifest(text: string): Map<string, string> {
+  const out = new Map<string, string>()
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line || line.startsWith('#')) continue
+    const match = /^([A-Fa-f0-9]{128})\s+\*?(.+)$/.exec(line)
+    if (!match) continue
+    const digest = normalizeSha512Hex(match[1]!)
+    const safeName = sanitizeUpdateAssetName(match[2]!)
+    if (digest && safeName) {
+      out.set(safeName, digest)
+    }
+  }
+  return out
+}
+
+/** Computes the lowercase hex SHA-512 digest of a file on disk using streaming I/O. */
+export function computeFileSha512(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = createHash('sha512')
+    const stream = createReadStream(filePath)
+    stream.on('data', (chunk) => hash.update(chunk))
+    stream.on('error', reject)
+    stream.on('end', () => resolve(hash.digest('hex')))
+  })
+}
 
 const ALLOWED_UPDATE_HOSTS = new Set([
   'github.com',
@@ -212,6 +257,26 @@ export class UpdateService implements IKernelModule {
       const hasUpdate = isNewerVersion(this.options.currentVersion, latestRaw)
       const matchedAsset = hasUpdate ? matchReleaseAsset(assets, this.platform, this.arch) : null
 
+      if (hasUpdate && matchedAsset && !matchedAsset.sha512) {
+        const manifestAsset = (payload.assets ?? []).find(
+          (a) => a.name === SHA512_MANIFEST_ASSET_NAME && a.browser_download_url,
+        )
+        if (manifestAsset?.browser_download_url && this.isAllowedUrl(manifestAsset.browser_download_url)) {
+          try {
+            const manifestMap = await this.fetchSha512Manifest(
+              manifestAsset.browser_download_url,
+              controller.signal,
+            )
+            const expected = manifestMap.get(matchedAsset.name)
+            if (expected) {
+              matchedAsset.sha512 = expected
+            }
+          } catch {
+            // Keep sha512 unset; download and cache reuse will refuse without a verified digest
+          }
+        }
+      }
+
       if (!hasUpdate) {
         this.setState({
           status: 'up-to-date',
@@ -229,6 +294,7 @@ export class UpdateService implements IKernelModule {
           totalBytes: undefined,
           downloadedFilePath: null,
           downloadedVersion: null,
+          downloadedSha512: null,
         })
         return this.getState()
       }
@@ -251,6 +317,7 @@ export class UpdateService implements IKernelModule {
           totalBytes: matchedAsset?.sizeBytes || cachedFile.size,
           downloadedFilePath: cachedFile.path,
           downloadedVersion: latestRaw,
+          downloadedSha512: cachedFile.sha512,
         })
         return this.getState()
       }
@@ -271,9 +338,14 @@ export class UpdateService implements IKernelModule {
         totalBytes: matchedAsset?.sizeBytes || undefined,
         downloadedFilePath: null,
         downloadedVersion: null,
+        downloadedSha512: null,
       })
 
-      if (matchedAsset && this.options.downloadDir && (this.options.getAutoDownloadEnabled?.() ?? true)) {
+      if (
+        matchedAsset?.sha512 &&
+        this.options.downloadDir &&
+        (this.options.getAutoDownloadEnabled?.() ?? true)
+      ) {
         void this.downloadUpdate()
       }
     } catch (err) {
@@ -349,18 +421,45 @@ export class UpdateService implements IKernelModule {
     return this.getState()
   }
 
+  private async fetchSha512Manifest(
+    manifestUrl: string,
+    signal: AbortSignal,
+  ): Promise<Map<string, string>> {
+    const res = await this.fetchWithValidatedRedirects(manifestUrl, signal, 'text/plain, */*')
+    const contentLength = Number(res.headers.get('content-length') || '0')
+    if (contentLength > MAX_MANIFEST_BYTES) {
+      throw new Error('校验清单体积超出限制')
+    }
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > MAX_MANIFEST_BYTES) {
+      throw new Error('校验清单体积超出限制')
+    }
+    return parseSha512Manifest(text)
+  }
+
   private async findCachedInstaller(
     asset: UpdateAsset | null,
-  ): Promise<{ path: string; size: number } | null> {
+  ): Promise<{ path: string; size: number; sha512: string } | null> {
     if (!asset || !this.options.downloadDir) return null
+    const expectedSha512 = normalizeSha512Hex(asset.sha512 ?? '')
+    if (!expectedSha512) return null
+
     const safeName = sanitizeUpdateAssetName(asset.name)
     if (!safeName) return null
     const targetPath = join(this.options.downloadDir, safeName)
     try {
       const info = await stat(targetPath)
       if (!info.isFile() || info.size <= 0) return null
-      if (asset.sizeBytes > 0 && info.size !== asset.sizeBytes) return null
-      return { path: targetPath, size: info.size }
+      if (asset.sizeBytes > 0 && info.size !== asset.sizeBytes) {
+        await rm(targetPath, { force: true }).catch(() => undefined)
+        return null
+      }
+      const actualSha512 = await computeFileSha512(targetPath)
+      if (!isSha512Equal(expectedSha512, actualSha512)) {
+        await rm(targetPath, { force: true }).catch(() => undefined)
+        return null
+      }
+      return { path: targetPath, size: info.size, sha512: actualSha512 }
     } catch {
       return null
     }
@@ -382,6 +481,7 @@ export class UpdateService implements IKernelModule {
   private async fetchWithValidatedRedirects(
     initialUrl: string,
     signal: AbortSignal,
+    acceptHeader = 'application/octet-stream',
   ): Promise<Response> {
     let currentUrl = initialUrl
     for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
@@ -390,7 +490,7 @@ export class UpdateService implements IKernelModule {
       }
       const res = await this.fetchFn(currentUrl, {
         headers: {
-          Accept: 'application/octet-stream',
+          Accept: acceptHeader,
           'User-Agent': `Mulspace/${this.options.currentVersion}`,
         },
         redirect: 'manual',
@@ -437,6 +537,7 @@ export class UpdateService implements IKernelModule {
         totalBytes: asset.sizeBytes || cached.size,
         downloadedFilePath: cached.path,
         downloadedVersion: this.state.latestVersion,
+        downloadedSha512: cached.sha512,
       })
       return this.getState()
     }
@@ -456,10 +557,16 @@ export class UpdateService implements IKernelModule {
       totalBytes: asset.sizeBytes || undefined,
       downloadedFilePath: null,
       downloadedVersion: null,
+      downloadedSha512: null,
     })
 
     let writer: ReturnType<typeof createWriteStream> | null = null
     try {
+      const expectedSha512 = normalizeSha512Hex(asset.sha512 ?? '')
+      if (!expectedSha512) {
+        throw new Error('发布版本缺少 SHA-512 校验清单，已拒绝下载安装包')
+      }
+
       const res = await this.fetchWithValidatedRedirects(asset.downloadUrl, abortController.signal)
       const headerLength = Number(res.headers.get('content-length') || '0')
       const expectedTotal = asset.sizeBytes > 0 ? asset.sizeBytes : headerLength > 0 ? headerLength : 0
@@ -472,6 +579,7 @@ export class UpdateService implements IKernelModule {
       }
 
       writer = createWriteStream(partPath, { flags: 'w' })
+      const hasher = createHash('sha512')
       const reader = res.body.getReader()
       let receivedBytes = 0
       let lastEmitAt = 0
@@ -504,6 +612,7 @@ export class UpdateService implements IKernelModule {
           throw new Error('更新包体积超出安全限制 (512 MB)')
         }
 
+        hasher.update(value)
         await writeChunk(value)
 
         const pct =
@@ -539,6 +648,12 @@ export class UpdateService implements IKernelModule {
         )
       }
 
+      const actualSha512 = hasher.digest('hex')
+      if (!isSha512Equal(expectedSha512, actualSha512)) {
+        await rm(partPath, { force: true }).catch(() => undefined)
+        throw new Error('安装包 SHA-512 完整性校验失败，文件可能已损坏或被篡改')
+      }
+
       await rename(partPath, targetPath)
 
       this.setState({
@@ -550,6 +665,7 @@ export class UpdateService implements IKernelModule {
         totalBytes: expectedTotal || receivedBytes,
         downloadedFilePath: targetPath,
         downloadedVersion: this.state.latestVersion,
+        downloadedSha512: actualSha512,
       })
     } catch (err) {
       if (writer) {
@@ -570,6 +686,7 @@ export class UpdateService implements IKernelModule {
           downloadedBytes: undefined,
           downloadedFilePath: null,
           downloadedVersion: null,
+          downloadedSha512: null,
         })
       } else {
         this.setState({
@@ -580,6 +697,7 @@ export class UpdateService implements IKernelModule {
           downloadedBytes: undefined,
           downloadedFilePath: null,
           downloadedVersion: null,
+          downloadedSha512: null,
         })
       }
     } finally {

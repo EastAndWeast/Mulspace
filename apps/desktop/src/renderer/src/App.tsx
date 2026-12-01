@@ -1,7 +1,9 @@
 import {
   type CSSProperties,
+  type PointerEvent as ReactPointerEvent,
   Suspense,
   lazy,
+  memo,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -62,9 +64,11 @@ import {
   X,
 } from 'lucide-react'
 import { AddressBar } from './components/AddressBar.js'
+import { ConfirmDialog } from './components/ConfirmDialog.js'
 import type { MultabItemDraft } from './components/MultabItemDialog.js'
 import { NewTabPage } from './components/NewTabPage.js'
 import { WorkspaceGlyph } from './components/WorkspaceGlyph.js'
+import { formatIpcError } from './utils/format-error.js'
 import { formatRecDuration } from './utils/format-duration.js'
 import { describeUpdateStatus, hasUpdateIndicator } from './utils/update-status.js'
 import { getWallpaperRotationPool, pickNextWallpaperId } from './utils/wallpapers.js'
@@ -171,27 +175,124 @@ interface WorkspaceDragVisualState {
   orderedIds: string[]
 }
 
-function TabSymbol({ tab }: { tab: Tab }) {
+const TabSymbol = memo(function TabSymbol({
+  loading,
+  url,
+  faviconUrl,
+}: {
+  loading: boolean
+  url: string
+  faviconUrl?: string
+}) {
   const [faviconFailedUrl, setFaviconFailedUrl] = useState<string | null>(null)
+  const safeFaviconUrl =
+    faviconUrl && faviconUrl.startsWith('data:image/') ? faviconUrl : undefined
 
-  if (tab.loading) {
+  if (loading) {
     return <span className="wb-tab__spinner" />
   }
-  if (tab.url === NEW_TAB_URL) {
+  if (url === NEW_TAB_URL) {
     return <Compass size={13} strokeWidth={1.75} />
   }
-  if (tab.faviconUrl && faviconFailedUrl !== tab.faviconUrl) {
+  if (safeFaviconUrl && faviconFailedUrl !== safeFaviconUrl) {
     return (
       <img
         className="wb-tab__favicon"
-        src={tab.faviconUrl}
+        src={safeFaviconUrl}
         alt=""
-        onError={() => setFaviconFailedUrl(tab.faviconUrl ?? null)}
+        onError={() => setFaviconFailedUrl(safeFaviconUrl ?? null)}
       />
     )
   }
   return <Globe size={13} strokeWidth={1.75} />
-}
+})
+
+const TabStripItem = memo(function TabStripItem({
+  tab,
+  workspaceId,
+  isTabActive,
+  isDragging,
+  dragOffsetX,
+  setTabElementRef,
+  startTabDrag,
+}: {
+  tab: Tab
+  workspaceId: string
+  isTabActive: boolean
+  isDragging: boolean
+  dragOffsetX: number
+  setTabElementRef: (tabId: string, node: HTMLDivElement | null) => void
+  startTabDrag: (e: ReactPointerEvent<HTMLDivElement>, tab: Tab, isTabActive: boolean) => void
+}) {
+  return (
+    <div
+      ref={(node) => setTabElementRef(tab.id, node)}
+      role="tab"
+      tabIndex={0}
+      aria-selected={isTabActive}
+      className={`wb-tab ${isTabActive ? 'wb-tab--active' : ''} ${isDragging ? 'wb-tab--dragging' : ''}`}
+      style={isDragging ? { transform: `translateX(${dragOffsetX}px)` } : undefined}
+      onPointerDown={(e) => startTabDrag(e, tab, isTabActive)}
+      onKeyDown={(e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !isTabActive) {
+          e.preventDefault()
+          void window.browserApi.activateTab(workspaceId, tab.id)
+        }
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault()
+        void window.browserApi.showTabContextMenu(workspaceId, tab.id)
+      }}
+    >
+      <span className="wb-tab__symbol" aria-hidden="true">
+        <TabSymbol loading={tab.loading} url={tab.url} faviconUrl={tab.faviconUrl} />
+      </span>
+      {tab.pinned ? <Pin size={11} className="wb-tab__meta-icon" /> : null}
+      {tab.aiBusy ? <Bot size={12} className="wb-tab__meta-icon" /> : null}
+      {tab.muted || tab.audible ? (
+        <button
+          type="button"
+          className="wb-tab__audio"
+          title={tab.muted ? '取消静音' : '静音此标签页'}
+          onPointerDown={(e) => e.stopPropagation()}
+          onMouseDown={(e) => e.stopPropagation()}
+          onClick={(e) => {
+            e.stopPropagation()
+            void window.browserApi.toggleMuteTab(workspaceId, tab.id)
+          }}
+        >
+          {tab.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
+        </button>
+      ) : null}
+      {tab.state === 'frozen' ? (
+        <span className="wb-tab__meta-icon" title="后台休眠中（保留状态）">
+          <Snowflake size={11} />
+        </span>
+      ) : null}
+      {tab.state === 'discarded' ? (
+        <span className="wb-tab__meta-icon" title="已释放内存（点击恢复）">
+          <Moon size={11} />
+        </span>
+      ) : null}
+      <span className="wb-tab__title">
+        {tab.url === NEW_TAB_URL ? '新标签页' : tab.title || tab.url}
+      </span>
+      <button
+        type="button"
+        className="wb-tab__close"
+        title="关闭标签"
+        onPointerDown={(e) => e.stopPropagation()}
+        onMouseDown={(e) => e.stopPropagation()}
+        onClick={(e) => {
+          e.stopPropagation()
+          void window.browserApi.closeTab(workspaceId, tab.id)
+        }}
+      >
+        <X size={12} />
+      </button>
+    </div>
+  )
+})
 
 export function App() {
   const [snapshot, setSnapshot] = useState<BrowserWindowSnapshot | null>(null)
@@ -222,6 +323,7 @@ export function App() {
   const [downloads, setDownloads] = useState<DownloadRecord[]>([])
   const [downloadsOpen, setDownloadsOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
+  const [confirmDeleteCategoryId, setConfirmDeleteCategoryId] = useState<string | null>(null)
   const [hasUnseenDownloadDone, setHasUnseenDownloadDone] = useState(false)
   const [passwordsOpen, setPasswordsOpen] = useState(false)
   const [originPasswordCount, setOriginPasswordCount] = useState(0)
@@ -281,10 +383,6 @@ export function App() {
   useEffect(() => {
     void window.browserApi.getState().then(setSnapshot)
     void window.browserApi.getMultabState().then(setMultabState)
-    void window.browserApi
-      .listMultabWallpapers()
-      .then(setWallpaperGallery)
-      .catch(() => undefined)
     void window.browserApi.listDownloads().then((initialDownloads) => {
       for (const item of initialDownloads) {
         seenDownloadIdsRef.current.add(item.id)
@@ -338,11 +436,15 @@ export function App() {
       }
       setDownloads(nextDownloads)
     })
+    const offOpenProxyDialog = window.browserApi.onOpenProxyDialog(() => {
+      setProxyDialogOpen(true)
+    })
     return () => {
       offSnapshot()
       offMultab()
       offPasswordPrompt()
       offDownloads()
+      offOpenProxyDialog()
     }
   }, [])
 
@@ -354,6 +456,22 @@ export function App() {
       null
     )
   }, [snapshot])
+
+  useEffect(() => {
+    if (!activeWorkspace) return
+    let cancelled = false
+    void window.browserApi
+      .listMultabWallpapers(false, activeWorkspace.id)
+      .then((gallery) => {
+        if (!cancelled) {
+          setWallpaperGallery(gallery)
+        }
+      })
+      .catch(() => undefined)
+    return () => {
+      cancelled = true
+    }
+  }, [Boolean(multabState.bingWallpaperEnabled), activeWorkspace?.id])
 
   const workspaceTabs: Tab[] = useMemo(() => {
     if (!snapshot || !activeWorkspace) return []
@@ -508,7 +626,7 @@ export function App() {
   }, [])
 
   const handleDeleteMultabCategory = useCallback(async (categoryId: string): Promise<void> => {
-    await window.browserApi.deleteMultabCategory(categoryId)
+    setConfirmDeleteCategoryId(categoryId)
   }, [])
 
   const handleChangeMultabEngine = useCallback((engine: MultabSearchEngineId): void => {
@@ -532,9 +650,9 @@ export function App() {
   }, [])
 
   const handleRefreshBingWallpapers = useCallback(async (): Promise<void> => {
-    const fresh = await window.browserApi.listMultabWallpapers(true)
+    const fresh = await window.browserApi.listMultabWallpapers(true, activeWorkspace?.id)
     setWallpaperGallery(fresh)
-  }, [])
+  }, [activeWorkspace?.id])
 
   const handlePickCustomWallpaper = useCallback(async (): Promise<void> => {
     const picked = await window.browserApi.pickCustomWallpaper()
@@ -544,7 +662,10 @@ export function App() {
   }, [])
 
   const handleShuffleWallpaper = useCallback((): void => {
-    const pool = getWallpaperRotationPool(wallpaperGallery)
+    const pool = getWallpaperRotationPool(
+      wallpaperGallery,
+      Boolean(multabState.bingWallpaperEnabled),
+    )
     const nextId = pickNextWallpaperId(pool, multabState.wallpaperId)
     if (!nextId) return
     void window.browserApi.updateMultabPrefs({
@@ -552,7 +673,7 @@ export function App() {
       wallpaperId: nextId,
       wallpaperLastRotatedAt: Date.now(),
     })
-  }, [wallpaperGallery, multabState.wallpaperId])
+  }, [wallpaperGallery, multabState.wallpaperId, multabState.bingWallpaperEnabled])
 
   const syncViewportBounds = useCallback(() => {
     if (viewportRafRef.current !== null) {
@@ -642,15 +763,27 @@ export function App() {
     return ordered
   }, [workspaceTabs, dragState])
 
-  const startTabDrag = (e: React.PointerEvent<HTMLDivElement>, tab: Tab, isTabActive: boolean): void => {
-    if (e.button !== 0 || !activeWorkspace) return
+  const setTabElementRef = useCallback((tabId: string, node: HTMLDivElement | null) => {
+    if (node) tabElementsRef.current.set(tabId, node)
+    else tabElementsRef.current.delete(tabId)
+  }, [])
+
+  const tabDragCtxRef = useRef({ activeWorkspaceId: '', workspaceTabs: [] as Tab[] })
+  tabDragCtxRef.current = {
+    activeWorkspaceId: activeWorkspace?.id ?? '',
+    workspaceTabs,
+  }
+
+  const startTabDrag = useCallback((e: React.PointerEvent<HTMLDivElement>, tab: Tab, isTabActive: boolean): void => {
+    const { activeWorkspaceId: currentWsId, workspaceTabs: currentTabs } = tabDragCtxRef.current
+    if (e.button !== 0 || !currentWsId) return
     if ((e.target as HTMLElement).closest('button')) return
 
     if (!isTabActive) {
-      void window.browserApi.activateTab(activeWorkspace.id, tab.id)
+      void window.browserApi.activateTab(currentWsId, tab.id)
     }
 
-    if (workspaceTabs.length < 2) return
+    if (currentTabs.length < 2) return
 
     const el = tabElementsRef.current.get(tab.id)
     const tabbarEl = tabbarRef.current
@@ -658,7 +791,7 @@ export function App() {
 
     dragCleanupRef.current?.()
 
-    const orderedIds = workspaceTabs.map((t) => t.id)
+    const orderedIds = currentTabs.map((t) => t.id)
     const initialIndex = orderedIds.indexOf(tab.id)
     if (initialIndex < 0) return
 
@@ -670,7 +803,7 @@ export function App() {
     const gap = Number.parseFloat(getComputedStyle(tabbarEl).columnGap || '2') || 2
 
     const session: TabDragSession = {
-      workspaceId: activeWorkspace.id,
+      workspaceId: currentWsId,
       tabId: tab.id,
       initialIndex,
       currentIndex: initialIndex,
@@ -778,7 +911,7 @@ export function App() {
     window.addEventListener('pointerup', finishDrag)
     window.addEventListener('pointercancel', finishDrag)
     window.addEventListener('blur', finishDrag)
-  }
+  }, [])
 
   const displayedWorkspaces: Workspace[] = useMemo(() => {
     const base = snapshot?.workspaces ?? []
@@ -1089,7 +1222,11 @@ export function App() {
     passwordsOpen ||
     multabItemDialogOpen ||
     multabSyncOpen ||
-    wallpaperDialogOpen
+    wallpaperDialogOpen ||
+    Boolean(confirmDeleteCategoryId)
+
+  const activeTabInsecureCertHost =
+    activeTab && snapshot?.insecureCertByTab ? snapshot.insecureCertByTab[activeTab.id] : undefined
 
   const activeDownloads = useMemo(
     () => downloads.filter((d) => d.status === 'progressing' || d.status === 'paused'),
@@ -1239,8 +1376,9 @@ export function App() {
   }
 
   const wsProxyStatus = snapshot.proxyStatus.workspaceStatuses[activeWorkspace.id]
-  const proxyLabel =
-    wsProxyStatus?.mode === 'managed-node' && wsProxyStatus.nodeName
+  const proxyLabel = wsProxyStatus?.blocked
+    ? '代理已阻断'
+    : wsProxyStatus?.mode === 'managed-node' && wsProxyStatus.nodeName
       ? `${wsProxyStatus.nodeName}${wsProxyStatus.latencyMs ? ` · ${wsProxyStatus.latencyMs}ms` : ''}`
       : wsProxyStatus?.mode === 'custom'
         ? '自定义代理'
@@ -1410,76 +1548,16 @@ export function App() {
               const isTabActive = activeTab?.id === tab.id
               const isDragging = dragState?.tabId === tab.id
               return (
-                <div
+                <TabStripItem
                   key={tab.id}
-                  ref={(node) => {
-                    if (node) tabElementsRef.current.set(tab.id, node)
-                    else tabElementsRef.current.delete(tab.id)
-                  }}
-                  role="tab"
-                  tabIndex={0}
-                  aria-selected={isTabActive}
-                  className={`wb-tab ${isTabActive ? 'wb-tab--active' : ''} ${isDragging ? 'wb-tab--dragging' : ''}`}
-                  style={isDragging ? { transform: `translateX(${dragState.offsetX}px)` } : undefined}
-                  onPointerDown={(e) => startTabDrag(e, tab, isTabActive)}
-                  onKeyDown={(e) => {
-                    if ((e.key === 'Enter' || e.key === ' ') && !isTabActive) {
-                      e.preventDefault()
-                      void window.browserApi.activateTab(activeWorkspace.id, tab.id)
-                    }
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault()
-                    void window.browserApi.showTabContextMenu(activeWorkspace.id, tab.id)
-                  }}
-                >
-                  <span className="wb-tab__symbol" aria-hidden="true">
-                    <TabSymbol tab={tab} />
-                  </span>
-                  {tab.pinned ? <Pin size={11} className="wb-tab__meta-icon" /> : null}
-                  {tab.aiBusy ? <Bot size={12} className="wb-tab__meta-icon" /> : null}
-                  {tab.muted || tab.audible ? (
-                    <button
-                      type="button"
-                      className="wb-tab__audio"
-                      title={tab.muted ? '取消静音' : '静音此标签页'}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      onMouseDown={(e) => e.stopPropagation()}
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        void window.browserApi.toggleMuteTab(activeWorkspace.id, tab.id)
-                      }}
-                    >
-                      {tab.muted ? <VolumeX size={12} /> : <Volume2 size={12} />}
-                    </button>
-                  ) : null}
-                  {tab.state === 'frozen' ? (
-                    <span className="wb-tab__meta-icon" title="后台休眠中（保留状态）">
-                      <Snowflake size={11} />
-                    </span>
-                  ) : null}
-                  {tab.state === 'discarded' ? (
-                    <span className="wb-tab__meta-icon" title="已释放内存（点击恢复）">
-                      <Moon size={11} />
-                    </span>
-                  ) : null}
-                  <span className="wb-tab__title">
-                    {tab.url === NEW_TAB_URL ? '新标签页' : tab.title || tab.url}
-                  </span>
-                  <button
-                    type="button"
-                    className="wb-tab__close"
-                    title="关闭标签"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                      e.stopPropagation()
-                      void window.browserApi.closeTab(activeWorkspace.id, tab.id)
-                    }}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
+                  tab={tab}
+                  workspaceId={activeWorkspace.id}
+                  isTabActive={isTabActive}
+                  isDragging={isDragging}
+                  dragOffsetX={isDragging ? dragState.offsetX : 0}
+                  setTabElementRef={setTabElementRef}
+                  startTabDrag={startTabDrag}
+                />
               )
             })}
             <IconButton
@@ -1555,6 +1633,18 @@ export function App() {
             />
 
             <div className="wb-toolbar__tools">
+              {activeTabInsecureCertHost && activeTab ? (
+                <button
+                  type="button"
+                  className="wb-rec-pill"
+                  title={`当前标签页临时放行了 ${activeTabInsecureCertHost} 的不安全证书，点击撤销`}
+                  onClick={() =>
+                    void window.browserApi.revokeTabCertBypass(activeWorkspace.id, activeTab.id)
+                  }
+                >
+                  <span>不安全证书 · 撤销</span>
+                </button>
+              ) : null}
               <IconButton
                 className={currentTabBookmark ? 'wb-toolbar-star--active' : undefined}
                 title={
@@ -1683,7 +1773,11 @@ export function App() {
               <button
                 type="button"
                 className="wb-toolbar-chip wb-toolbar-chip--proxy"
-                title={`当前代理：${proxyLabel} · 点击配置`}
+                title={
+                  wsProxyStatus?.blocked && wsProxyStatus.error
+                    ? `代理已阻断：${wsProxyStatus.error} · 点击配置`
+                    : `当前代理：${proxyLabel} · 点击配置`
+                }
                 onClick={() => setProxyDialogOpen(true)}
               >
                 <Network size={13} strokeWidth={1.75} aria-hidden="true" />
@@ -1923,6 +2017,17 @@ export function App() {
                                 if (act === 'resume-after-takeover') {
                                   void handleSendChat('我已完成人工验证，请继续读取当前页面。')
                                 }
+                                if (act.startsWith('confirm-tool:') || act.startsWith('reject-tool:')) {
+                                  const approved = act.startsWith('confirm-tool:')
+                                  const nonce = act.slice(act.indexOf(':') + 1)
+                                  if (!nonce || agentBusy) return
+                                  setAgentBusy(true)
+                                  void window.browserApi
+                                    .resolveAgentToolConfirmation(activeWorkspace.id, nonce, approved)
+                                    .then((updated) => setAgentMessages(updated))
+                                    .catch((err) => showChromeToast(formatIpcError(err)))
+                                    .finally(() => setAgentBusy(false))
+                                }
                               }}
                             />
                           </Suspense>
@@ -2149,6 +2254,7 @@ export function App() {
         {multabItemDialogOpen ? (
           <MultabItemDialog
             open={multabItemDialogOpen}
+            workspaceId={activeWorkspace.id}
             categories={multabState.categories}
             editingItem={editingMultabItem}
             initialDraft={multabItemDraft}
@@ -2290,6 +2396,21 @@ export function App() {
             }}
           />
         ) : null}
+
+        <ConfirmDialog
+          open={Boolean(confirmDeleteCategoryId)}
+          title="确认删除书签分组"
+          description="确定要删除该 Multab 分组及其中收藏的站点吗？"
+          confirmLabel="确认删除"
+          danger
+          onCancel={() => setConfirmDeleteCategoryId(null)}
+          onConfirm={async () => {
+            if (!confirmDeleteCategoryId) return
+            const targetId = confirmDeleteCategoryId
+            setConfirmDeleteCategoryId(null)
+            await window.browserApi.deleteMultabCategory(targetId)
+          }}
+        />
       </Suspense>
 
       {chromeToast ? <div className="wb-chrome-toast">{chromeToast}</div> : null}

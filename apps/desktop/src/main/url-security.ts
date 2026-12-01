@@ -63,6 +63,37 @@ export function isSafeExtensionRelativePath(relPath: string): boolean {
   return !segments.some((seg) => seg === '..' || seg === '.')
 }
 
+export const MAX_TAB_TITLE_CHARS = 512
+export const MAX_TAB_FAVICON_DATA_URL_CHARS = 16_384
+export const MAX_TAB_FAVICON_HTTP_URL_CHARS = 2_048
+
+const SAFE_FAVICON_DATA_IMAGE_RE =
+  /^data:image\/(?:png|jpeg|jpg|gif|webp|x-icon|vnd\.microsoft\.icon|svg\+xml);base64,[A-Za-z0-9+/=]+$/i
+
+export function sanitizeTabTitle(rawTitle: string | undefined): string {
+  if (typeof rawTitle !== 'string') return ''
+  const trimmed = rawTitle.trim()
+  return trimmed.length > MAX_TAB_TITLE_CHARS ? trimmed.slice(0, MAX_TAB_TITLE_CHARS) : trimmed
+}
+
+export function sanitizeFaviconUrl(rawUrl: string | undefined): string | undefined {
+  if (typeof rawUrl !== 'string') return undefined
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return undefined
+  if (trimmed.startsWith('data:')) {
+    return trimmed.length <= MAX_TAB_FAVICON_DATA_URL_CHARS && SAFE_FAVICON_DATA_IMAGE_RE.test(trimmed)
+      ? trimmed
+      : undefined
+  }
+  if (
+    (trimmed.startsWith('https://') || trimmed.startsWith('http://')) &&
+    trimmed.length <= MAX_TAB_FAVICON_HTTP_URL_CHARS
+  ) {
+    return trimmed
+  }
+  return undefined
+}
+
 /** Normalizes omnibox input into a safe URL or default search-engine query URL. */
 export function normalizeNavigationInput(
   raw: string,
@@ -70,14 +101,14 @@ export function normalizeNavigationInput(
 ): string {
   const trimmed = raw.trim()
   if (!trimmed) return NEW_TAB_URL
+  if (/^localhost(:\d+)?([/?#].*)?$/i.test(trimmed) || /^(\d{1,3}\.){3}\d{1,3}(:\d+)?([/?#].*)?$/.test(trimmed)) {
+    return `http://${trimmed}`
+  }
   if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) {
     if (!isSafeWebNavigationUrl(trimmed, { allowAboutBlank: true, allowViewSource: true })) {
       throw new Error('出于安全限制，禁止直接导航到该协议地址')
     }
     return trimmed
-  }
-  if (/^localhost(:\d+)?(\/.*)?$/i.test(trimmed) || /^(\d{1,3}\.){3}\d{1,3}(:\d+)?(\/.*)?$/.test(trimmed)) {
-    return `http://${trimmed}`
   }
   if (!trimmed.includes(' ') && trimmed.includes('.')) {
     return `https://${trimmed}`

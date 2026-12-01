@@ -9,6 +9,88 @@ import type { TabLifecycleManager } from '@wb/tab-lifecycle'
 import type { WebContents } from 'electron'
 import type { BrowserWindowManager } from './window-manager.js'
 
+export const AI_ISOLATED_WORLD_ID = 905
+
+export function buildSnapshotIsolatedScript(): string {
+  return `(() => {
+    const selectors = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"]';
+    const nodes = Array.from(document.querySelectorAll(selectors)).slice(0, 60);
+    const refMap = new Map();
+    const elements = [];
+    nodes.forEach((el, idx) => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width === 0 && rect.height === 0) return;
+      const ref = 'wb_' + (idx + 1);
+      refMap.set(ref, el);
+      const role = el.getAttribute('role') || el.tagName.toLowerCase();
+      const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().slice(0, 80);
+      const typeAttr = (el.getAttribute('type') || '').toLowerCase();
+      const autoAttr = (el.getAttribute('autocomplete') || '').toLowerCase();
+      const isSecret =
+        el.tagName === 'INPUT' &&
+        (typeAttr === 'password' ||
+          autoAttr.includes('current-password') ||
+          autoAttr.includes('new-password') ||
+          autoAttr.includes('one-time-code'));
+      elements.push({
+        ref,
+        role,
+        name,
+        value: !isSecret && 'value' in el ? String(el.value || '').slice(0, 60) : undefined,
+      });
+    });
+    globalThis.__mulspaceAiRefMap = refMap;
+    const textExcerpt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1800);
+    return { elements, textExcerpt };
+  })();`
+}
+
+export function buildClickRefIsolatedScript(ref: string): string {
+  const escaped = JSON.stringify(ref)
+  return `(() => {
+    const refMap = globalThis.__mulspaceAiRefMap;
+    const el = refMap instanceof Map ? refMap.get(${escaped}) : undefined;
+    if (!el || !el.isConnected) return false;
+    el.scrollIntoView({ block: 'center', inline: 'center' });
+    el.click();
+    return true;
+  })();`
+}
+
+export function buildTypeRefIsolatedScript(ref: string, text: string, submit: boolean): string {
+  const escapedRef = JSON.stringify(ref)
+  const escapedText = JSON.stringify(text)
+  return `(() => {
+    const refMap = globalThis.__mulspaceAiRefMap;
+    const el = refMap instanceof Map ? refMap.get(${escapedRef}) : undefined;
+    if (!el || !el.isConnected) return 'NOT_FOUND';
+    const tag = (el.tagName || '').toUpperCase();
+    const typeAttr = (el.getAttribute?.('type') || el.type || '').toLowerCase();
+    const autoAttr = (el.getAttribute?.('autocomplete') || '').toLowerCase();
+    if (
+      tag === 'INPUT' &&
+      (typeAttr === 'password' ||
+        autoAttr.includes('current-password') ||
+        autoAttr.includes('new-password') ||
+        autoAttr.includes('one-time-code'))
+    ) {
+      return 'BLOCKED_PASSWORD';
+    }
+    el.focus();
+    if ('value' in el) {
+      el.value = ${escapedText};
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } else {
+      el.textContent = ${escapedText};
+    }
+    if (${submit ? 'true' : 'false'} && el.form) {
+      el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
+    }
+    return 'OK';
+  })();`
+}
+
 export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
   constructor(
     private readonly tabLifecycle: TabLifecycleManager,
@@ -32,37 +114,13 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
   }
 
   async getAccessibilitySnapshot(tabId: TabId): Promise<PageSnapshotResult> {
-    const wc = this.requireWebContents(tabId)
+    const wc = this.requireHttpWebContents(tabId)
     const url = wc.getURL()
-    if (!/^https?:\/\//i.test(url)) {
-      throw new Error('安全护栏拦截：仅允许 AI / MCP 读取 http/https 网页内容')
-    }
     const title = wc.getTitle()
 
-    const domResult = (await wc.executeJavaScript(`
-      (() => {
-        const selectors = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="textbox"]';
-        const nodes = Array.from(document.querySelectorAll(selectors)).slice(0, 60);
-        const elements = [];
-        nodes.forEach((el, idx) => {
-          const rect = el.getBoundingClientRect();
-          if (rect.width === 0 && rect.height === 0) return;
-          const ref = 'wb_' + (idx + 1);
-          el.setAttribute('data-wb-ref', ref);
-          const role = el.getAttribute('role') || el.tagName.toLowerCase();
-          const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().slice(0, 80);
-          const isSecret = el.tagName === 'INPUT' && (el.getAttribute('type') || '').toLowerCase() === 'password';
-          elements.push({
-            ref,
-            role,
-            name,
-            value: !isSecret && 'value' in el ? String(el.value || '').slice(0, 60) : undefined,
-          });
-        });
-        const textExcerpt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1800);
-        return { elements, textExcerpt };
-      })();
-    `)) as { elements: AccessibilityElementRef[]; textExcerpt: string }
+    const domResult = (await wc.executeJavaScriptInIsolatedWorld(AI_ISOLATED_WORLD_ID, [
+      { code: buildSnapshotIsolatedScript() },
+    ])) as { elements: AccessibilityElementRef[]; textExcerpt: string }
 
     return {
       tabId,
@@ -77,17 +135,10 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
     if (!/^wb_\d+$/.test(ref)) {
       throw new Error('非法的元素引用 ID')
     }
-    const wc = this.requireWebContents(tabId)
-    const escaped = JSON.stringify(ref)
-    const ok = (await wc.executeJavaScript(`
-      (() => {
-        const el = document.querySelector('[data-wb-ref=' + ${escaped} + ']');
-        if (!el) return false;
-        el.scrollIntoView({ block: 'center', inline: 'center' });
-        el.click();
-        return true;
-      })();
-    `)) as boolean
+    const wc = this.requireHttpWebContents(tabId)
+    const ok = (await wc.executeJavaScriptInIsolatedWorld(AI_ISOLATED_WORLD_ID, [
+      { code: buildClickRefIsolatedScript(ref) },
+    ])) as boolean
     return ok ? `已点击元素 ${ref}` : `未找到元素 ${ref}（请先重新获取页面快照）`
   }
 
@@ -95,35 +146,24 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
     if (!/^wb_\d+$/.test(ref)) {
       throw new Error('非法的元素引用 ID')
     }
-    const wc = this.requireWebContents(tabId)
-    const escapedRef = JSON.stringify(ref)
-    const escapedText = JSON.stringify(text)
-    const ok = (await wc.executeJavaScript(`
-      (() => {
-        const el = document.querySelector('[data-wb-ref=' + ${escapedRef} + ']');
-        if (!el) return false;
-        el.focus();
-        if ('value' in el) {
-          el.value = ${escapedText};
-          el.dispatchEvent(new Event('input', { bubbles: true }));
-          el.dispatchEvent(new Event('change', { bubbles: true }));
-        } else {
-          el.textContent = ${escapedText};
-        }
-        if (${submit ? 'true' : 'false'} && el.form) {
-          el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
-        }
-        return true;
-      })();
-    `)) as boolean
-    return ok ? `已在 ${ref} 输入文本` : `未找到输入框 ${ref}`
+    const wc = this.requireHttpWebContents(tabId)
+    const outcome = (await wc.executeJavaScriptInIsolatedWorld(AI_ISOLATED_WORLD_ID, [
+      { code: buildTypeRefIsolatedScript(ref, text, submit) },
+    ])) as string
+    if (outcome === 'BLOCKED_PASSWORD') {
+      throw new Error('安全护栏拦截：禁止 AI 向密码框或敏感口令输入框输入文本，请由人工手动输入')
+    }
+    return outcome === 'OK' ? `已在 ${ref} 输入文本` : `未找到输入框 ${ref}`
   }
 
   async scroll(tabId: TabId, direction: 'up' | 'down', amount = 500): Promise<string> {
-    const wc = this.requireWebContents(tabId)
-    const delta = direction === 'up' ? -Math.abs(amount) : Math.abs(amount)
-    await wc.executeJavaScript(`window.scrollBy({ top: ${delta}, behavior: 'smooth' })`)
-    return `已向${direction === 'up' ? '上' : '下'}滚动 ${Math.abs(amount)}px`
+    const wc = this.requireHttpWebContents(tabId)
+    const safeAmount = Math.min(Math.max(Number(amount) || 500, 0), 10_000)
+    const delta = direction === 'up' ? -Math.abs(safeAmount) : Math.abs(safeAmount)
+    await wc.executeJavaScriptInIsolatedWorld(AI_ISOLATED_WORLD_ID, [
+      { code: `window.scrollBy({ top: ${delta}, behavior: 'smooth' })` },
+    ])
+    return `已向${direction === 'up' ? '上' : '下'}滚动 ${Math.abs(safeAmount)}px`
   }
 
   async navigate(tabId: TabId, url: string): Promise<string> {
@@ -136,6 +176,14 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
     const wc = this.windowManager.getTabWebContents(tabId)
     if (!wc || wc.isDestroyed()) {
       throw new Error(`标签页 ${tabId} 当前处于冻结/已释放状态或已关闭，请先激活后再执行页面自动化。`)
+    }
+    return wc
+  }
+
+  private requireHttpWebContents(tabId: TabId): WebContents {
+    const wc = this.requireWebContents(tabId)
+    if (!/^https?:\/\//i.test(wc.getURL())) {
+      throw new Error('安全护栏拦截：仅允许 AI / MCP 操作或读取 http/https 网页内容')
     }
     return wc
   }

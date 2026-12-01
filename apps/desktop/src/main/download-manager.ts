@@ -1,7 +1,85 @@
+import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import type { DownloadRecord, DownloadStatus, WorkspaceId } from '@wb/contracts'
+
+const BIDI_AND_CONTROL_RE = /[\u0000-\u001F\u007F\u200E\u200F\u202A-\u202E\u2066-\u2069]/g
+
+export const DANGEROUS_DOWNLOAD_EXTENSIONS = new Set([
+  '.app',
+  '.dmg',
+  '.pkg',
+  '.mpkg',
+  '.command',
+  '.sh',
+  '.zsh',
+  '.bash',
+  '.osa',
+  '.scpt',
+  '.applescript',
+  '.workflow',
+  '.action',
+  '.exe',
+  '.msi',
+  '.msp',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.scr',
+  '.pif',
+  '.vbs',
+  '.vbe',
+  '.js',
+  '.jse',
+  '.wsf',
+  '.wsh',
+  '.ps1',
+  '.hta',
+  '.lnk',
+  '.jar',
+  '.reg',
+  '.cpl',
+  '.dll',
+  '.so',
+  '.dylib',
+])
+
+export function isDangerousDownloadFile(filePathOrName: string): boolean {
+  const clean = filePathOrName.replace(BIDI_AND_CONTROL_RE, '').trim().toLowerCase()
+  const ext = extname(clean)
+  return Boolean(ext && DANGEROUS_DOWNLOAD_EXTENSIONS.has(ext))
+}
+
+export function sanitizeDownloadFilename(rawFileName: string): string {
+  const noBidi = rawFileName.replace(BIDI_AND_CONTROL_RE, '').trim()
+  const leaf = basename(noBidi.replace(/\\/g, '/'))
+  const sanitized = leaf.replace(/[\\/:*?"<>|]/g, '_').replace(BIDI_AND_CONTROL_RE, '')
+  return sanitized && sanitized !== '.' && sanitized !== '..' ? sanitized : 'download'
+}
+
+export function applyMacOsQuarantine(filePath: string): boolean {
+  if (process.platform !== 'darwin' || !filePath || !existsSync(filePath)) {
+    return false
+  }
+  const tsHex = Math.floor(Date.now() / 1000).toString(16).padStart(8, '0')
+  const val = `0083;${tsHex};Mulspace;${randomUUID().toUpperCase()}`
+  try {
+    execFileSync('/usr/bin/xattr', ['-w', 'com.apple.quarantine', val, filePath], {
+      stdio: 'ignore',
+    })
+    return true
+  } catch {
+    try {
+      execFileSync('xattr', ['-w', 'com.apple.quarantine', val, filePath], {
+        stdio: 'ignore',
+      })
+      return true
+    } catch {
+      return false
+    }
+  }
+}
 
 export interface DownloadItemLike {
   getFilename(): string
@@ -35,9 +113,7 @@ export function resolveUniqueDownloadPath(
   rawFileName: string,
   existsFn: (filePath: string) => boolean = existsSync,
 ): string {
-  const leaf = basename(rawFileName.trim().replace(/\\/g, '/'))
-  const sanitized = leaf.replace(/[\\/:*?"<>|]/g, '_')
-  const cleanName = sanitized && sanitized !== '.' && sanitized !== '..' ? sanitized : 'download'
+  const cleanName = sanitizeDownloadFilename(rawFileName)
   const candidate = join(dir, cleanName)
   if (!existsFn(candidate)) {
     return candidate
@@ -93,9 +169,11 @@ export class DownloadManager {
       speedBytesPerSec: 0,
       status: item.isPaused() ? 'paused' : 'progressing',
       canResume: item.canResume(),
+      isDangerous: isDangerousDownloadFile(savePath),
       startedAt: now,
       updatedAt: now,
     }
+    let quarantined = applyMacOsQuarantine(savePath)
 
     this.records.set(id, record)
     this.activeItems.set(id, item)
@@ -137,6 +215,10 @@ export class DownloadManager {
       if (item.getSavePath()) {
         rec.savePath = item.getSavePath()
         rec.fileName = basename(rec.savePath) || rec.fileName
+        rec.isDangerous = isDangerousDownloadFile(rec.savePath)
+      }
+      if (!quarantined && rec.savePath) {
+        quarantined = applyMacOsQuarantine(rec.savePath)
       }
 
       if (nextStatus !== prevStatus) {
@@ -160,6 +242,7 @@ export class DownloadManager {
       if (item.getSavePath()) {
         rec.savePath = item.getSavePath()
         rec.fileName = basename(rec.savePath) || rec.fileName
+        rec.isDangerous = isDangerousDownloadFile(rec.savePath)
       }
       if (state === 'completed') {
         rec.status = 'completed'
@@ -167,6 +250,7 @@ export class DownloadManager {
         if (rec.totalBytes === 0 && rec.receivedBytes > 0) {
           rec.totalBytes = rec.receivedBytes
         }
+        applyMacOsQuarantine(rec.savePath)
       } else if (state === 'cancelled') {
         rec.status = 'cancelled'
       } else {

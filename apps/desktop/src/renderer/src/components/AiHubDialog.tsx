@@ -59,9 +59,13 @@ export function AiHubDialog({
   const [batchPrompt, setBatchPrompt] = useState('检查当前页面内容并总结关键状态')
   const [copied, setCopied] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [liveMcpStatus, setLiveMcpStatus] = useState<McpHostStatus | null>(null)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      setLiveMcpStatus(null)
+      return
+    }
     setApiKey(activeProvider?.apiKey ?? '')
     setBaseUrl(activeProvider?.baseUrl ?? '')
     setModel(activeProvider?.model ?? '')
@@ -70,6 +74,11 @@ export function AiHubDialog({
     void window.browserApi.listMcpServers(activeWorkspace.id).then(setMcpServers)
     void window.browserApi.listBatchJobs().then(setBatchJobs)
   }, [open, activeWorkspace.id, activeProvider?.id])
+
+  useEffect(() => {
+    if (!open || tab !== 'mcp') return
+    void window.browserApi.getMcpHostStatus().then(setLiveMcpStatus).catch(() => undefined)
+  }, [open, tab, mcpHostStatus.running, mcpHostStatus.endpointUrl])
 
   const handleSaveProvider = async (): Promise<void> => {
     setBusy(true)
@@ -111,6 +120,19 @@ export function AiHubDialog({
             {item.label}
           </Button>
         ))}
+      </div>
+
+      <div
+        style={{
+          fontSize: 11,
+          padding: '8px 10px',
+          borderRadius: 'var(--wb-sys-radius-sm)',
+          backgroundColor: 'var(--wb-sys-color-surface-container)',
+          color: 'var(--wb-sys-color-on-surface-variant)',
+          lineHeight: 1.5,
+        }}
+      >
+        网络出口说明：云端 LLM 接口与外部 HTTP MCP 请求均跟随当前工作区「{activeWorkspace.name}」的代理出站（若该工作区代理处于阻断状态，对应请求也会被阻断）；若使用本地命令行 stdio 传输则不经浏览器代理。
       </div>
 
       {tab === 'llm' ? (
@@ -240,7 +262,9 @@ export function AiHubDialog({
         </div>
       ) : null}
 
-      {tab === 'mcp' ? (
+      {tab === 'mcp' ? (() => {
+        const displayMcp = liveMcpStatus ?? mcpHostStatus
+        return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
           <div
             style={{
@@ -255,8 +279,8 @@ export function AiHubDialog({
           >
             <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
               <strong style={{ fontSize: 12 }}>内置 Browser MCP Server（供 Cursor / Claude Code 调用）</strong>
-              <Badge tone={mcpHostStatus.running ? 'primary' : 'neutral'}>
-                {mcpHostStatus.running ? `监听中 ${mcpHostStatus.endpointUrl}` : '已关闭'}
+              <Badge tone={displayMcp.running ? 'primary' : 'neutral'}>
+                {displayMcp.running ? `监听中 ${displayMcp.endpointUrl}` : '已关闭'}
               </Badge>
             </div>
             <pre
@@ -270,13 +294,14 @@ export function AiHubDialog({
                 userSelect: 'text',
               }}
             >
-              {mcpHostStatus.clientSnippet}
+              {displayMcp.clientSnippet}
             </pre>
             <div style={{ display: 'flex', gap: 8 }}>
               <Button
                 variant="tonal"
                 onClick={async () => {
-                  await navigator.clipboard?.writeText(mcpHostStatus.clientSnippet)
+                  const latest = await window.browserApi.getMcpHostStatus().catch(() => displayMcp)
+                  await navigator.clipboard?.writeText(latest.clientSnippet)
                   setCopied(true)
                   setTimeout(() => setCopied(false), 1800)
                 }}
@@ -285,11 +310,14 @@ export function AiHubDialog({
               </Button>
               <Button
                 variant="outlined"
-                onClick={() =>
-                  void window.browserApi.updateMcpHostConfig({ enabled: !mcpHostStatus.config.enabled })
-                }
+                onClick={async () => {
+                  const nextStatus = await window.browserApi.updateMcpHostConfig({
+                    enabled: !displayMcp.config.enabled,
+                  })
+                  setLiveMcpStatus(nextStatus)
+                }}
               >
-                {mcpHostStatus.config.enabled ? '暂停 MCP Server' : '启用 MCP Server'}
+                {displayMcp.config.enabled ? '暂停 MCP Server' : '启用 MCP Server'}
               </Button>
             </div>
           </div>
@@ -343,7 +371,8 @@ export function AiHubDialog({
             </div>
           ))}
         </div>
-      ) : null}
+        )
+      })() : null}
 
       {tab === 'batch' ? (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>

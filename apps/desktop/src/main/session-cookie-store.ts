@@ -1,8 +1,15 @@
 import type { Cookie, CookiesSetDetails, Session } from 'electron'
 import type { WorkspaceId } from '@wb/contracts'
 import { createHash } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+
+export class SessionCookieVaultLockedError extends Error {
+  constructor(message = '会话 Cookie 库当前无法解密，已拒绝覆盖原数据') {
+    super(message)
+    this.name = 'SessionCookieVaultLockedError'
+  }
+}
 
 export interface VaultCipher {
   encrypt(plain: string): string
@@ -50,6 +57,7 @@ export function buildCookieSetDetails(cookie: StoredSessionCookie): CookiesSetDe
 
 export class SessionCookieStore {
   private readonly lastCapturedHashByWorkspace = new Map<WorkspaceId, string>()
+  private readonly lockedWorkspaces = new Set<WorkspaceId>()
 
   constructor(
     private readonly vaultDir: string,
@@ -61,8 +69,44 @@ export class SessionCookieStore {
     return join(this.vaultDir, `session-cookies-${safeId}.enc`)
   }
 
+  private async ensureExistingFileDecryptable(workspaceId: WorkspaceId, filePath: string): Promise<void> {
+    if (this.lockedWorkspaces.has(workspaceId)) {
+      throw new SessionCookieVaultLockedError()
+    }
+    if (this.lastCapturedHashByWorkspace.has(workspaceId)) {
+      return
+    }
+    let encrypted: string
+    try {
+      encrypted = await readFile(filePath, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOENT') return
+      this.lockedWorkspaces.add(workspaceId)
+      throw new SessionCookieVaultLockedError(
+        `读取会话 Cookie 库失败（${(err as Error)?.message ?? 'unknown'}），已拒绝覆盖原数据`,
+      )
+    }
+    if (!this.cipher) {
+      this.lockedWorkspaces.add(workspaceId)
+      throw new SessionCookieVaultLockedError('系统密钥链不可用，无法覆盖已有会话 Cookie 库')
+    }
+    try {
+      const plain = this.cipher.decrypt(encrypted)
+      JSON.parse(plain)
+    } catch (err) {
+      this.lockedWorkspaces.add(workspaceId)
+      throw new SessionCookieVaultLockedError(
+        `会话 Cookie 库解密或解析失败（${(err as Error)?.message ?? 'unknown'}），已拒绝覆盖原数据`,
+      )
+    }
+  }
+
   async captureFromSession(workspaceId: WorkspaceId, ses: Session): Promise<number> {
     if (!this.cipher) return 0
+
+    const filePath = this.getFilePath(workspaceId)
+    await this.ensureExistingFileDecryptable(workspaceId, filePath)
 
     const allCookies = await ses.cookies.get({})
     const sessionCookies: StoredSessionCookie[] = []
@@ -81,7 +125,6 @@ export class SessionCookieStore {
       })
     }
 
-    const filePath = this.getFilePath(workspaceId)
     if (sessionCookies.length === 0) {
       this.lastCapturedHashByWorkspace.delete(workspaceId)
       await rm(filePath, { force: true }).catch(() => undefined)
@@ -104,9 +147,21 @@ export class SessionCookieStore {
 
     await mkdir(this.vaultDir, { recursive: true, mode: 0o700 })
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-    await writeFile(tmpPath, encrypted, { encoding: 'utf8', mode: 0o600 })
-    await chmod(tmpPath, 0o600).catch(() => undefined)
-    await rename(tmpPath, filePath)
+    const fh = await open(tmpPath, 'w', 0o600)
+    try {
+      await fh.writeFile(encrypted, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close().catch(() => undefined)
+    }
+    try {
+      await chmod(tmpPath, 0o600).catch(() => undefined)
+      await rename(tmpPath, filePath)
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => undefined)
+      throw err
+    }
+    this.lockedWorkspaces.delete(workspaceId)
     this.lastCapturedHashByWorkspace.set(workspaceId, contentHash)
     return sessionCookies.length
   }
@@ -115,14 +170,32 @@ export class SessionCookieStore {
     if (!this.cipher) return 0
 
     const filePath = this.getFilePath(workspaceId)
+    let encrypted: string
+    try {
+      encrypted = await readFile(filePath, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOENT') {
+        this.lockedWorkspaces.delete(workspaceId)
+        return 0
+      }
+      this.lockedWorkspaces.add(workspaceId)
+      throw new SessionCookieVaultLockedError(
+        `读取会话 Cookie 库失败（${(err as Error)?.message ?? 'unknown'}）`,
+      )
+    }
+
     let parsed: Partial<PersistedSessionCookieFile>
     try {
-      const encrypted = await readFile(filePath, 'utf8')
       const plain = this.cipher.decrypt(encrypted)
       parsed = JSON.parse(plain) as Partial<PersistedSessionCookieFile>
-    } catch {
-      return 0
+    } catch (err) {
+      this.lockedWorkspaces.add(workspaceId)
+      throw new SessionCookieVaultLockedError(
+        `会话 Cookie 库解密或解析失败（${(err as Error)?.message ?? 'unknown'}）`,
+      )
     }
+    this.lockedWorkspaces.delete(workspaceId)
 
     if (
       parsed.schemaVersion !== 1 ||
@@ -162,6 +235,7 @@ export class SessionCookieStore {
 
   async clearWorkspace(workspaceId: WorkspaceId): Promise<void> {
     this.lastCapturedHashByWorkspace.delete(workspaceId)
+    this.lockedWorkspaces.delete(workspaceId)
     await rm(this.getFilePath(workspaceId), { force: true }).catch(() => undefined)
   }
 }

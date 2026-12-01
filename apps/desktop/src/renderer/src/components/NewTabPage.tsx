@@ -43,6 +43,7 @@ import {
 } from 'lucide-react'
 import { MultabCategoryIcon, multabCategoryPickerIcons } from './MultabCategoryIcon.js'
 import { WorkspaceGlyph } from './WorkspaceGlyph.js'
+import { useWorkspaceIconUrl } from '../hooks/useWorkspaceIconUrl.js'
 import {
   getWallpaperRotationPool,
   pickNextWallpaperId,
@@ -108,6 +109,7 @@ function getMonogram(title: string, url: string): string {
 }
 
 interface MultabEntryProps {
+  workspaceId: string
   item: MultabItem
   viewMode: MultabViewMode
   isDragging: boolean
@@ -121,6 +123,7 @@ interface MultabEntryProps {
 }
 
 function MultabEntry({
+  workspaceId,
   item,
   viewMode,
   isDragging,
@@ -135,14 +138,15 @@ function MultabEntry({
   const [iconLoaded, setIconLoaded] = useState(false)
   const [iconFailed, setIconFailed] = useState(false)
   const [iconFullBleed, setIconFullBleed] = useState(false)
+  const resolvedIconUrl = useWorkspaceIconUrl(workspaceId, item.iconUrl)
   useEffect(() => {
     setIconLoaded(false)
     setIconFailed(false)
     setIconFullBleed(false)
-  }, [item.iconUrl])
+  }, [resolvedIconUrl])
 
   const host = getDisplayHost(item.url)
-  const canTryFavicon = Boolean(item.iconUrl && !iconFailed)
+  const canTryFavicon = Boolean(resolvedIconUrl && !iconFailed)
   const showFavicon = canTryFavicon && iconLoaded
 
   const commonProps = {
@@ -227,9 +231,9 @@ function MultabEntry({
           {!showFavicon ? (
             <span className="wb-multab__tile-mono">{getMonogram(item.title, item.url)}</span>
           ) : null}
-          {canTryFavicon ? (
+          {canTryFavicon && resolvedIconUrl ? (
             <img
-              src={item.iconUrl}
+              src={resolvedIconUrl}
               alt=""
               draggable={false}
               onDragStart={(e) => e.preventDefault()}
@@ -237,7 +241,7 @@ function MultabEntry({
               onLoad={(e) => {
                 const { naturalWidth, naturalHeight } = e.currentTarget
                 if (naturalWidth > 1) {
-                  const isSvg = /\.svg(?:[?#]|$)/i.test(item.iconUrl ?? '')
+                  const isSvg = resolvedIconUrl.startsWith('data:image/svg+xml')
                   const isSquareHiRes =
                     !isSvg &&
                     naturalWidth >= 64 &&
@@ -271,9 +275,9 @@ function MultabEntry({
         style={!showFavicon ? { backgroundColor: item.iconBg || '#1F5AE0' } : undefined}
       >
         {!showFavicon ? <span>{getMonogram(item.title, item.url)}</span> : null}
-        {canTryFavicon ? (
+        {canTryFavicon && resolvedIconUrl ? (
           <img
-            src={item.iconUrl}
+            src={resolvedIconUrl}
             alt=""
             draggable={false}
             onDragStart={(e) => e.preventDefault()}
@@ -281,7 +285,7 @@ function MultabEntry({
             onLoad={(e) => {
               const { naturalWidth, naturalHeight } = e.currentTarget
               if (naturalWidth > 1) {
-                const isSvg = /\.svg(?:[?#]|$)/i.test(item.iconUrl ?? '')
+                const isSvg = resolvedIconUrl.startsWith('data:image/svg+xml')
                 const isSquareHiRes =
                   !isSvg &&
                   naturalWidth >= 64 &&
@@ -306,14 +310,15 @@ function MultabEntry({
   )
 }
 
-function RecentItemBadge({ item }: { item: MultabItem }) {
+function RecentItemBadge({ item, workspaceId }: { item: MultabItem; workspaceId: string }) {
   const [loaded, setLoaded] = useState(false)
   const [failed, setFailed] = useState(false)
+  const resolvedIconUrl = useWorkspaceIconUrl(workspaceId, item.iconUrl)
   useEffect(() => {
     setLoaded(false)
     setFailed(false)
-  }, [item.iconUrl])
-  const canTryFavicon = Boolean(item.iconUrl && !failed)
+  }, [resolvedIconUrl])
+  const canTryFavicon = Boolean(resolvedIconUrl && !failed)
   const showFavicon = canTryFavicon && loaded
   return (
     <span
@@ -321,9 +326,9 @@ function RecentItemBadge({ item }: { item: MultabItem }) {
       style={!showFavicon ? { backgroundColor: item.iconBg || '#1F5AE0' } : undefined}
     >
       {!showFavicon ? <span>{getMonogram(item.title, item.url)}</span> : null}
-      {canTryFavicon ? (
+      {canTryFavicon && resolvedIconUrl ? (
         <img
-          src={item.iconUrl}
+          src={resolvedIconUrl}
           alt=""
           style={showFavicon ? undefined : { position: 'absolute', opacity: 0, pointerEvents: 'none' }}
           onLoad={(e) => {
@@ -441,9 +446,10 @@ export const NewTabPage = memo(function NewTabPage({
   const viewMode: MultabViewMode = multabState.viewMode ?? 'icons'
   const widgetsHidden = Boolean(multabState.widgetsHidden)
   const wallpaperEnabled = multabState.wallpaperEnabled ?? true
+  const bingWallpaperEnabled = Boolean(multabState.bingWallpaperEnabled)
   const activeWallpaper = useMemo(
-    () => resolveActiveWallpaper(multabState.wallpaperId, wallpaperGallery),
-    [multabState.wallpaperId, wallpaperGallery],
+    () => resolveActiveWallpaper(multabState.wallpaperId, wallpaperGallery, bingWallpaperEnabled),
+    [multabState.wallpaperId, wallpaperGallery, bingWallpaperEnabled],
   )
   const autoRotatedOnMountRef = useRef(false)
 
@@ -451,7 +457,7 @@ export const NewTabPage = memo(function NewTabPage({
     const mode = multabState.wallpaperAutoRotate ?? 'daily'
     if (!wallpaperEnabled || mode === 'off') return
     if (mode === 'newtab' && autoRotatedOnMountRef.current) return
-    const pool = getWallpaperRotationPool(wallpaperGallery)
+    const pool = getWallpaperRotationPool(wallpaperGallery, bingWallpaperEnabled)
     if (pool.length <= 1) return
     if (!shouldRotateWallpaper(mode, multabState.wallpaperLastRotatedAt)) return
 
@@ -465,6 +471,7 @@ export const NewTabPage = memo(function NewTabPage({
     }
   }, [
     wallpaperEnabled,
+    bingWallpaperEnabled,
     multabState.wallpaperAutoRotate,
     multabState.wallpaperLastRotatedAt,
     multabState.wallpaperId,
@@ -1188,7 +1195,7 @@ export const NewTabPage = memo(function NewTabPage({
                           }
                         }}
                       >
-                        <RecentItemBadge item={item} />
+                        <RecentItemBadge item={item} workspaceId={workspace.id} />
                         <span className="wb-multab__search-item-title">{item.title}</span>
                         <span className="wb-multab__search-item-host">{getDisplayHost(item.url)}</span>
                         {catName ? <span className="wb-multab__search-item-cat">{catName}</span> : null}
@@ -1270,7 +1277,7 @@ export const NewTabPage = memo(function NewTabPage({
                           className="wb-multab__recent-row"
                           onClick={() => onNavigate(item.url)}
                         >
-                          <RecentItemBadge item={item} />
+                          <RecentItemBadge item={item} workspaceId={workspace.id} />
                           <span className="wb-multab__recent-title">{item.title}</span>
                           <span className="wb-multab__recent-host">{getDisplayHost(item.url)}</span>
                         </button>
@@ -1385,6 +1392,7 @@ export const NewTabPage = memo(function NewTabPage({
                 {visibleItems.map((item) => (
                   <MultabEntry
                     key={item.id}
+                    workspaceId={workspace.id}
                     item={item}
                     viewMode={viewMode}
                     isDragging={draggingId === item.id}
@@ -1591,7 +1599,7 @@ export const NewTabPage = memo(function NewTabPage({
                     className="wb-multab__library-row"
                     onClick={() => onNavigate(item.url)}
                   >
-                    <RecentItemBadge item={item} />
+                    <RecentItemBadge item={item} workspaceId={workspace.id} />
                     <div className="wb-multab__library-meta">
                       <div>{item.title}</div>
                       <span>

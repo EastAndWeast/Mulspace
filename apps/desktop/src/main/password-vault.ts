@@ -5,9 +5,16 @@ import type {
   WorkspaceId,
 } from '@wb/contracts'
 import { randomUUID } from 'node:crypto'
-import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { VaultCipher } from './session-cookie-store.js'
+
+export class PasswordVaultLockedError extends Error {
+  constructor(message = '密码库文件存在但当前无法解密（系统密钥链可能被锁定），已拒绝覆盖原凭据') {
+    super(message)
+    this.name = 'PasswordVaultLockedError'
+  }
+}
 
 interface StoredPasswordEntry extends PasswordEntrySummary {
   password: string
@@ -91,49 +98,65 @@ export class PasswordVault {
     const cached = this.cache.get(workspaceId)
     if (cached) return cached
 
-    if (!this.cipher) {
-      return this.createEmpty(workspaceId)
-    }
-
     const filePath = this.getFilePath(workspaceId)
+    let encrypted: string
     try {
-      const encrypted = await readFile(filePath, 'utf8')
-      const plain = this.cipher.decrypt(encrypted)
-      const parsed = JSON.parse(plain) as Partial<WorkspaceVaultData>
-      if (
-        parsed.schemaVersion === 1 &&
-        parsed.workspaceId === workspaceId &&
-        Array.isArray(parsed.entries)
-      ) {
-        const loaded: WorkspaceVaultData = {
-          schemaVersion: 1,
-          workspaceId,
-          entries: parsed.entries.filter(
-            (e): e is StoredPasswordEntry =>
-              Boolean(
-                e &&
-                  e.workspaceId === workspaceId &&
-                  typeof e.id === 'string' &&
-                  typeof e.origin === 'string' &&
-                  typeof e.host === 'string' &&
-                  typeof e.username === 'string' &&
-                  typeof e.password === 'string',
-              ),
-          ),
-          neverSaveOrigins: Array.isArray(parsed.neverSaveOrigins)
-            ? parsed.neverSaveOrigins.filter((o): o is string => typeof o === 'string')
-            : [],
-        }
-        this.cache.set(workspaceId, loaded)
-        return loaded
+      encrypted = await readFile(filePath, 'utf8')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code
+      if (code === 'ENOENT') {
+        const empty = this.createEmpty(workspaceId)
+        this.cache.set(workspaceId, empty)
+        return empty
       }
-    } catch {
-      // Missing or undecryptable file -> start with empty workspace vault
+      throw new PasswordVaultLockedError(
+        `读取工作区密码库失败（${(err as Error)?.message ?? 'unknown'}），已拒绝覆盖原凭据`,
+      )
     }
 
-    const empty = this.createEmpty(workspaceId)
-    this.cache.set(workspaceId, empty)
-    return empty
+    if (!this.cipher) {
+      throw new PasswordVaultLockedError('系统密钥链加密不可用，无法解密已有密码库文件')
+    }
+
+    let parsed: Partial<WorkspaceVaultData>
+    try {
+      const plain = this.cipher.decrypt(encrypted)
+      parsed = JSON.parse(plain) as Partial<WorkspaceVaultData>
+    } catch (err) {
+      throw new PasswordVaultLockedError(
+        `密码库解密或解析失败（${(err as Error)?.message ?? 'unknown'}），已拒绝覆盖原凭据`,
+      )
+    }
+
+    if (
+      parsed.schemaVersion !== 1 ||
+      parsed.workspaceId !== workspaceId ||
+      !Array.isArray(parsed.entries)
+    ) {
+      throw new PasswordVaultLockedError('密码库数据结构无效，已拒绝覆盖原凭据')
+    }
+
+    const loaded: WorkspaceVaultData = {
+      schemaVersion: 1,
+      workspaceId,
+      entries: parsed.entries.filter(
+        (e): e is StoredPasswordEntry =>
+          Boolean(
+            e &&
+              e.workspaceId === workspaceId &&
+              typeof e.id === 'string' &&
+              typeof e.origin === 'string' &&
+              typeof e.host === 'string' &&
+              typeof e.username === 'string' &&
+              typeof e.password === 'string',
+          ),
+      ),
+      neverSaveOrigins: Array.isArray(parsed.neverSaveOrigins)
+        ? parsed.neverSaveOrigins.filter((o): o is string => typeof o === 'string')
+        : [],
+    }
+    this.cache.set(workspaceId, loaded)
+    return loaded
   }
 
   private async persistWorkspace(workspaceId: WorkspaceId, data: WorkspaceVaultData): Promise<void> {
@@ -145,26 +168,54 @@ export class PasswordVault {
 
     await mkdir(this.vaultDir, { recursive: true, mode: 0o700 })
     const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-    await writeFile(tmpPath, encrypted, { encoding: 'utf8', mode: 0o600 })
-    await chmod(tmpPath, 0o600).catch(() => undefined)
-    await rename(tmpPath, filePath)
+    const fh = await open(tmpPath, 'w', 0o600)
+    try {
+      await fh.writeFile(encrypted, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close().catch(() => undefined)
+    }
+    try {
+      await chmod(tmpPath, 0o600).catch(() => undefined)
+      await rename(tmpPath, filePath)
+    } catch (err) {
+      await rm(tmpPath, { force: true }).catch(() => undefined)
+      throw err
+    }
     this.cache.set(workspaceId, data)
   }
 
   async listStatus(workspaceId: WorkspaceId): Promise<PasswordVaultStatus> {
-    const data = await this.loadWorkspace(workspaceId)
-    return {
-      available: this.isAvailable(),
-      entries: sortByRecency(data.entries).map(toSummary),
-      neverSaveOrigins: [...data.neverSaveOrigins],
+    try {
+      const data = await this.loadWorkspace(workspaceId)
+      return {
+        available: this.isAvailable(),
+        entries: sortByRecency(data.entries).map(toSummary),
+        neverSaveOrigins: [...data.neverSaveOrigins],
+      }
+    } catch (err) {
+      if (err instanceof PasswordVaultLockedError) {
+        return {
+          available: false,
+          error: err.message,
+          entries: [],
+          neverSaveOrigins: [],
+        }
+      }
+      throw err
     }
   }
 
   async listForOrigin(workspaceId: WorkspaceId, rawUrl: string): Promise<PasswordEntrySummary[]> {
     const norm = normalizeCredentialOrigin(rawUrl)
     if (!norm) return []
-    const data = await this.loadWorkspace(workspaceId)
-    return sortByRecency(data.entries.filter((e) => e.origin === norm.origin)).map(toSummary)
+    try {
+      const data = await this.loadWorkspace(workspaceId)
+      return sortByRecency(data.entries.filter((e) => e.origin === norm.origin)).map(toSummary)
+    } catch (err) {
+      if (err instanceof PasswordVaultLockedError) return []
+      throw err
+    }
   }
 
   async evaluateCandidate(
@@ -179,7 +230,13 @@ export class PasswordVault {
     const norm = normalizeCredentialOrigin(rawUrl)
     if (!norm) return 'ignored'
 
-    const data = await this.loadWorkspace(workspaceId)
+    let data: WorkspaceVaultData
+    try {
+      data = await this.loadWorkspace(workspaceId)
+    } catch (err) {
+      if (err instanceof PasswordVaultLockedError) return 'ignored'
+      throw err
+    }
     if (data.neverSaveOrigins.includes(norm.origin)) {
       return 'ignored'
     }
@@ -307,7 +364,13 @@ export class PasswordVault {
 
   async touchLastUsed(workspaceId: WorkspaceId, entryId: string): Promise<void> {
     if (!this.cipher) return
-    const data = await this.loadWorkspace(workspaceId)
+    let data: WorkspaceVaultData
+    try {
+      data = await this.loadWorkspace(workspaceId)
+    } catch (err) {
+      if (err instanceof PasswordVaultLockedError) return
+      throw err
+    }
     const found = data.entries.find((e) => e.id === entryId && e.workspaceId === workspaceId)
     if (!found) return
     found.lastUsedAt = Date.now()

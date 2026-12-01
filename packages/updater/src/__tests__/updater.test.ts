@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,9 +8,16 @@ import {
   isAllowedUpdateDownloadUrl,
   isNewerVersion,
   matchReleaseAsset,
+  normalizeSha512Hex,
+  parseSha512Manifest,
   sanitizeUpdateAssetName,
+  SHA512_MANIFEST_ASSET_NAME,
   UpdateService,
 } from '../index.js'
+
+function sha512Hex(bytes: Uint8Array | string): string {
+  return createHash('sha512').update(bytes).digest('hex')
+}
 
 describe('updater', () => {
   it('compares semantic versions accurately', () => {
@@ -104,21 +112,23 @@ describe('updater', () => {
     await kernel.stop()
   })
 
-  it('silently downloads across validated redirects and reuses cached installer', async () => {
+  it('silently downloads across validated redirects and reuses verified cached installer', async () => {
     const downloadDir = await mkdtemp(join(tmpdir(), 'wb-update-dl-'))
     try {
       const payloadBytes = new Uint8Array([80, 75, 3, 4, 1, 2, 3, 4, 5, 6])
+      const payloadHash = sha512Hex(payloadBytes)
       let downloadCalls = 0
       const observedStatuses: string[] = []
+
+      const assetUrl =
+        'https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.5/Mulspace-1.0.5-mac-arm64.zip'
+      const manifestUrl = `https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.5/${SHA512_MANIFEST_ASSET_NAME}`
+      const cdnUrl = 'https://objects.githubusercontent.com/github-production-release-asset/test.zip'
 
       const kernel = new BrowserKernel()
       kernel.events.on('update:state-changed', ({ state }) => {
         observedStatuses.push(state.status)
       })
-
-      const assetUrl =
-        'https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.5/Mulspace-1.0.5-mac-arm64.zip'
-      const cdnUrl = 'https://objects.githubusercontent.com/github-production-release-asset/test.zip'
 
       const service = new UpdateService({
         currentVersion: '1.0.4',
@@ -141,10 +151,18 @@ describe('updater', () => {
                     browser_download_url: assetUrl,
                     size: payloadBytes.byteLength,
                   },
+                  {
+                    name: SHA512_MANIFEST_ASSET_NAME,
+                    browser_download_url: manifestUrl,
+                    size: 200,
+                  },
                 ],
               }),
               { status: 200 },
             )
+          }
+          if (url === manifestUrl) {
+            return new Response(`${payloadHash}  Mulspace-1.0.5-mac-arm64.zip\n`, { status: 200 })
           }
           if (url === assetUrl) {
             return new Response(null, {
@@ -168,11 +186,13 @@ describe('updater', () => {
 
       const checked = await service.checkForUpdates()
       expect(checked.status).toBe('available')
+      expect(checked.matchedAsset?.sha512).toBe(payloadHash)
 
       const downloaded = await service.downloadUpdate()
       expect(downloaded.status).toBe('downloaded')
       expect(downloaded.downloadProgress).toBe(100)
       expect(downloaded.downloadedVersion).toBe('1.0.5')
+      expect(downloaded.downloadedSha512).toBe(payloadHash)
       expect(downloaded.downloadedFilePath).toBe(join(downloadDir, 'Mulspace-1.0.5-mac-arm64.zip'))
       expect(downloadCalls).toBe(1)
       expect(observedStatuses).toContain('downloading')
@@ -180,9 +200,10 @@ describe('updater', () => {
       const written = await readFile(downloaded.downloadedFilePath!)
       expect(new Uint8Array(written)).toEqual(payloadBytes)
 
-      // Subsequent update check should reuse cached file instead of downloading again
+      // Subsequent update check should reuse verified cached file instead of downloading again
       const rechecked = await service.checkForUpdates()
       expect(rechecked.status).toBe('downloaded')
+      expect(rechecked.downloadedSha512).toBe(payloadHash)
       expect(rechecked.downloadedFilePath).toBe(downloaded.downloadedFilePath)
       expect(downloadCalls).toBe(1)
 
@@ -197,6 +218,8 @@ describe('updater', () => {
     try {
       await writeFile(join(downloadDir, 'stale-old-file.exe'), 'old')
 
+      const expectedHash = sha512Hex(new Uint8Array(100).fill(7))
+      const manifestUrl = `https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.5/${SHA512_MANIFEST_ASSET_NAME}`
       let redirectTarget = 'https://evil.example.com/payload.exe'
       let serveSizeMismatch = false
 
@@ -220,10 +243,18 @@ describe('updater', () => {
                       'https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.5/Mulspace-1.0.5-win-x64.exe',
                     size: 100,
                   },
+                  {
+                    name: SHA512_MANIFEST_ASSET_NAME,
+                    browser_download_url: manifestUrl,
+                    size: 200,
+                  },
                 ],
               }),
               { status: 200 },
             )
+          }
+          if (url === manifestUrl) {
+            return new Response(`${expectedHash}  Mulspace-1.0.5-win-x64.exe\n`, { status: 200 })
           }
           if (url.includes('github.com/EastAndWeast/Mulspace/releases/download')) {
             if (serveSizeMismatch) {
@@ -266,6 +297,88 @@ describe('updater', () => {
       expect(storeState.status).toBe('up-to-date')
     } finally {
       await rm(downloadDir, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects same-size tampered downloads, forged cached installers, and missing SHA-512 manifests', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-update-sha-'))
+    try {
+      const legitBytes = Buffer.alloc(64, 0x41)
+      const tamperedSameSizeBytes = Buffer.alloc(64, 0x42)
+      const legitHash = sha512Hex(legitBytes)
+      const manifestUrl = `https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.9/${SHA512_MANIFEST_ASSET_NAME}`
+      const assetUrl =
+        'https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.9/Mulspace-1.0.9-mac-arm64.zip'
+
+      // Plant a forged file with exact matching filename and size
+      const cachedPath = join(dir, 'Mulspace-1.0.9-mac-arm64.zip')
+      await writeFile(cachedPath, tamperedSameSizeBytes)
+
+      let includeManifest = true
+      const service = new UpdateService({
+        currentVersion: '1.0.8',
+        disableScheduler: true,
+        downloadDir: dir,
+        getAutoDownloadEnabled: () => false,
+        platform: 'darwin',
+        arch: 'arm64',
+        fetchFn: (async (input: string | URL) => {
+          const url = String(input)
+          if (url.startsWith('https://api.github.com/')) {
+            return new Response(
+              JSON.stringify({
+                tag_name: 'v1.0.9',
+                assets: [
+                  { name: 'Mulspace-1.0.9-mac-arm64.zip', browser_download_url: assetUrl, size: 64 },
+                  ...(includeManifest
+                    ? [{ name: SHA512_MANIFEST_ASSET_NAME, browser_download_url: manifestUrl, size: 200 }]
+                    : []),
+                ],
+              }),
+              { status: 200 },
+            )
+          }
+          if (url === manifestUrl) {
+            return new Response(`${legitHash} *Mulspace-1.0.9-mac-arm64.zip\n`, { status: 200 })
+          }
+          if (url === assetUrl) {
+            return new Response(tamperedSameSizeBytes, {
+              status: 200,
+              headers: { 'content-length': '64' },
+            })
+          }
+          throw new Error(`Unexpected URL: ${url}`)
+        }) as typeof fetch,
+      })
+
+      // Forged cache file must be rejected & deleted during checkForUpdates
+      const checked = await service.checkForUpdates()
+      expect(checked.status).toBe('available')
+      expect(checked.downloadedFilePath).toBeNull()
+      expect(await readdir(dir)).toEqual([])
+
+      // Downloading a tampered same-size payload must fail SHA-512 check and clean up
+      const tamperedDownload = await service.downloadUpdate()
+      expect(tamperedDownload.status).toBe('error')
+      expect(tamperedDownload.error).toContain('SHA-512')
+      expect(await readdir(dir)).toEqual([])
+
+      // Missing SHA512SUMS.txt must refuse silent download and ignore on-disk file
+      includeManifest = false
+      await writeFile(cachedPath, legitBytes)
+      const noManifestCheck = await service.checkForUpdates()
+      expect(noManifestCheck.status).toBe('available')
+      const noManifestDownload = await service.downloadUpdate()
+      expect(noManifestDownload.status).toBe('error')
+      expect(noManifestDownload.error).toContain('SHA-512')
+
+      // Helper sanity checks
+      expect(normalizeSha512Hex(legitHash.toUpperCase())).toBe(legitHash)
+      expect(normalizeSha512Hex('not-a-hash')).toBeNull()
+      const parsed = parseSha512Manifest(`# comment\n${legitHash}  ../Mulspace-1.0.9-mac-arm64.zip\nbadline\n`)
+      expect(parsed.get('Mulspace-1.0.9-mac-arm64.zip')).toBe(legitHash)
+    } finally {
+      await rm(dir, { recursive: true, force: true })
     }
   })
 })

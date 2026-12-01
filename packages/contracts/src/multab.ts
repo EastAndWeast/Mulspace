@@ -56,6 +56,7 @@ export interface MultabState {
   viewMode?: MultabViewMode
   widgetsHidden?: boolean
   wallpaperEnabled?: boolean
+  bingWallpaperEnabled?: boolean
   wallpaperId?: string
   wallpaperAutoRotate?: MultabWallpaperAutoRotate
   wallpaperLastRotatedAt?: number
@@ -92,6 +93,7 @@ export interface MultabPrefsPatch {
   viewMode?: MultabViewMode
   widgetsHidden?: boolean
   wallpaperEnabled?: boolean
+  bingWallpaperEnabled?: boolean
   wallpaperId?: string
   wallpaperAutoRotate?: MultabWallpaperAutoRotate
   wallpaperLastRotatedAt?: number
@@ -108,6 +110,8 @@ export interface MultabSiteMetadata {
 
 export interface MultabSyncPushResult {
   code: string
+  slotId: string
+  pairingToken: string
   expiresAt: number
   categoryCount: number
   itemCount: number
