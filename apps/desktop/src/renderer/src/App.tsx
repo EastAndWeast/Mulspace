@@ -145,6 +145,8 @@ interface TabDragVisualState {
 
 interface WorkspaceDragSession {
   workspaceId: string
+  pointerId: number
+  captureEl: HTMLDivElement
   initialIndex: number
   currentIndex: number
   pointerStartX: number
@@ -249,6 +251,7 @@ export function App() {
   const wsDragCleanupRef = useRef<(() => void) | null>(null)
   const wsLongPressTimerRef = useRef<number | null>(null)
   const wsSuppressClickRef = useRef(false)
+  const wsSuppressClickTimerRef = useRef<number | null>(null)
   const renderEpochRef = useRef(0)
   const toastTimerRef = useRef<number | null>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
@@ -607,6 +610,7 @@ export function App() {
     dragCleanupRef.current?.()
     wsDragCleanupRef.current?.()
     if (wsLongPressTimerRef.current) window.clearTimeout(wsLongPressTimerRef.current)
+    if (wsSuppressClickTimerRef.current) window.clearTimeout(wsSuppressClickTimerRef.current)
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
     if (recordTimerRef.current) window.clearInterval(recordTimerRef.current)
     recordStreamRef.current?.getTracks().forEach((t) => t.stop())
@@ -787,7 +791,7 @@ export function App() {
   }, [snapshot?.workspaces, wsDragState])
 
   const startWorkspacePointerDown = (
-    e: React.PointerEvent<HTMLButtonElement>,
+    e: React.PointerEvent<HTMLDivElement>,
     ws: Workspace,
   ): void => {
     if (e.button !== 0 || !snapshot || snapshot.workspaces.length < 2) return
@@ -800,6 +804,11 @@ export function App() {
       window.clearTimeout(wsLongPressTimerRef.current)
       wsLongPressTimerRef.current = null
     }
+    if (wsSuppressClickTimerRef.current) {
+      window.clearTimeout(wsSuppressClickTimerRef.current)
+      wsSuppressClickTimerRef.current = null
+    }
+    wsSuppressClickRef.current = false
 
     const orderedIds = snapshot.workspaces.map((w) => w.id)
     const initialIndex = orderedIds.indexOf(ws.id)
@@ -814,8 +823,17 @@ export function App() {
       : railEl.getBoundingClientRect().bottom
     const gap = Number.parseFloat(getComputedStyle(railEl).rowGap || '10') || 10
 
+    const pointerId = e.pointerId
+    try {
+      itemWrap.setPointerCapture(pointerId)
+    } catch {
+      // Synthetic or already-ended pointer events may reject pointer capture
+    }
+
     const session: WorkspaceDragSession = {
       workspaceId: ws.id,
+      pointerId,
+      captureEl: itemWrap,
       initialIndex,
       currentIndex: initialIndex,
       pointerStartX: e.clientX,
@@ -833,7 +851,7 @@ export function App() {
 
     const activateDrag = (): void => {
       const current = wsDragSessionRef.current
-      if (!current) return
+      if (!current || current.active) return
       current.active = true
       wsSuppressClickRef.current = true
       setWsDragState({
@@ -846,23 +864,26 @@ export function App() {
     wsLongPressTimerRef.current = window.setTimeout(() => {
       wsLongPressTimerRef.current = null
       activateDrag()
-    }, 220)
+    }, 260)
 
     const handlePointerMove = (moveEvent: PointerEvent): void => {
       const current = wsDragSessionRef.current
-      if (!current) return
+      if (!current || moveEvent.pointerId !== current.pointerId) return
 
       if (!current.active) {
         if (
           Math.hypot(
             moveEvent.clientX - current.pointerStartX,
             moveEvent.clientY - current.pointerStartY,
-          ) > 8
+          ) < 5
         ) {
-          cleanup()
-          wsDragSessionRef.current = null
+          return
         }
-        return
+        if (wsLongPressTimerRef.current) {
+          window.clearTimeout(wsLongPressTimerRef.current)
+          wsLongPressTimerRef.current = null
+        }
+        activateDrag()
       }
 
       if (renderEpochRef.current >= current.minEpoch) {
@@ -918,15 +939,27 @@ export function App() {
       })
     }
 
-    const finishDrag = (): void => {
-      cleanup()
+    const finishDrag = (endEvent?: PointerEvent | Event): void => {
       const current = wsDragSessionRef.current
+      if (
+        current &&
+        endEvent &&
+        'pointerId' in endEvent &&
+        endEvent.pointerId !== current.pointerId
+      ) {
+        return
+      }
+      cleanup()
       wsDragSessionRef.current = null
       if (!current || !current.active) {
         setWsDragState(null)
         return
       }
-      window.setTimeout(() => {
+      if (wsSuppressClickTimerRef.current) {
+        window.clearTimeout(wsSuppressClickTimerRef.current)
+      }
+      wsSuppressClickTimerRef.current = window.setTimeout(() => {
+        wsSuppressClickTimerRef.current = null
         wsSuppressClickRef.current = false
       }, 80)
 
@@ -939,15 +972,27 @@ export function App() {
         offsetY: 0,
         orderedIds: [...current.orderedIds],
       })
-      void window.browserApi.reorderWorkspaces(current.orderedIds).finally(() => {
-        setWsDragState(null)
-      })
+      void window.browserApi
+        .reorderWorkspaces(current.orderedIds)
+        .then((nextWorkspaces) => {
+          setSnapshot((prev) => (prev ? { ...prev, workspaces: nextWorkspaces } : prev))
+        })
+        .finally(() => {
+          setWsDragState(null)
+        })
     }
 
     const cleanup = (): void => {
       if (wsLongPressTimerRef.current) {
         window.clearTimeout(wsLongPressTimerRef.current)
         wsLongPressTimerRef.current = null
+      }
+      try {
+        if (itemWrap.hasPointerCapture(pointerId)) {
+          itemWrap.releasePointerCapture(pointerId)
+        }
+      } catch {
+        // Ignore if pointer capture already released
       }
       window.removeEventListener('pointermove', handlePointerMove)
       window.removeEventListener('pointerup', finishDrag)
@@ -1243,6 +1288,7 @@ export function App() {
                     if (node) wsElementsRef.current.set(ws.id, node)
                     else wsElementsRef.current.delete(ws.id)
                   }}
+                  title={`${ws.name}（${tabCount} 个标签）· 按住拖动排序 · 右键编辑`}
                   className={`wb-rail__item-wrap ${isActive ? 'wb-rail__item-wrap--active' : ''} ${
                     isWsDragging ? 'wb-rail__item-wrap--dragging' : ''
                   }`}
@@ -1254,25 +1300,26 @@ export function App() {
                         } as CSSProperties)
                       : ({ '--ws-accent': ws.seedColor } as CSSProperties)
                   }
+                  onPointerDown={(e) => startWorkspacePointerDown(e, ws)}
+                  onDragStart={(e) => e.preventDefault()}
+                  onClick={() => {
+                    if (wsSuppressClickRef.current) return
+                    if (!isActive) {
+                      void window.browserApi.switchWorkspace(ws.id)
+                    }
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault()
+                    openWorkspaceEditor(ws)
+                  }}
                 >
                   <span className="wb-rail__indicator" aria-hidden="true" />
                   <button
                     type="button"
+                    draggable={false}
                     className={`wb-rail__item ${isActive ? 'wb-rail__item--active' : ''}`}
                     aria-current={isActive ? true : undefined}
                     aria-label={ws.name}
-                    title={`${ws.name}（${tabCount} 个标签）· 长按拖动排序 · 右键编辑`}
-                    onPointerDown={(e) => startWorkspacePointerDown(e, ws)}
-                    onClick={() => {
-                      if (wsSuppressClickRef.current) return
-                      if (!isActive) {
-                        void window.browserApi.switchWorkspace(ws.id)
-                      }
-                    }}
-                    onContextMenu={(e) => {
-                      e.preventDefault()
-                      openWorkspaceEditor(ws)
-                    }}
                   >
                     <WorkspaceGlyph value={ws.icon} size={18} />
                   </button>

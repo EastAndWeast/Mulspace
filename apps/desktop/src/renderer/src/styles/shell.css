@@ -85,8 +85,11 @@
   justify-items: center;
   gap: 4px;
   width: 100%;
+  cursor: pointer;
   touch-action: none;
   user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
 }
 
 .wb-rail__list--dragging {
@@ -96,6 +99,7 @@
 .wb-rail__item-wrap--dragging {
   z-index: 8;
   cursor: grabbing;
+  transition: none;
 }
 
 .wb-rail__item-wrap--dragging .wb-rail__item {
@@ -145,6 +149,7 @@
     color 140ms ease;
 }
 
+.wb-rail__item-wrap:hover .wb-rail__item,
 .wb-rail__item:hover {
   border-color: color-mix(in srgb, var(--ws-accent) 45%, var(--wb-sys-color-outline-variant));
   color: var(--ws-accent);
@@ -153,7 +158,8 @@
 
 /* Active state: color + squircle shape + subtle rightward position shift + left indicator bar */
 .wb-rail__item--active,
-.wb-rail__item--active:hover {
+.wb-rail__item--active:hover,
+.wb-rail__item-wrap:hover .wb-rail__item--active {
   border-radius: 10px;
   transform: translateX(2px);
   border-color: color-mix(in srgb, var(--ws-accent) 52%, transparent);
@@ -162,7 +168,8 @@
 }
 
 [data-theme-scheme='dark'] .wb-rail__item--active,
-[data-theme-scheme='dark'] .wb-rail__item--active:hover {
+[data-theme-scheme='dark'] .wb-rail__item--active:hover,
+[data-theme-scheme='dark'] .wb-rail__item-wrap:hover .wb-rail__item--active {
   color: color-mix(in srgb, var(--ws-accent) 76%, #ffffff);
   background: color-mix(in srgb, var(--ws-accent) 22%, var(--wb-chrome-active));
 }
@@ -175,6 +182,8 @@
   font-size: 10px;
   line-height: 1.25;
   color: var(--wb-sys-color-on-surface-variant);
+  user-select: none;
+  -webkit-user-select: none;
   transition: color 140ms ease, transform 150ms ease;
 }
 
