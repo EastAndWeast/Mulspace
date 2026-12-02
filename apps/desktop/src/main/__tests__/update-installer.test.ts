@@ -17,6 +17,7 @@ import {
   parseCodesignTeamId,
   verifyMacBundleSignature,
   verifyWindowsAuthenticode,
+  WindowsUnsignedInstallerError,
   type ExecFileLike,
 } from '../update-installer.js'
 
@@ -106,15 +107,29 @@ describe('update-installer integrity and signing verification', () => {
     })
     await expect(
       verifyWindowsAuthenticode('C:\\updates\\Mulspace.exe', { execFn: unsignedExec }),
-    ).rejects.toThrow('Authenticode')
+    ).rejects.toThrow(WindowsUnsignedInstallerError)
+
+    const corruptedExec: ExecFileLike = async () => ({
+      stdout: 'HashMismatch\n',
+      stderr: '',
+    })
+    const corruptedErr = await verifyWindowsAuthenticode('C:\\updates\\Mulspace.exe', {
+      execFn: corruptedExec,
+    }).catch((e) => e)
+    expect(corruptedErr).toBeInstanceOf(Error)
+    expect(corruptedErr).not.toBeInstanceOf(WindowsUnsignedInstallerError)
+    expect(String(corruptedErr)).toContain('Authenticode')
 
     const untrustedSignerExec: ExecFileLike = async () => ({
       stdout: 'Valid\nCN=Untrusted Random Signer\n',
       stderr: '',
     })
-    await expect(
-      verifyWindowsAuthenticode('C:\\updates\\Mulspace.exe', { execFn: untrustedSignerExec }),
-    ).rejects.toThrow('签名者')
+    const untrustedErr = await verifyWindowsAuthenticode('C:\\updates\\Mulspace.exe', {
+      execFn: untrustedSignerExec,
+    }).catch((e) => e)
+    expect(untrustedErr).toBeInstanceOf(Error)
+    expect(untrustedErr).not.toBeInstanceOf(WindowsUnsignedInstallerError)
+    expect(String(untrustedErr)).toContain('签名者')
   })
 
   it('refuses installation when SHA-512 is missing/mismatched or Windows installer is unsigned', async () => {
@@ -149,6 +164,24 @@ describe('update-installer integrity and signing verification', () => {
       }),
     ).rejects.toThrow('SHA-512')
 
+    const { shell } = await import('electron')
+    vi.mocked(shell.showItemInFolder).mockClear()
+    const revealRes = await installDownloadedUpdate({
+      filePath: exePath,
+      expectedSha512: realHash,
+      updatesDir: dir,
+      isPackaged: true,
+      platform: 'win32',
+      requestQuit: () => undefined,
+      verifyWinAuthenticode: async () => {
+        throw new WindowsUnsignedInstallerError()
+      },
+    })
+    expect(revealRes.ok).toBe(true)
+    expect(revealRes.mode).toBe('revealed')
+    expect(revealRes.message).toContain('SHA-512')
+    expect(shell.showItemInFolder).toHaveBeenCalledWith(exePath)
+
     await expect(
       installDownloadedUpdate({
         filePath: exePath,
@@ -158,7 +191,7 @@ describe('update-installer integrity and signing verification', () => {
         platform: 'win32',
         requestQuit: () => undefined,
         verifyWinAuthenticode: async () => {
-          throw new Error('Windows 安装包未包含有效 Authenticode 签名 (NotSigned)')
+          throw new Error('Windows 安装包未包含有效 Authenticode 签名 (HashMismatch)')
         },
       }),
     ).rejects.toThrow('Authenticode')

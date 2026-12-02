@@ -421,6 +421,18 @@ export class UpdateService implements IKernelModule {
     return this.getState()
   }
 
+  /** Restores update state after an in-app install is cancelled, errors, or reveals a manual installer. */
+  restoreDownloadedState(): UpdateState {
+    if (this.state.status === 'installing') {
+      this.setState({
+        ...this.state,
+        status: this.state.downloadedFilePath ? 'downloaded' : 'available',
+        error: undefined,
+      })
+    }
+    return this.getState()
+  }
+
   private async fetchSha512Manifest(
     manifestUrl: string,
     signal: AbortSignal,

@@ -59,6 +59,13 @@ import { DownloadManager, isDangerousDownloadFile } from './download-manager.js'
 import { buildLoadErrorHtml } from './error-page.js'
 import type { HistoryService } from './history-service.js'
 import { normalizeCredentialOrigin, PasswordVault } from './password-vault.js'
+import {
+  AUTO_ALLOWED_PERMISSIONS,
+  normalizePermissionOrigin,
+  PERMISSION_LABELS,
+  PROMPTABLE_PERMISSIONS,
+  WorkspacePermissionStore,
+} from './permission-policy.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import {
   applyClientHintHeaders,
@@ -85,28 +92,6 @@ import {
   isWebAuthnPolicyTarget,
   shouldDisableWebAuthnForPlatform,
 } from './webauthn-policy.js'
-
-const AUTO_ALLOWED_PERMISSIONS = new Set<string>([
-  'fullscreen',
-  'pointerLock',
-  'clipboard-sanitized-write',
-])
-
-const PROMPTABLE_PERMISSIONS = new Set<string>([
-  'notifications',
-  'media',
-  'audioCapture',
-  'clipboard-read',
-  'geolocation',
-])
-
-const PERMISSION_LABELS: Record<string, string> = {
-  notifications: '桌面通知',
-  media: '摄像头 / 麦克风',
-  audioCapture: '麦克风音频录制',
-  'clipboard-read': '读取剪贴板内容',
-  geolocation: '获取地理位置',
-}
 
 interface ManagedWindow {
   id: WindowId
@@ -156,8 +141,7 @@ export class BrowserWindowManager
   >()
   private readonly pendingLoadUrls = new Map<TabId, string>()
   private readonly failedTabUrls = new Map<TabId, string>()
-  private readonly grantedPermissions = new Map<WorkspaceId, Set<string>>()
-  private readonly deniedPermissions = new Map<WorkspaceId, Set<string>>()
+  private readonly permissionStore = new WorkspacePermissionStore()
   private readonly pendingPermissionPrompts = new Map<string, Promise<boolean>>()
   private readonly lastAppliedIsolation = new Map<WorkspaceId, string>()
   private readonly appliedProxySigByPartition = new Map<string, string>()
@@ -438,8 +422,7 @@ export class BrowserWindowManager
           this.allowedInsecureCertByTab.delete(tId)
         }
       }
-      this.grantedPermissions.delete(workspaceId)
-      this.deniedPermissions.delete(workspaceId)
+      this.permissionStore.clearWorkspace(workspaceId)
       this.lastAppliedIsolation.delete(workspaceId)
       this.restoredSessionWorkspaces.delete(workspaceId)
       const cookieTimer = this.sessionCookieSaveTimers.get(workspaceId)
@@ -1408,17 +1391,12 @@ export class BrowserWindowManager
     this.failedTabUrls.delete(tabId)
   }
 
-  private isPermissionGranted(workspaceId: WorkspaceId, origin: string, permission: string): boolean {
-    if (AUTO_ALLOWED_PERMISSIONS.has(permission)) return true
-    const key = `${origin}|${permission}`
-    return Boolean(this.grantedPermissions.get(workspaceId)?.has(key))
-  }
-
   private async promptWorkspacePermission(
     workspaceId: WorkspaceId,
-    origin: string,
+    rawOrigin: string,
     permission: string,
   ): Promise<boolean> {
+    const origin = normalizePermissionOrigin(rawOrigin) || rawOrigin
     const cacheKey = `${workspaceId}|${origin}|${permission}`
     const existing = this.pendingPermissionPrompts.get(cacheKey)
     if (existing) return existing
@@ -1447,26 +1425,11 @@ export class BrowserWindowManager
         ? await dialog.showMessageBox(win, options)
         : await dialog.showMessageBox(options)
 
-      const key = `${origin}|${permission}`
-      if (res.response === 2) {
-        let set = this.grantedPermissions.get(workspaceId)
-        if (!set) {
-          set = new Set<string>()
-          this.grantedPermissions.set(workspaceId, set)
-        }
-        set.add(key)
-        this.deniedPermissions.get(workspaceId)?.delete(key)
+      if (res.response === 2 || res.response === 1) {
+        this.permissionStore.grant(workspaceId, origin, permission)
         return true
       }
-      if (res.response === 1) {
-        return true
-      }
-      let denied = this.deniedPermissions.get(workspaceId)
-      if (!denied) {
-        denied = new Set<string>()
-        this.deniedPermissions.set(workspaceId, denied)
-      }
-      denied.add(key)
+      this.permissionStore.deny(workspaceId, origin, permission)
       return false
     })().finally(() => {
       this.pendingPermissionPrompts.delete(cacheKey)
@@ -1521,8 +1484,14 @@ export class BrowserWindowManager
       callback(-3)
     })
 
-    ses.setPermissionCheckHandler((_webContents, permission, requestingOrigin) =>
-      this.isPermissionGranted(workspaceId, requestingOrigin, permission),
+    ses.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
+      this.permissionStore.checkPermission(
+        workspaceId,
+        permission,
+        requestingOrigin,
+        details,
+        webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined,
+      ),
     )
 
     ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
@@ -1534,19 +1503,20 @@ export class BrowserWindowManager
         callback(false)
         return
       }
-      const rawUrl = details?.requestingUrl || webContents.getURL()
-      let origin = rawUrl
-      try {
-        origin = new URL(rawUrl).origin
-      } catch {
-        // Keep rawUrl
+      const origin = normalizePermissionOrigin(
+        details?.requestingUrl,
+        webContents.isDestroyed() ? undefined : webContents.getURL(),
+      )
+      if (!origin) {
+        callback(false)
+        return
       }
-      const key = `${origin}|${permission}`
-      if (this.grantedPermissions.get(workspaceId)?.has(key)) {
+      const decision = this.permissionStore.getDecision(workspaceId, origin, permission)
+      if (decision === 'granted') {
         callback(true)
         return
       }
-      if (this.deniedPermissions.get(workspaceId)?.has(key)) {
+      if (decision === 'denied') {
         callback(false)
         return
       }

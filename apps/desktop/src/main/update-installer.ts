@@ -17,6 +17,16 @@ const DEFAULT_WIN_SIGNER_PATTERNS: readonly RegExp[] = [
   /\bEastAndWeast\b/i,
 ]
 
+/** Raised when a Windows `.exe` installer passes SHA-512 verification but carries no Authenticode signature. */
+export class WindowsUnsignedInstallerError extends Error {
+  readonly code = 'WIN_NOT_SIGNED'
+
+  constructor(message = 'Windows 安装包未包含有效 Authenticode 签名 (NotSigned)，已拒绝静默安装') {
+    super(message)
+    this.name = 'WindowsUnsignedInstallerError'
+  }
+}
+
 export type ExecFileLike = (
   file: string,
   args: readonly string[],
@@ -157,6 +167,9 @@ export async function verifyWindowsAuthenticode(
   const signerSubject = lines.slice(1).join(' ')
 
   if (!/^(valid|0)$/i.test(status)) {
+    if (/^NotSigned$/i.test(status)) {
+      throw new WindowsUnsignedInstallerError()
+    }
     throw new Error(`Windows 安装包未包含有效 Authenticode 签名 (${status || 'Unknown'})，已拒绝安装`)
   }
   if (!allowedPatterns.some((pattern) => pattern.test(signerSubject))) {
@@ -310,7 +323,20 @@ export async function installDownloadedUpdate(options: {
 
   if (platform === 'win32') {
     if (lower.endsWith('.exe')) {
-      await verifyWin(resolvedFile)
+      try {
+        await verifyWin(resolvedFile)
+      } catch (err) {
+        if (err instanceof WindowsUnsignedInstallerError) {
+          shell.showItemInFolder(resolvedFile)
+          return {
+            ok: true,
+            mode: 'revealed',
+            message:
+              '安装包已通过 SHA-512 校验，但独立安装包尚未签名；已为你定位文件，请双击手动安装（推荐通过 Microsoft Store 安装以支持自动静默更新）',
+          }
+        }
+        throw err
+      }
       const child = spawn(resolvedFile, ['/S', '--updated', '--force-run'], {
         detached: true,
         stdio: 'ignore',

@@ -1012,7 +1012,7 @@ function registerIpcHandlers(deps: {
     }
     updateService.markInstalling()
     try {
-      return await installDownloadedUpdate({
+      const result = await installDownloadedUpdate({
         filePath: st.downloadedFilePath,
         expectedSha512: st.downloadedSha512 ?? st.matchedAsset?.sha512 ?? '',
         updatesDir: updateDownloadDir,
@@ -1020,8 +1020,12 @@ function registerIpcHandlers(deps: {
         execPath: process.execPath,
         requestQuit: () => app.quit(),
       })
+      if (result.mode !== 'silent-relaunch') {
+        updateService.restoreDownloadedState()
+      }
+      return result
     } catch (err) {
-      await updateService.checkForUpdates().catch(() => undefined)
+      updateService.restoreDownloadedState()
       throw err
     }
   })

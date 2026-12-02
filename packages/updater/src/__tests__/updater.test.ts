@@ -377,6 +377,11 @@ describe('updater', () => {
       expect(normalizeSha512Hex('not-a-hash')).toBeNull()
       const parsed = parseSha512Manifest(`# comment\n${legitHash}  ../Mulspace-1.0.9-mac-arm64.zip\nbadline\n`)
       expect(parsed.get('Mulspace-1.0.9-mac-arm64.zip')).toBe(legitHash)
+
+      // Restoring from installing state prevents UpdateDialog from remaining stuck on 'installing'
+      service.markInstalling()
+      expect(service.getState().status).toBe('installing')
+      expect(service.restoreDownloadedState().status).toBe('available')
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
