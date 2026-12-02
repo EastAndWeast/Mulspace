@@ -17,8 +17,10 @@ import { NEW_TAB_URL } from '@wb/contracts'
 import type {
   AgentAttachment,
   AgentMessage,
+  AgentSessionSummary,
   BrowserWindowSnapshot,
   CapturePageMode,
+  CapturePageResult,
   DownloadRecord,
   MultabItem,
   MultabPrefsPatch,
@@ -39,6 +41,7 @@ import {
   ArrowUpCircle,
   Bot,
   Camera,
+  ChevronDown,
   Code2,
   Compass,
   Download,
@@ -354,6 +357,9 @@ export function App() {
   const [multabSyncOpen, setMultabSyncOpen] = useState(false)
 
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([])
+  const [agentSessions, setAgentSessions] = useState<AgentSessionSummary[]>([])
+  const [activeAgentSessionId, setActiveAgentSessionId] = useState<string | null>(null)
+  const [sessionListOpen, setSessionListOpen] = useState(false)
   const [skills, setSkills] = useState<SkillDefinition[]>([])
   const [chatPrompt, setChatPrompt] = useState('')
   const [pendingAttachments, setPendingAttachments] = useState<AgentAttachment[]>([])
@@ -512,8 +518,19 @@ export function App() {
   useEffect(() => {
     setPendingAttachments([])
     setComposerDragOver(false)
+    setSessionListOpen(false)
     composerDragDepthRef.current = 0
   }, [activeWorkspace?.id])
+
+  const refreshAgentSessions = useCallback(async (wsId: string): Promise<void> => {
+    try {
+      const state = await window.browserApi.listAgentSessions(wsId)
+      setActiveAgentSessionId(state.activeSessionId)
+      setAgentSessions(state.sessions)
+    } catch {
+      // ignore if workspace was removed
+    }
+  }, [])
 
   useEffect(() => {
     const el = chatTextareaRef.current
@@ -534,8 +551,9 @@ export function App() {
   useEffect(() => {
     if (!activeWorkspace || !aiSidebarOpen) return
     void window.browserApi.getAgentMessages(activeWorkspace.id).then(setAgentMessages)
+    void refreshAgentSessions(activeWorkspace.id)
     void window.browserApi.listSkills(activeWorkspace.id).then(setSkills)
-  }, [activeWorkspace?.id, snapshot?.aiMessageSeq, aiSidebarOpen])
+  }, [activeWorkspace?.id, snapshot?.aiMessageSeq, aiSidebarOpen, refreshAgentSessions])
 
   useEffect(() => {
     const wsId = activeWorkspace?.id
@@ -1294,15 +1312,17 @@ export function App() {
       .catch(() => undefined)
   }, [snapshot?.settings.captureSaveDir])
 
-  const captureCurrentPageDataUrl = async (mode: CapturePageMode): Promise<string> => {
+  const captureCurrentPage = async (mode: CapturePageMode): Promise<CapturePageResult> => {
     if (!activeWorkspace || !activeTab) {
       throw new Error('没有可截图的活动标签页')
     }
     setCaptureDialogOpen(false)
     await window.browserApi.setOverlayOpen(false)
-    await new Promise((resolve) => window.setTimeout(resolve, 130))
-    const captured = await window.browserApi.capturePage(activeWorkspace.id, activeTab.id, mode)
-    return captured.dataUrl
+    await new Promise((resolve) => window.setTimeout(resolve, 200))
+    if (mode === 'full-page') {
+      showChromeToast('正在滚动截取长图，请稍候…')
+    }
+    return window.browserApi.capturePage(activeWorkspace.id, activeTab.id, mode)
   }
 
   const formatCaptureStamp = (): string => {
@@ -1322,32 +1342,52 @@ export function App() {
     dataUrl: string,
     prefix: 'long' | 'shot' | 'crop',
     label: string,
+    dims?: { width: number; height: number },
   ): Promise<void> => {
     const suggested = `mulspace-${prefix}-${formatCaptureStamp()}.png`
     const [savedPath] = await Promise.all([
       window.browserApi.saveCapturedImage(dataUrl, suggested),
       window.browserApi.copyCapturedImage(dataUrl),
     ])
+    const sizeText = dims ? ` · ${dims.width}×${dims.height}` : ''
     if (savedPath) {
-      showChromeToast(`${label}已保存并复制（${getPathBasename(savedPath)}）`)
+      showChromeToast(`${label}已保存并复制（${getPathBasename(savedPath)}${sizeText}）`)
     } else {
-      showChromeToast(`${label}已复制到剪贴板`)
+      showChromeToast(`${label}已复制到剪贴板${dims ? `（${dims.width}×${dims.height}）` : ''}`)
     }
   }
 
   const handleCaptureLongPage = async (): Promise<void> => {
-    const dataUrl = await captureCurrentPageDataUrl('full-page')
-    await saveAndCopyScreenshot(dataUrl, 'long', '长截图')
+    try {
+      const captured = await captureCurrentPage('full-page')
+      await saveAndCopyScreenshot(captured.dataUrl, 'long', '长截图', {
+        width: captured.width,
+        height: captured.height,
+      })
+    } catch (err) {
+      showChromeToast(formatIpcError(err))
+    }
   }
 
   const handleCaptureViewport = async (): Promise<void> => {
-    const dataUrl = await captureCurrentPageDataUrl('viewport')
-    await saveAndCopyScreenshot(dataUrl, 'shot', '截屏')
+    try {
+      const captured = await captureCurrentPage('viewport')
+      await saveAndCopyScreenshot(captured.dataUrl, 'shot', '截屏', {
+        width: captured.width,
+        height: captured.height,
+      })
+    } catch (err) {
+      showChromeToast(formatIpcError(err))
+    }
   }
 
   const handleStartRegionCapture = async (): Promise<void> => {
-    const dataUrl = await captureCurrentPageDataUrl('viewport')
-    setCropImageDataUrl(dataUrl)
+    try {
+      const captured = await captureCurrentPage('viewport')
+      setCropImageDataUrl(captured.dataUrl)
+    } catch (err) {
+      showChromeToast(formatIpcError(err))
+    }
   }
 
   const handlePickCaptureSaveDir = async (): Promise<void> => {
@@ -1572,6 +1612,7 @@ export function App() {
         attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       )
       setAgentMessages(updated)
+      void refreshAgentSessions(activeWorkspace.id)
     } catch (err) {
       if (!explicitAttachments) {
         setChatPrompt(promptText)
@@ -1580,6 +1621,44 @@ export function App() {
       showChromeToast(formatIpcError(err))
     } finally {
       setAgentBusy(false)
+    }
+  }
+
+  const handleCreateAgentSession = async (): Promise<void> => {
+    if (agentBusy) return
+    try {
+      const res = await window.browserApi.createAgentSession(activeWorkspace.id)
+      setActiveAgentSessionId(res.session.id)
+      setAgentMessages(res.session.messages)
+      setAgentSessions(res.sessions)
+      setSessionListOpen(false)
+    } catch (err) {
+      showChromeToast(formatIpcError(err))
+    }
+  }
+
+  const handleSwitchAgentSession = async (sessionId: string): Promise<void> => {
+    if (agentBusy) return
+    try {
+      const res = await window.browserApi.switchAgentSession(activeWorkspace.id, sessionId)
+      setActiveAgentSessionId(res.session.id)
+      setAgentMessages(res.session.messages)
+      setAgentSessions(res.sessions)
+      setSessionListOpen(false)
+    } catch (err) {
+      showChromeToast(formatIpcError(err))
+    }
+  }
+
+  const handleDeleteAgentSession = async (sessionId: string): Promise<void> => {
+    if (agentBusy) return
+    try {
+      const res = await window.browserApi.deleteAgentSession(activeWorkspace.id, sessionId)
+      setActiveAgentSessionId(res.activeSession.id)
+      setAgentMessages(res.activeSession.messages)
+      setAgentSessions(res.sessions)
+    } catch (err) {
+      showChromeToast(formatIpcError(err))
     }
   }
 
@@ -2130,15 +2209,24 @@ export function App() {
                     </span>
                   </div>
                   <div className="wb-sidebar__actions">
+                    <IconButton
+                      title="新建对话"
+                      disabled={agentBusy}
+                      onClick={() => void handleCreateAgentSession()}
+                    >
+                      <Plus size={14} />
+                    </IconButton>
                     <IconButton title="AI / MCP 配置" onClick={() => setAiHubOpen(true)}>
                       <SlidersHorizontal size={14} />
                     </IconButton>
                     <IconButton
-                      title="清空对话"
+                      title="清空当前对话"
+                      disabled={agentBusy}
                       onClick={() =>
-                        void window.browserApi
-                          .clearAgentMessages(activeWorkspace.id)
-                          .then(() => setAgentMessages([]))
+                        void window.browserApi.clearAgentMessages(activeWorkspace.id).then(() => {
+                          setAgentMessages([])
+                          void refreshAgentSessions(activeWorkspace.id)
+                        })
                       }
                     >
                       <Trash2 size={14} />
@@ -2148,6 +2236,69 @@ export function App() {
                     </IconButton>
                   </div>
                 </div>
+
+                {agentSessions.length > 0 ? (
+                  <div className="wb-sidebar__session-bar">
+                    <button
+                      type="button"
+                      className="wb-sidebar__session-trigger"
+                      aria-expanded={sessionListOpen}
+                      onClick={() => setSessionListOpen((prev) => !prev)}
+                    >
+                      <span className="wb-sidebar__session-title">
+                        {agentSessions.find((s) => s.id === activeAgentSessionId)?.title || '新对话'}
+                      </span>
+                      <span className="wb-sidebar__session-count">{agentSessions.length}</span>
+                      <ChevronDown
+                        size={13}
+                        style={{
+                          transform: sessionListOpen ? 'rotate(180deg)' : undefined,
+                          transition: 'transform 140ms ease',
+                        }}
+                      />
+                    </button>
+
+                    {sessionListOpen ? (
+                      <div className="wb-sidebar__session-list" role="listbox" aria-label="本地会话列表">
+                        {agentSessions.map((sess) => {
+                          const isCurrent = sess.id === activeAgentSessionId
+                          return (
+                            <div
+                              key={sess.id}
+                              role="option"
+                              aria-selected={isCurrent}
+                              className={`wb-sidebar__session-item ${
+                                isCurrent ? 'wb-sidebar__session-item--active' : ''
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                className="wb-sidebar__session-pick"
+                                disabled={agentBusy}
+                                onClick={() => void handleSwitchAgentSession(sess.id)}
+                              >
+                                <span className="wb-sidebar__session-pick-title">{sess.title}</span>
+                                <span className="wb-sidebar__session-pick-meta">
+                                  {sess.messageCount} 条
+                                </span>
+                              </button>
+                              <button
+                                type="button"
+                                className="wb-sidebar__session-del"
+                                aria-label={`删除会话 ${sess.title}`}
+                                title="删除会话"
+                                disabled={agentBusy}
+                                onClick={() => void handleDeleteAgentSession(sess.id)}
+                              >
+                                <X size={12} />
+                              </button>
+                            </div>
+                          )
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 {skills.length > 0 ? (
                   <div className="wb-sidebar__skills">
@@ -2161,6 +2312,7 @@ export function App() {
                           try {
                             const updated = await window.browserApi.runSkill(activeWorkspace.id, skill.id)
                             setAgentMessages(updated)
+                            void refreshAgentSessions(activeWorkspace.id)
                           } finally {
                             setAgentBusy(false)
                           }
@@ -2247,7 +2399,10 @@ export function App() {
                                   setAgentBusy(true)
                                   void window.browserApi
                                     .resolveAgentToolConfirmation(activeWorkspace.id, nonce, approved)
-                                    .then((updated) => setAgentMessages(updated))
+                                    .then((updated) => {
+                                      setAgentMessages(updated)
+                                      void refreshAgentSessions(activeWorkspace.id)
+                                    })
                                     .catch((err) => showChromeToast(formatIpcError(err)))
                                     .finally(() => setAgentBusy(false))
                                 }

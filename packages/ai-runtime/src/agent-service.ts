@@ -1,9 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto'
+import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import {
   createServiceToken,
   type AgentA2UICard,
   type AgentAttachment,
   type AgentMessage,
+  type AgentSession,
+  type AgentSessionSummary,
+  type AgentSessionsState,
   type BatchJob,
   type IAgentRuntime,
   type IKernelContext,
@@ -53,6 +58,23 @@ export function wrapUntrustedPageData(source: string, payload: string): string {
   )
 }
 
+const MAX_SESSIONS_PER_WORKSPACE = 30
+const MAX_MESSAGES_PER_SESSION = 100
+const DEFAULT_SESSION_TITLE = '新对话'
+
+const SAFE_ERROR_PREFIXES = [
+  '安全护栏拦截',
+  '工作区代理未就绪',
+  '工作区未授权',
+  'MCP ',
+  '模型响应体积超出',
+  'API Key ',
+  'API 地址',
+  '当前模型',
+  '模型接口',
+  '模型请求',
+]
+
 function formatSafeAgentError(err: unknown): string {
   if (err instanceof LLMProviderHttpError) {
     return err.publicMessage
@@ -61,21 +83,74 @@ function formatSafeAgentError(err: unknown): string {
     return err.message
   }
   const raw = err instanceof Error ? err.message : String(err)
-  if (
-    raw.startsWith('安全护栏拦截') ||
-    raw.startsWith('工作区代理未就绪') ||
-    raw.startsWith('工作区未授权') ||
-    raw.startsWith('MCP ') ||
-    raw.startsWith('模型响应体积超出')
-  ) {
+  if (SAFE_ERROR_PREFIXES.some((prefix) => raw.startsWith(prefix))) {
     return raw.slice(0, 240)
   }
+  if (
+    (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) ||
+    /timed out|timeout/i.test(raw)
+  ) {
+    return '模型请求超时（超过 90 秒无响应），请检查网络或工作区代理状态。'
+  }
+  const netCodeMatch = raw.match(
+    /(net::ERR_[A-Z0-9_]+|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|EAI_AGAIN)/,
+  )
+  if (netCodeMatch?.[1]) {
+    return `模型接口连接失败（${netCodeMatch[1]}），请检查 API 地址与工作区代理状态。`
+  }
   return '执行出错：模型调用或页面自动化操作失败，请检查模型配置、API Key 或工作区代理状态。'
+}
+
+export function buildCleanLlmHistory(history: AgentMessage[]): AgentMessage[] {
+  const cleaned: AgentMessage[] = []
+  for (let i = 0; i < history.length; i++) {
+    const m = history[i]!
+    if (m.isError) continue
+    const next = history[i + 1]
+    if (m.role === 'user' && next?.role === 'assistant' && next.isError) {
+      continue
+    }
+    if (m.role === 'user' && next?.role === 'user') {
+      continue
+    }
+    cleaned.push(m)
+  }
+  return cleaned.slice(-10)
+}
+
+function toSessionSummary(session: AgentSession): AgentSessionSummary {
+  return {
+    id: session.id,
+    workspaceId: session.workspaceId,
+    title: session.title,
+    messageCount: session.messages.length,
+    createdAt: session.createdAt,
+    updatedAt: session.updatedAt,
+  }
+}
+
+function deriveSessionTitle(prompt: string, attachments?: AgentAttachment[]): string {
+  const normalized = prompt.replace(/\s+/g, ' ').trim()
+  if (normalized) {
+    return normalized.length > 24 ? `${normalized.slice(0, 24)}…` : normalized
+  }
+  const firstAtt = attachments?.[0]
+  if (firstAtt?.name) {
+    const label = `[附件] ${firstAtt.name}`
+    return label.length > 24 ? `${label.slice(0, 24)}…` : label
+  }
+  return DEFAULT_SESSION_TITLE
+}
+
+interface WorkspaceSessionsStore {
+  activeSessionId: string
+  sessions: AgentSession[]
 }
 
 interface PendingToolConfirmation {
   nonce: string
   workspaceId: WorkspaceId
+  sessionId: string
   toolName: string
   args: Record<string, unknown>
   allowedToolSet?: Set<string>
@@ -84,6 +159,7 @@ interface PendingToolConfirmation {
 
 export interface AgentServiceOptions {
   skillsDir?: string
+  sessionsDir?: string
   getWorkspaces(): Workspace[]
   getWorkspace(workspaceId: WorkspaceId): Workspace | undefined
   getActiveLlmProvider(): LLMProviderConfig | undefined
@@ -141,7 +217,8 @@ export class AgentService implements IKernelModule, IAgentRuntime {
   readonly id = 'ai-runtime'
 
   private ctx!: IKernelContext
-  private readonly messagesByWorkspace = new Map<WorkspaceId, AgentMessage[]>()
+  private readonly workspaceSessions = new Map<WorkspaceId, WorkspaceSessionsStore>()
+  private readonly persistChains = new Map<WorkspaceId, Promise<void>>()
   private readonly batchJobs: BatchJob[] = []
   private readonly guard = new WorkspaceBoundaryGuard()
   private readonly llm = new LLMClient()
@@ -164,17 +241,145 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     })
   }
 
+  private getSessionsFilePath(workspaceId: WorkspaceId): string | null {
+    if (!this.options.sessionsDir) return null
+    const safeId = workspaceId.replace(/[^a-zA-Z0-9._-]/g, '_') || 'default'
+    return join(this.options.sessionsDir, `${safeId}.json`)
+  }
+
+  private createFreshSession(workspaceId: WorkspaceId, title = DEFAULT_SESSION_TITLE): AgentSession {
+    const now = Date.now()
+    return {
+      id: `sess_${randomUUID().slice(0, 10)}`,
+      workspaceId,
+      title: title.trim() || DEFAULT_SESSION_TITLE,
+      messages: [],
+      createdAt: now,
+      updatedAt: now,
+    }
+  }
+
+  private getOrCreateWorkspaceStore(workspaceId: WorkspaceId): WorkspaceSessionsStore {
+    let store = this.workspaceSessions.get(workspaceId)
+    if (!store || store.sessions.length === 0) {
+      const initial = this.createFreshSession(workspaceId)
+      store = {
+        activeSessionId: initial.id,
+        sessions: [initial],
+      }
+      this.workspaceSessions.set(workspaceId, store)
+    }
+    if (!store.sessions.some((s) => s.id === store.activeSessionId)) {
+      store.activeSessionId = store.sessions[0]!.id
+    }
+    return store
+  }
+
+  private getActiveSession(workspaceId: WorkspaceId): AgentSession {
+    const store = this.getOrCreateWorkspaceStore(workspaceId)
+    return store.sessions.find((s) => s.id === store.activeSessionId) ?? store.sessions[0]!
+  }
+
+  private getSortedSummaries(store: WorkspaceSessionsStore): AgentSessionSummary[] {
+    return [...store.sessions]
+      .sort((a, b) => b.updatedAt - a.updatedAt)
+      .map(toSessionSummary)
+  }
+
+  private async loadPersistedSessions(): Promise<void> {
+    if (!this.options.sessionsDir) return
+    let entries: string[]
+    try {
+      entries = await readdir(this.options.sessionsDir)
+    } catch {
+      return
+    }
+    for (const file of entries) {
+      if (!file.endsWith('.json')) continue
+      try {
+        const raw = await readFile(join(this.options.sessionsDir, file), 'utf8')
+        const parsed = JSON.parse(raw) as Partial<WorkspaceSessionsStore> & { workspaceId?: string }
+        if (!Array.isArray(parsed.sessions) || parsed.sessions.length === 0) continue
+        const wsId =
+          typeof parsed.workspaceId === 'string' && parsed.workspaceId
+            ? parsed.workspaceId
+            : parsed.sessions[0]?.workspaceId
+        if (!wsId) continue
+        const validSessions = parsed.sessions
+          .filter(
+            (s): s is AgentSession =>
+              Boolean(s && typeof s.id === 'string' && Array.isArray(s.messages)),
+          )
+          .slice(0, MAX_SESSIONS_PER_WORKSPACE)
+          .map((s) => ({
+            ...s,
+            workspaceId: wsId,
+            title: typeof s.title === 'string' && s.title.trim() ? s.title.trim() : DEFAULT_SESSION_TITLE,
+            messages: s.messages.slice(-MAX_MESSAGES_PER_SESSION),
+            createdAt: typeof s.createdAt === 'number' ? s.createdAt : Date.now(),
+            updatedAt: typeof s.updatedAt === 'number' ? s.updatedAt : Date.now(),
+          }))
+        if (validSessions.length === 0) continue
+        const activeId =
+          typeof parsed.activeSessionId === 'string' &&
+          validSessions.some((s) => s.id === parsed.activeSessionId)
+            ? parsed.activeSessionId
+            : validSessions[0]!.id
+        this.workspaceSessions.set(wsId, {
+          activeSessionId: activeId,
+          sessions: validSessions,
+        })
+      } catch {
+        // Ignore corrupt session file cleanly
+      }
+    }
+  }
+
+  private persistWorkspaceSessions(workspaceId: WorkspaceId): Promise<void> {
+    const filePath = this.getSessionsFilePath(workspaceId)
+    if (!filePath || !this.options.sessionsDir) return Promise.resolve()
+
+    const prev = this.persistChains.get(workspaceId) ?? Promise.resolve()
+    const store = this.workspaceSessions.get(workspaceId)
+    const snapshot = store
+      ? structuredClone({
+          workspaceId,
+          activeSessionId: store.activeSessionId,
+          sessions: store.sessions.slice(0, MAX_SESSIONS_PER_WORKSPACE),
+        })
+      : null
+
+    const next = prev
+      .catch(() => undefined)
+      .then(async () => {
+        if (!snapshot) {
+          await rm(filePath, { force: true }).catch(() => undefined)
+          return
+        }
+        await mkdir(this.options.sessionsDir!, { recursive: true })
+        const tmpPath = `${filePath}.tmp-${randomUUID().slice(0, 8)}`
+        await writeFile(tmpPath, JSON.stringify(snapshot), 'utf8')
+        await rename(tmpPath, filePath)
+      })
+      .catch(() => undefined)
+
+    this.persistChains.set(workspaceId, next)
+    return next
+  }
+
   async init(ctx: IKernelContext): Promise<void> {
     this.ctx = ctx
     const state = await this.storage.loadState()
     this.skillRegistry.setCustomSkills(state.skills)
     await this.skillRegistry.reloadFromDisk()
     this.mcpClient.setServers(state.mcpServers)
+    await this.loadPersistedSessions()
     await this.mcpServer.start()
 
     ctx.events.on('workspace:deleted', ({ workspaceId }) => {
-      this.messagesByWorkspace.delete(workspaceId)
+      this.workspaceSessions.delete(workspaceId)
       this.clearPendingConfirmationsForWorkspace(workspaceId)
+      void this.persistWorkspaceSessions(workspaceId)
     })
 
     ctx.services.register(AgentServiceToken, this)
@@ -182,17 +387,139 @@ export class AgentService implements IKernelModule, IAgentRuntime {
 
   async dispose(): Promise<void> {
     this.pendingConfirmations.clear()
+    await Promise.allSettled(Array.from(this.persistChains.values()))
     await this.mcpServer.stop()
   }
 
   getMessages(workspaceId: WorkspaceId): AgentMessage[] {
-    return (this.messagesByWorkspace.get(workspaceId) ?? []).map((m) => structuredClone(m))
+    const store = this.workspaceSessions.get(workspaceId)
+    if (!store) return []
+    const session = store.sessions.find((s) => s.id === store.activeSessionId) ?? store.sessions[0]
+    return (session?.messages ?? []).map((m) => structuredClone(m))
   }
 
   clearMessages(workspaceId: WorkspaceId): void {
-    this.messagesByWorkspace.delete(workspaceId)
+    const store = this.workspaceSessions.get(workspaceId)
+    if (store) {
+      const session = store.sessions.find((s) => s.id === store.activeSessionId)
+      if (session) {
+        session.messages = []
+        session.title = DEFAULT_SESSION_TITLE
+        session.updatedAt = Date.now()
+      }
+      void this.persistWorkspaceSessions(workspaceId)
+    }
     this.clearPendingConfirmationsForWorkspace(workspaceId)
     this.ctx.events.emit('ai:message', { workspaceId })
+  }
+
+  listSessions(workspaceId: WorkspaceId): AgentSessionsState {
+    const ws = this.options.getWorkspace(workspaceId)
+    if (!ws) {
+      throw new Error(`Workspace not found: ${workspaceId}`)
+    }
+    const store = this.getOrCreateWorkspaceStore(workspaceId)
+    return {
+      activeSessionId: store.activeSessionId,
+      sessions: this.getSortedSummaries(store),
+    }
+  }
+
+  async createSession(
+    workspaceId: WorkspaceId,
+    title?: string,
+  ): Promise<{ session: AgentSession; sessions: AgentSessionSummary[] }> {
+    const ws = this.options.getWorkspace(workspaceId)
+    if (!ws) {
+      throw new Error(`Workspace not found: ${workspaceId}`)
+    }
+    const store = this.getOrCreateWorkspaceStore(workspaceId)
+    const created = this.createFreshSession(workspaceId, title)
+    store.sessions.unshift(created)
+    if (store.sessions.length > MAX_SESSIONS_PER_WORKSPACE) {
+      store.sessions.sort((a, b) => b.updatedAt - a.updatedAt)
+      store.sessions.length = MAX_SESSIONS_PER_WORKSPACE
+    }
+    store.activeSessionId = created.id
+    this.clearPendingConfirmationsForWorkspace(workspaceId)
+    await this.persistWorkspaceSessions(workspaceId)
+    this.ctx.events.emit('ai:message', { workspaceId })
+    return {
+      session: structuredClone(created),
+      sessions: this.getSortedSummaries(store),
+    }
+  }
+
+  async switchSession(
+    workspaceId: WorkspaceId,
+    sessionId: string,
+  ): Promise<{ session: AgentSession; sessions: AgentSessionSummary[] }> {
+    const ws = this.options.getWorkspace(workspaceId)
+    if (!ws) {
+      throw new Error(`Workspace not found: ${workspaceId}`)
+    }
+    const store = this.getOrCreateWorkspaceStore(workspaceId)
+    const target = store.sessions.find((s) => s.id === sessionId)
+    if (!target) {
+      throw new Error('会话不存在或已被删除')
+    }
+    store.activeSessionId = target.id
+    this.clearPendingConfirmationsForWorkspace(workspaceId)
+    await this.persistWorkspaceSessions(workspaceId)
+    this.ctx.events.emit('ai:message', { workspaceId })
+    return {
+      session: structuredClone(target),
+      sessions: this.getSortedSummaries(store),
+    }
+  }
+
+  async deleteSession(
+    workspaceId: WorkspaceId,
+    sessionId: string,
+  ): Promise<{ activeSession: AgentSession; sessions: AgentSessionSummary[] }> {
+    const ws = this.options.getWorkspace(workspaceId)
+    if (!ws) {
+      throw new Error(`Workspace not found: ${workspaceId}`)
+    }
+    const store = this.getOrCreateWorkspaceStore(workspaceId)
+    store.sessions = store.sessions.filter((s) => s.id !== sessionId)
+    if (store.sessions.length === 0) {
+      const fresh = this.createFreshSession(workspaceId)
+      store.sessions.push(fresh)
+      store.activeSessionId = fresh.id
+    } else if (!store.sessions.some((s) => s.id === store.activeSessionId)) {
+      const nextActive = [...store.sessions].sort((a, b) => b.updatedAt - a.updatedAt)[0]!
+      store.activeSessionId = nextActive.id
+    }
+    this.clearPendingConfirmationsForWorkspace(workspaceId)
+    await this.persistWorkspaceSessions(workspaceId)
+    this.ctx.events.emit('ai:message', { workspaceId })
+    const activeSession = this.getActiveSession(workspaceId)
+    return {
+      activeSession: structuredClone(activeSession),
+      sessions: this.getSortedSummaries(store),
+    }
+  }
+
+  async renameSession(
+    workspaceId: WorkspaceId,
+    sessionId: string,
+    title: string,
+  ): Promise<AgentSessionSummary[]> {
+    const ws = this.options.getWorkspace(workspaceId)
+    if (!ws) {
+      throw new Error(`Workspace not found: ${workspaceId}`)
+    }
+    const store = this.getOrCreateWorkspaceStore(workspaceId)
+    const target = store.sessions.find((s) => s.id === sessionId)
+    if (!target) {
+      throw new Error('会话不存在或已被删除')
+    }
+    target.title = title.trim().slice(0, 64) || DEFAULT_SESSION_TITLE
+    target.updatedAt = Date.now()
+    await this.persistWorkspaceSessions(workspaceId)
+    this.ctx.events.emit('ai:message', { workspaceId })
+    return this.getSortedSummaries(store)
   }
 
   listSkills(workspaceId?: WorkspaceId): SkillDefinition[] {
@@ -385,18 +712,29 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     }
     this.pendingConfirmations.delete(nonce)
 
-    const history = this.messagesByWorkspace.get(workspaceId) ?? []
+    const store = this.getOrCreateWorkspaceStore(workspaceId)
+    const session = store.sessions.find((s) => s.id === pending.sessionId) ?? this.getActiveSession(workspaceId)
+    const history = session.messages
+    const appendAndEmit = async (msg: AgentMessage): Promise<void> => {
+      history.push(msg)
+      if (history.length > MAX_MESSAGES_PER_SESSION) {
+        history.splice(0, history.length - MAX_MESSAGES_PER_SESSION)
+      }
+      session.updatedAt = msg.createdAt
+      await this.persistWorkspaceSessions(workspaceId)
+      this.ctx.events.emit('ai:message', { workspaceId })
+    }
+
     if (!approved) {
-      history.push({
+      await appendAndEmit({
         id: `msg_${randomUUID().slice(0, 8)}`,
         workspaceId,
+        sessionId: session.id,
         role: 'assistant',
         content: `已根据人工指令拒绝执行工具「${pending.toolName}」。`,
         createdAt: Date.now(),
       })
-      this.messagesByWorkspace.set(workspaceId, history)
-      this.ctx.events.emit('ai:message', { workspaceId })
-      return this.getMessages(workspaceId)
+      return session.messages.map((m) => structuredClone(m))
     }
 
     if (pending.allowedToolSet && !pending.allowedToolSet.has(pending.toolName)) {
@@ -410,46 +748,47 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     try {
       const takeoverCard = await this.checkHumanTakeoverBeforeAction(workspaceId, pending.toolName)
       if (takeoverCard) {
-        history.push({
+        await appendAndEmit({
           id: `msg_${randomUUID().slice(0, 8)}`,
           workspaceId,
+          sessionId: session.id,
           role: 'assistant',
           content: '检测到页面需要人工完成安全验证，已阻止本次自动化操作执行。',
           a2uiCard: takeoverCard,
           createdAt: Date.now(),
         })
-        this.messagesByWorkspace.set(workspaceId, history)
-        return this.getMessages(workspaceId)
+        return session.messages.map((m) => structuredClone(m))
       }
 
       const result = await this.executeAgentTool(workspaceId, pending.toolName, pending.args)
-      history.push({
+      await appendAndEmit({
         id: `msg_${randomUUID().slice(0, 8)}`,
         workspaceId,
+        sessionId: session.id,
         role: 'assistant',
         toolName: pending.toolName,
         content: `已确认并执行「${pending.toolName}」：${result}`,
         createdAt: Date.now(),
       })
-      this.messagesByWorkspace.set(workspaceId, history)
     } catch (err) {
-      history.push({
+      await appendAndEmit({
         id: `msg_${randomUUID().slice(0, 8)}`,
         workspaceId,
+        sessionId: session.id,
         role: 'assistant',
         isError: true,
         content: formatSafeAgentError(err),
         createdAt: Date.now(),
       })
-      this.messagesByWorkspace.set(workspaceId, history)
     } finally {
       if (activeTabId) {
         await this.options.bridge.setTabAiBusy(workspaceId, activeTabId, false)
       }
+      await this.persistWorkspaceSessions(workspaceId)
       this.ctx.events.emit('ai:message', { workspaceId })
     }
 
-    return this.getMessages(workspaceId)
+    return session.messages.map((m) => structuredClone(m))
   }
 
   async sendMessage(
@@ -470,19 +809,25 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     const safeAttachments =
       attachments && attachments.length > 0 ? structuredClone(attachments) : undefined
 
-    const history = this.messagesByWorkspace.get(workspaceId) ?? []
+    const session = this.getActiveSession(workspaceId)
+    const history = session.messages
+    const now = Date.now()
+    if (session.title === DEFAULT_SESSION_TITLE) {
+      session.title = deriveSessionTitle(prompt, safeAttachments)
+    }
+    session.updatedAt = now
     history.push({
       id: `msg_${randomUUID().slice(0, 8)}`,
       workspaceId,
+      sessionId: session.id,
       role: 'user',
       content: prompt,
       ...(safeAttachments ? { attachments: safeAttachments } : {}),
-      createdAt: Date.now(),
+      createdAt: now,
     })
-    if (history.length > 100) {
-      history.splice(0, history.length - 100)
+    if (history.length > MAX_MESSAGES_PER_SESSION) {
+      history.splice(0, history.length - MAX_MESSAGES_PER_SESSION)
     }
-    this.messagesByWorkspace.set(workspaceId, history)
     this.ctx.events.emit('ai:message', { workspaceId })
 
     const activeTabId = this.options.bridge.getActiveTabId(workspaceId)
@@ -537,18 +882,20 @@ export class AgentService implements IKernelModule, IAgentRuntime {
             ],
           }
 
+        const replyTs = Date.now()
         history.push({
           id: `msg_${randomUUID().slice(0, 8)}`,
           workspaceId,
+          sessionId: session.id,
           role: 'assistant',
           content: snap
             ? `已读取「${snap.title}」(${snap.elements.length} 个交互控件)。配置 LLM API Key 或本地 Ollama 后可自动执行完整推理与操作。`
             : '请先配置 LLM API Key 或启动本地 Ollama，即可在该工作区内执行 AI 自动化任务。',
           a2uiCard: assistantCard,
-          createdAt: Date.now(),
+          createdAt: replyTs,
         })
-        this.ctx.events.emit('ai:message', { workspaceId })
-        return this.getMessages(workspaceId)
+        session.updatedAt = replyTs
+        return session.messages.map((m) => structuredClone(m))
       }
 
       const wsFetch = this.options.getFetchForWorkspace?.(workspaceId) ?? fetch
@@ -572,7 +919,7 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         ? rawToolDecls.filter((t) => allowedToolSet.has(t.name))
         : rawToolDecls
 
-      const recentHistory = history.filter((m) => !m.isError).slice(-10)
+      const recentHistory = buildCleanLlmHistory(history)
       const imageMsgIndices: number[] = []
       recentHistory.forEach((m, idx) => {
         if (m.role === 'user' && m.attachments?.some((att) => att.kind === 'image')) {
@@ -656,6 +1003,7 @@ export class AgentService implements IKernelModule, IAgentRuntime {
             this.pendingConfirmations.set(nonce, {
               nonce,
               workspaceId,
+              sessionId: session.id,
               toolName: call.name,
               args: structuredClone(call.arguments ?? {}),
               allowedToolSet: allowedToolSet ? new Set(allowedToolSet) : undefined,
@@ -693,31 +1041,38 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         }
       }
 
+      const replyTs = Date.now()
       history.push({
         id: `msg_${randomUUID().slice(0, 8)}`,
         workspaceId,
+        sessionId: session.id,
         role: 'assistant',
         content: finalReply || '已完成当前工作区任务。',
         a2uiCard: detectedCard,
-        createdAt: Date.now(),
+        createdAt: replyTs,
       })
+      session.updatedAt = replyTs
     } catch (err) {
+      const errTs = Date.now()
       history.push({
         id: `msg_${randomUUID().slice(0, 8)}`,
         workspaceId,
+        sessionId: session.id,
         role: 'assistant',
         isError: true,
         content: formatSafeAgentError(err),
-        createdAt: Date.now(),
+        createdAt: errTs,
       })
+      session.updatedAt = errTs
     } finally {
       if (activeTabId) {
         await this.options.bridge.setTabAiBusy(workspaceId, activeTabId, false)
       }
+      await this.persistWorkspaceSessions(workspaceId)
       this.ctx.events.emit('ai:message', { workspaceId })
     }
 
-    return this.getMessages(workspaceId)
+    return session.messages.map((m) => structuredClone(m))
   }
 
   async runBatchJob(input: RunBatchJobInput): Promise<BatchJob> {

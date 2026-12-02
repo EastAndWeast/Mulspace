@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -883,5 +883,202 @@ scope: ws_1
     expect(Array.isArray(userMsgs[2]?.content)).toBe(true)
 
     await kernel.stop()
+  })
+
+  it('prevents poisoned error history, retries vision without tools on HTTP 400, and gives clear errors', async () => {
+    const dir = await makeTempDir()
+    const storage = new JsonStorageRepository(dir)
+    const kernel = new BrowserKernel()
+    const wsService = new WorkspaceService(storage)
+
+    let callIndex = 0
+    const recordedPayloads: Array<Record<string, unknown>> = []
+    let providerCfg: LLMProviderConfig = {
+      id: 'openai_1',
+      name: 'OpenAI',
+      kind: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-valid-key',
+      model: 'deepseek-chat',
+      enabled: true,
+    }
+
+    const wsFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      const payload = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      recordedPayloads.push(payload)
+      callIndex += 1
+      // Call 1: image + tools -> 400 generic -> triggers retry #2 without tools
+      if (callIndex === 1) {
+        return new Response(
+          JSON.stringify({ error: { message: 'unknown variant image_url, expected a string' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      // Call 2: next text turn after failed image turn -> should succeed and have NO failed image in messages!
+      if (callIndex === 2) {
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: 'text-ok' } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      // Call 3: vision with tools returns non-vision 400 -> retries without tools (Call 4) and succeeds!
+      if (callIndex === 3) {
+        return new Response(
+          JSON.stringify({ error: { message: 'tools are not supported for multimodal requests' } }),
+          { status: 400, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'vision-retry-ok' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }) as typeof fetch
+
+    const agent = new AgentService(storage, {
+      getWorkspaces: () => wsService.list(),
+      getWorkspace: (id) => wsService.get(id),
+      getActiveLlmProvider: () => providerCfg,
+      getMcpHostConfig: () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      updateMcpHostConfig: async () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      getFetchForWorkspace: () => wsFetch,
+      bridge: createMockBridge([]),
+    })
+
+    kernel.use(wsService).use(agent)
+    await kernel.start()
+    const ws = await wsService.create({ name: 'ErrWS', icon: '🛠', seedColor: '#2563EB' })
+
+    const img: AgentAttachment = {
+      id: 'att_img',
+      kind: 'image',
+      name: 'pic.png',
+      mimeType: 'image/png',
+      sizeBytes: 64,
+      dataUrl: 'data:image/png;base64,AAAA',
+    }
+
+    // 1. Vision unsupported on non-vision model returns clear Chinese hint
+    const msgs1 = await agent.sendMessage(ws.id, '这个是啥', undefined, undefined, [img])
+    expect(msgs1[msgs1.length - 1]?.isError).toBe(true)
+    expect(msgs1[msgs1.length - 1]?.content).toContain('不支持图片输入')
+
+    // 2. Follow-up plain text must NOT re-send Turn 1's failed image
+    const msgs2 = await agent.sendMessage(ws.id, '为啥报错?')
+    expect(msgs2[msgs2.length - 1]?.isError).toBeUndefined()
+    expect(msgs2[msgs2.length - 1]?.content).toBe('text-ok')
+    const turn2PayloadMsgs = recordedPayloads[1]?.messages as Array<{ role: string; content: unknown }>
+    const turn2Users = turn2PayloadMsgs.filter((m) => m.role === 'user')
+    expect(turn2Users).toHaveLength(1)
+    expect(turn2Users[0]?.content).toBe('为啥报错?')
+
+    // 3. Gateway rejects image+tools with 400 -> automatic retry without tools succeeds
+    const msgs3 = await agent.sendMessage(ws.id, '再看下截图', undefined, undefined, [img])
+    expect(msgs3[msgs3.length - 1]?.content).toBe('vision-retry-ok')
+    expect(recordedPayloads[2]?.tools).toBeDefined()
+    expect(recordedPayloads[3]?.tools).toBeUndefined()
+
+    // 4. Corrupt enc:v1: / masked API key gives clear guidance
+    providerCfg = { ...providerCfg, apiKey: 'enc:v1:broken-cipher' }
+    const msgs4 = await agent.sendMessage(ws.id, 'hi')
+    expect(msgs4[msgs4.length - 1]?.content).toContain('API Key 解密失败')
+
+    await kernel.stop()
+  })
+
+  it('persists multiple AI sessions per workspace locally and restores them across restarts', async () => {
+    const dir = await makeTempDir()
+    const sessionsDir = join(dir, 'ai-sessions')
+    const storage = new JsonStorageRepository(dir)
+    const kernel1 = new BrowserKernel()
+    const wsService1 = new WorkspaceService(storage)
+
+    const createAgent = (wsService: WorkspaceService) =>
+      new AgentService(storage, {
+        sessionsDir,
+        getWorkspaces: () => wsService.list(),
+        getWorkspace: (id) => wsService.get(id),
+        getActiveLlmProvider: () => ({
+          id: 'p1',
+          name: 'OpenAI',
+          kind: 'openai-compatible',
+          baseUrl: 'https://api.example.com/v1',
+          apiKey: 'sk-test',
+          model: 'gpt-4o',
+          enabled: true,
+        }),
+        getMcpHostConfig: () => ({
+          enabled: false,
+          port: 0,
+          authToken: 'tok',
+          allowedWorkspaceIds: 'all',
+        }),
+        updateMcpHostConfig: async () => ({
+          enabled: false,
+          port: 0,
+          authToken: 'tok',
+          allowedWorkspaceIds: 'all',
+        }),
+        getFetchForWorkspace: () =>
+          (async (_input: string | URL | Request, init?: RequestInit) => {
+            const body = JSON.parse(String(init?.body ?? '{}')) as {
+              messages?: Array<{ role: string; content: string }>
+            }
+            const last = body.messages?.[body.messages.length - 1]?.content ?? ''
+            return new Response(
+              JSON.stringify({ choices: [{ message: { content: `reply:${last}` } }] }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            )
+          }) as typeof fetch,
+        bridge: createMockBridge([]),
+      })
+
+    const agent1 = createAgent(wsService1)
+    kernel1.use(wsService1).use(agent1)
+    await kernel1.start()
+
+    const ws = await wsService1.create({ name: 'PersistWS', icon: '💬', seedColor: '#1F5AE0' })
+    await agent1.sendMessage(ws.id, '第一段对话问题')
+    const s2 = await agent1.createSession(ws.id)
+    await agent1.sendMessage(ws.id, '第二段对话内容')
+    await agent1.renameSession(ws.id, s2.session.id, '研究任务')
+
+    const listed1 = agent1.listSessions(ws.id)
+    expect(listed1.sessions).toHaveLength(2)
+    expect(listed1.activeSessionId).toBe(s2.session.id)
+    await kernel1.stop()
+
+    // Restart with a fresh kernel & AgentService reading the same sessionsDir
+    const kernel2 = new BrowserKernel()
+    const wsService2 = new WorkspaceService(storage)
+    const agent2 = createAgent(wsService2)
+    kernel2.use(wsService2).use(agent2)
+    await kernel2.start()
+
+    const listed2 = agent2.listSessions(ws.id)
+    expect(listed2.sessions).toHaveLength(2)
+    expect(listed2.activeSessionId).toBe(s2.session.id)
+    expect(agent2.getMessages(ws.id).some((m) => m.content === 'reply:第二段对话内容')).toBe(true)
+
+    // Switch back to the first session and confirm its messages are preserved
+    const firstId = listed2.sessions.find((s) => s.id !== s2.session.id)!.id
+    const switched = await agent2.switchSession(ws.id, firstId)
+    expect(switched.session.title).toBe('第一段对话问题')
+    expect(switched.session.messages.some((m) => m.content === 'reply:第一段对话问题')).toBe(true)
+
+    // Delete workspace clears persisted session file
+    await wsService2.delete(ws.id)
+    await kernel2.stop()
+    const remainingFiles = await readdir(sessionsDir)
+    expect(remainingFiles.some((f) => f.includes(ws.id))).toBe(false)
   })
 })

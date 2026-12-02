@@ -85,6 +85,7 @@ export interface AgentAttachment {
 export interface AgentMessage {
   id: string
   workspaceId: WorkspaceId
+  sessionId?: string
   role: 'user' | 'assistant' | 'tool'
   content: string
   attachments?: AgentAttachment[]
@@ -92,6 +93,29 @@ export interface AgentMessage {
   a2uiCard?: AgentA2UICard
   isError?: boolean
   createdAt: number
+}
+
+export interface AgentSession {
+  id: string
+  workspaceId: WorkspaceId
+  title: string
+  messages: AgentMessage[]
+  createdAt: number
+  updatedAt: number
+}
+
+export interface AgentSessionSummary {
+  id: string
+  workspaceId: WorkspaceId
+  title: string
+  messageCount: number
+  createdAt: number
+  updatedAt: number
+}
+
+export interface AgentSessionsState {
+  activeSessionId: string
+  sessions: AgentSessionSummary[]
 }
 
 export interface BatchJobResult {

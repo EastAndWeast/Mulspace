@@ -42,6 +42,7 @@ import {
   WebContentsView,
   clipboard,
   dialog,
+  nativeImage,
   screen,
   session,
   shell,
@@ -51,7 +52,18 @@ import {
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
-import { computeFullPageCaptureClip } from './capture-utils.js'
+import {
+  buildPrepareLongCaptureScript,
+  buildScrollLongCaptureScript,
+  computeStitchCrop,
+  HIDE_FIXED_OVERLAYS_SCRIPT,
+  LONG_CAPTURE_WORLD_ID,
+  MAX_FULL_PAGE_CSS_HEIGHT,
+  MAX_FULL_PAGE_FRAMES,
+  RESTORE_LONG_CAPTURE_SCRIPT,
+  stitchBitmapSlices,
+  type BitmapSlice,
+} from './capture-utils.js'
 import {
   buildChromeContextMenuTemplate,
   buildPageContextMenuTemplate,
@@ -59,7 +71,7 @@ import {
   buildTabContextMenuTemplate,
 } from './context-menu.js'
 import { DownloadManager, isDangerousDownloadFile } from './download-manager.js'
-import { buildLoadErrorHtml } from './error-page.js'
+import { buildLoadErrorHtml, buildTabCrashedHtml } from './error-page.js'
 import type { HistoryService } from './history-service.js'
 import { normalizeCredentialOrigin, PasswordVault } from './password-vault.js'
 import {
@@ -144,6 +156,7 @@ export class BrowserWindowManager
   >()
   private readonly pendingLoadUrls = new Map<TabId, string>()
   private readonly failedTabUrls = new Map<TabId, string>()
+  private readonly tabNavSeq = new Map<TabId, number>()
   private readonly permissionStore = new WorkspacePermissionStore()
   private readonly pendingPermissionPrompts = new Map<string, Promise<boolean>>()
   private readonly lastAppliedIsolation = new Map<WorkspaceId, string>()
@@ -163,6 +176,7 @@ export class BrowserWindowManager
   private lastCopiedPassword: string | null = null
   private isQuitting = false
   private chromeCspInstalled = false
+  private onCrashLog?: (kind: string, detail: unknown) => void
 
   private cachedWorkspaces: Workspace[] | null = null
   private cachedThemes: ReturnType<typeof defaultThemeRegistry.list> | null = null
@@ -225,20 +239,55 @@ export class BrowserWindowManager
     return this.downloadManager
   }
 
+  setCrashLogger(logger: (kind: string, detail: unknown) => void): void {
+    this.onCrashLog = logger
+  }
+
+  private bumpTabNavSeq(tabId: TabId): number {
+    const next = (this.tabNavSeq.get(tabId) ?? 0) + 1
+    this.tabNavSeq.set(tabId, next)
+    return next
+  }
+
+  private scheduleTabLoadUrl(
+    tabId: TabId,
+    wc: WebContents,
+    targetUrl: string,
+    options?: { stopFirst?: boolean },
+  ): void {
+    const seq = this.bumpTabNavSeq(tabId)
+    setImmediate(() => {
+      if (wc.isDestroyed()) return
+      if (this.tabNavSeq.get(tabId) !== seq) return
+      if (options?.stopFirst) {
+        try {
+          wc.stop()
+        } catch {
+          // Ignore stop errors if WebContents is transitioning
+        }
+      }
+      void wc.loadURL(targetUrl).catch(() => undefined)
+    })
+  }
+
   async openDownloadWithPrompt(downloadId: string): Promise<string> {
     const record = this.downloadManager.list().find((d) => d.id === downloadId)
     if (!record?.savePath) return '文件不存在'
     if (isDangerousDownloadFile(record.savePath)) {
       const parentWin = this.getPrimaryBaseWindow()
-      const res = await dialog.showMessageBox(parentWin!, {
-        type: 'warning',
+      const msgOptions = {
+        type: 'warning' as const,
         title: '打开可执行文件确认',
         message: `文件「${record.fileName}」属于可执行程序或脚本类型，运行不明来源的文件存在安全风险。`,
         detail: `保存路径：${record.savePath}`,
         buttons: ['取消', '仍要打开'],
         defaultId: 0,
         cancelId: 0,
-      })
+      }
+      const res =
+        parentWin && !parentWin.isDestroyed()
+          ? await dialog.showMessageBox(parentWin, msgOptions)
+          : await dialog.showMessageBox(msgOptions)
       if (res.response !== 1) {
         return '已取消打开'
       }
@@ -535,22 +584,26 @@ export class BrowserWindowManager
     if (this.proxyBlockHookedPartitions.has(partition)) return
     this.proxyBlockHookedPartitions.add(partition)
     ses.webRequest.onBeforeRequest((details, callback) => {
-      if (!this.blockedProxyReasonByPartition.has(partition)) {
+      try {
+        if (!this.blockedProxyReasonByPartition.has(partition)) {
+          callback({})
+          return
+        }
+        const u = details.url
+        if (
+          u.startsWith('data:') ||
+          u.startsWith('about:') ||
+          u.startsWith('chrome-extension:') ||
+          u.startsWith('devtools:') ||
+          u.startsWith('http://mulspace.internal/')
+        ) {
+          callback({})
+          return
+        }
+        callback({ cancel: true })
+      } catch {
         callback({})
-        return
       }
-      const u = details.url
-      if (
-        u.startsWith('data:') ||
-        u.startsWith('about:') ||
-        u.startsWith('chrome-extension:') ||
-        u.startsWith('devtools:') ||
-        u.startsWith('http://mulspace.internal/')
-      ) {
-        callback({})
-        return
-      }
-      callback({ cancel: true })
     })
   }
 
@@ -773,6 +826,38 @@ export class BrowserWindowManager
 
     this.windows.set(windowId, managed)
     this.chromeWebContentsToWindowId.set(chromeView.webContents.id, windowId)
+
+    let chromeCrashCount = 0
+    let chromeCrashWindowStart = 0
+    chromeView.webContents.on('render-process-gone', (_event, details) => {
+      if (details.reason === 'clean-exit') return
+      this.onCrashLog?.('chrome-render-process-gone', {
+        windowId,
+        reason: details.reason,
+        exitCode: details.exitCode,
+      })
+      if (baseWindow.isDestroyed() || chromeView.webContents.isDestroyed()) return
+      const now = Date.now()
+      if (now - chromeCrashWindowStart > 30_000) {
+        chromeCrashWindowStart = now
+        chromeCrashCount = 0
+      }
+      if (chromeCrashCount >= 2) return
+      chromeCrashCount += 1
+      setTimeout(() => {
+        if (baseWindow.isDestroyed() || chromeView.webContents.isDestroyed()) return
+        chromeView.webContents.once('did-finish-load', () => {
+          if (!baseWindow.isDestroyed()) {
+            this.pushSnapshotToWindow(windowId, true)
+          }
+        })
+        const devUrl = is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined
+        const loadTask = devUrl
+          ? chromeView.webContents.loadURL(devUrl)
+          : chromeView.webContents.loadFile(join(__dirname, '../renderer/index.html'))
+        void loadTask.catch(() => undefined)
+      }, 250)
+    })
 
     chromeView.webContents.on('context-menu', (_event, params) => {
       const items = buildChromeContextMenuTemplate(
@@ -1392,6 +1477,7 @@ export class BrowserWindowManager
     this.pendingProxyActionTokens.delete(tabId)
     this.pendingLoadUrls.delete(tabId)
     this.failedTabUrls.delete(tabId)
+    this.tabNavSeq.delete(tabId)
   }
 
   private async promptWorkspacePermission(
@@ -1461,23 +1547,31 @@ export class BrowserWindowManager
     })
 
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
-      callback({
-        requestHeaders: applyClientHintHeaders(
-          details.requestHeaders,
-          this.getClientHintsForWorkspace(workspaceId),
-        ),
-      })
+      try {
+        callback({
+          requestHeaders: applyClientHintHeaders(
+            details.requestHeaders,
+            this.getClientHintsForWorkspace(workspaceId),
+          ),
+        })
+      } catch {
+        callback({ requestHeaders: details.requestHeaders })
+      }
     })
 
     if (shouldDisableWebAuthnForPlatform()) {
       ses.webRequest.onHeadersReceived((details, callback) => {
-        if (!isWebAuthnPolicyTarget(details.resourceType, details.url)) {
+        try {
+          if (!isWebAuthnPolicyTarget(details.resourceType, details.url)) {
+            callback({})
+            return
+          }
+          callback({
+            responseHeaders: applyDisabledWebAuthnPermissionsPolicy(details.responseHeaders),
+          })
+        } catch {
           callback({})
-          return
         }
-        callback({
-          responseHeaders: applyDisabledWebAuthnPermissionsPolicy(details.responseHeaders),
-        })
       })
     }
 
@@ -1487,43 +1581,65 @@ export class BrowserWindowManager
       callback(-3)
     })
 
-    ses.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) =>
-      this.permissionStore.checkPermission(
-        workspaceId,
-        permission,
-        requestingOrigin,
-        details,
-        webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined,
-      ),
-    )
+    ses.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
+      try {
+        return this.permissionStore.checkPermission(
+          workspaceId,
+          permission,
+          requestingOrigin,
+          details,
+          webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined,
+        )
+      } catch {
+        return false
+      }
+    })
 
     ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
-      if (AUTO_ALLOWED_PERMISSIONS.has(permission)) {
-        callback(true)
-        return
-      }
-      if (!PROMPTABLE_PERMISSIONS.has(permission)) {
+      try {
+        if (AUTO_ALLOWED_PERMISSIONS.has(permission)) {
+          callback(true)
+          return
+        }
+        if (!PROMPTABLE_PERMISSIONS.has(permission)) {
+          callback(false)
+          return
+        }
+        const wcUrl = webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined
+        const origin = normalizePermissionOrigin(details?.requestingUrl, wcUrl)
+        if (!origin) {
+          callback(false)
+          return
+        }
+        const decision = this.permissionStore.getDecision(workspaceId, origin, permission)
+        if (decision === 'granted') {
+          callback(true)
+          return
+        }
+        if (decision === 'denied') {
+          callback(false)
+          return
+        }
+        void this.promptWorkspacePermission(workspaceId, origin, permission).then(
+          (allowed) => callback(allowed),
+          () => callback(false),
+        )
+      } catch {
         callback(false)
-        return
       }
-      const origin = normalizePermissionOrigin(
-        details?.requestingUrl,
-        webContents.isDestroyed() ? undefined : webContents.getURL(),
-      )
-      if (!origin) {
-        callback(false)
-        return
-      }
-      const decision = this.permissionStore.getDecision(workspaceId, origin, permission)
-      if (decision === 'granted') {
-        callback(true)
-        return
-      }
-      if (decision === 'denied') {
-        callback(false)
-        return
-      }
-      void this.promptWorkspacePermission(workspaceId, origin, permission).then(callback)
+    })
+
+    ses.on('select-hid-device', (event, _details, callback) => {
+      event.preventDefault()
+      callback(null)
+    })
+    ses.on('select-usb-device', (event, _details, callback) => {
+      event.preventDefault()
+      callback()
+    })
+    ses.on('select-serial-port', (event, _portList, _webContents, callback) => {
+      event.preventDefault()
+      callback('')
     })
   }
 
@@ -1563,11 +1679,12 @@ export class BrowserWindowManager
       })
     }
 
-    setImmediate(() => {
-      if (wc.isDestroyed()) return
-      wc.stop()
-      void wc.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => undefined)
-    })
+    this.scheduleTabLoadUrl(
+      matchedTabId,
+      wc,
+      `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
+      { stopFirst: true },
+    )
   }
 
   async captureSnapshot(tabId: TabId): Promise<Partial<TabSnapshot> | null> {
@@ -1647,6 +1764,7 @@ export class BrowserWindowManager
         )
         return
       }
+      this.bumpTabNavSeq(tabId)
       void activeView.webContents.loadURL(targetUrl).catch(() => undefined)
     }
 
@@ -1674,6 +1792,7 @@ export class BrowserWindowManager
   reload(tabId: TabId, ignoreCache = false): void {
     const view = this.tabViews.get(tabId)
     if (!view || view.webContents.isDestroyed()) return
+    this.bumpTabNavSeq(tabId)
     const failedUrl = this.failedTabUrls.get(tabId)
     if (failedUrl && view.webContents.getURL().startsWith('data:text/html')) {
       void view.webContents
@@ -2166,7 +2285,12 @@ export class BrowserWindowManager
       url: targetUrl,
       title: '代理未就绪，已阻断访问',
     })
-    void wc.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => undefined)
+    this.scheduleTabLoadUrl(
+      tabId,
+      wc,
+      `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
+      { stopFirst: true },
+    )
   }
 
   async clearWorkspaceData(workspaceId: WorkspaceId): Promise<void> {
@@ -2529,47 +2653,240 @@ export class BrowserWindowManager
       throw new Error('没有可截图的页面视图')
     }
 
+    const captureFrame = async (): Promise<Electron.NativeImage> => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const img = await targetWc.capturePage()
+          if (!img.isEmpty()) return img
+        } catch {
+          // Retry once if surface is momentarily swapping
+        }
+        if (attempt === 0) {
+          await new Promise((resolve) => setTimeout(resolve, 120))
+          if (targetWc.isDestroyed()) break
+        }
+      }
+      return targetWc.capturePage()
+    }
+
     if (mode === 'full-page' && isWebTab) {
-      const wasAttached = targetWc.debugger.isAttached()
-      try {
-        if (!wasAttached) {
-          targetWc.debugger.attach('1.3')
-        }
-        const metrics = (await targetWc.debugger.sendCommand('Page.getLayoutMetrics')) as {
-          cssContentSize?: { width?: number; height?: number }
-          contentSize?: { width?: number; height?: number }
-        }
-        const rawW = metrics.cssContentSize?.width ?? metrics.contentSize?.width ?? 0
-        const rawH = metrics.cssContentSize?.height ?? metrics.contentSize?.height ?? 0
-        const dpr = win ? screen.getDisplayMatching(win.baseWindow.getBounds()).scaleFactor : 1
-        const clip = computeFullPageCaptureClip(rawW, rawH, dpr)
-        const shot = (await targetWc.debugger.sendCommand('Page.captureScreenshot', {
-          format: 'png',
-          fromSurface: true,
-          captureBeyondViewport: true,
-          clip,
-        })) as { data?: string }
-        if (shot?.data) {
-          return {
-            dataUrl: `data:image/png;base64,${shot.data}`,
-            width: Math.round(clip.width * clip.scale),
-            height: Math.round(clip.height * clip.scale),
+      let prepared:
+        | {
+            kind: 'window' | 'container' | 'none'
+            viewportWidth: number
+            viewportHeight: number
+            scrollHeight: number
+            containerTop: number
+            containerHeight: number
           }
-        }
+        | undefined
+      try {
+        prepared = (await targetWc.executeJavaScriptInIsolatedWorld(LONG_CAPTURE_WORLD_ID, [
+          { code: buildPrepareLongCaptureScript() },
+        ])) as typeof prepared
       } catch {
-        // Fallback to viewport capture below if CDP full-page capture fails
-      } finally {
-        if (!wasAttached && !targetWc.isDestroyed() && targetWc.debugger.isAttached()) {
+        prepared = undefined
+      }
+
+      if (prepared && prepared.kind !== 'none') {
+        const effectivePageH = Math.min(prepared.scrollHeight, MAX_FULL_PAGE_CSS_HEIGHT)
+        const visibleH =
+          prepared.kind === 'container' ? prepared.containerHeight : prepared.viewportHeight
+
+        if (effectivePageH > visibleH + 20) {
           try {
-            targetWc.debugger.detach()
+            await new Promise((resolve) => setTimeout(resolve, 160))
+            const firstImgRaw = await captureFrame()
+            const firstRawSize = firstImgRaw.getSize()
+            if (firstRawSize.width > 0 && firstRawSize.height > 0) {
+              const dpr = win ? screen.getDisplayMatching(win.baseWindow.getBounds()).scaleFactor : 1
+              const downsample = dpr > 1 && effectivePageH > 5000 ? 0.5 : 1
+              const frame0Img =
+                downsample < 1
+                  ? firstImgRaw.resize({ width: Math.max(1, Math.round(firstRawSize.width * downsample)) })
+                  : firstImgRaw
+              const frame0Size = frame0Img.getSize()
+              const targetPixelWidth = frame0Size.width
+
+              const isContainer = prepared.kind === 'container'
+              const crop0 = computeStitchCrop({
+                frameHeightPx: frame0Size.height,
+                viewportHeightCss: prepared.viewportHeight,
+                actualScrollCss: 0,
+                coveredBottomCss: 0,
+                isFirstFrame: true,
+                ...(isContainer
+                  ? {
+                      containerTopCss: prepared.containerTop,
+                      containerHeightCss: prepared.containerHeight,
+                    }
+                  : {}),
+              })
+
+              const slices: BitmapSlice[] = [
+                {
+                  width: frame0Size.width,
+                  height: frame0Size.height,
+                  bitmap: frame0Img.toBitmap(),
+                  cropTopPx: crop0.cropTopPx,
+                  cropHeightPx: crop0.cropHeightPx,
+                },
+              ]
+              let coveredBottomCss = crop0.nextCoveredBottomCss
+              let prevActualY = 0
+              let latestImg = frame0Img
+              let latestMetrics = {
+                viewportHeight: prepared.viewportHeight,
+                containerTop: prepared.containerTop,
+                containerHeight: prepared.containerHeight,
+              }
+
+              for (let step = 1; step < MAX_FULL_PAGE_FRAMES; step++) {
+                if (targetWc.isDestroyed()) break
+                if (coveredBottomCss >= Math.min(prepared.scrollHeight, MAX_FULL_PAGE_CSS_HEIGHT) - 2) {
+                  break
+                }
+                if (step === 1) {
+                  await targetWc
+                    .executeJavaScriptInIsolatedWorld(LONG_CAPTURE_WORLD_ID, [
+                      { code: HIDE_FIXED_OVERLAYS_SCRIPT },
+                    ])
+                    .catch(() => undefined)
+                }
+
+                const scrollRes = (await targetWc.executeJavaScriptInIsolatedWorld(
+                  LONG_CAPTURE_WORLD_ID,
+                  [{ code: buildScrollLongCaptureScript(coveredBottomCss) }],
+                )) as {
+                  actualY: number
+                  scrollHeight: number
+                  viewportHeight: number
+                  containerTop: number
+                  containerHeight: number
+                } | null
+
+                if (!scrollRes || scrollRes.actualY <= prevActualY + 1) {
+                  break
+                }
+                prevActualY = scrollRes.actualY
+                latestMetrics = {
+                  viewportHeight: scrollRes.viewportHeight,
+                  containerTop: scrollRes.containerTop,
+                  containerHeight: scrollRes.containerHeight,
+                }
+
+                // Allow lazy-loaded images & compositor frame to paint cleanly
+                await new Promise((resolve) => setTimeout(resolve, 180))
+                if (targetWc.isDestroyed()) break
+
+                const stepRaw = await captureFrame()
+                const stepRawSize = stepRaw.getSize()
+                if (stepRawSize.width <= 0 || stepRawSize.height <= 0) break
+
+                const stepImg =
+                  stepRawSize.width !== targetPixelWidth
+                    ? stepRaw.resize({ width: targetPixelWidth })
+                    : stepRaw
+                const stepSize = stepImg.getSize()
+                latestImg = stepImg
+
+                const crop = computeStitchCrop({
+                  frameHeightPx: stepSize.height,
+                  viewportHeightCss: scrollRes.viewportHeight,
+                  actualScrollCss: scrollRes.actualY,
+                  coveredBottomCss,
+                  isFirstFrame: false,
+                  ...(isContainer
+                    ? {
+                        containerTopCss: scrollRes.containerTop,
+                        containerHeightCss: scrollRes.containerHeight,
+                      }
+                    : {}),
+                })
+                coveredBottomCss = crop.nextCoveredBottomCss
+                if (crop.cropHeightPx > 0) {
+                  slices.push({
+                    width: stepSize.width,
+                    height: stepSize.height,
+                    bitmap: stepImg.toBitmap(),
+                    cropTopPx: crop.cropTopPx,
+                    cropHeightPx: crop.cropHeightPx,
+                  })
+                }
+
+                const cappedMax = Math.min(scrollRes.scrollHeight, MAX_FULL_PAGE_CSS_HEIGHT)
+                if (coveredBottomCss >= cappedMax - 2) {
+                  break
+                }
+              }
+
+              // Include any bottom footer below an inner scroll container
+              if (isContainer) {
+                const latestSize = latestImg.getSize()
+                const scaleY = latestSize.height / Math.max(1, latestMetrics.viewportHeight)
+                const footerStartPx = Math.round(
+                  (latestMetrics.containerTop + latestMetrics.containerHeight) * scaleY,
+                )
+                const footerHeightPx = latestSize.height - footerStartPx
+                if (footerHeightPx > 4) {
+                  slices.push({
+                    width: latestSize.width,
+                    height: latestSize.height,
+                    bitmap: latestImg.toBitmap(),
+                    cropTopPx: footerStartPx,
+                    cropHeightPx: footerHeightPx,
+                  })
+                }
+              }
+
+              if (slices.length === 1) {
+                return {
+                  dataUrl: frame0Img.toDataURL(),
+                  width: frame0Size.width,
+                  height: frame0Size.height,
+                }
+              }
+
+              const stitched = stitchBitmapSlices(slices)
+              if (stitched.width > 0 && stitched.height > 0) {
+                const outImg = nativeImage.createFromBitmap(stitched.bitmap, {
+                  width: stitched.width,
+                  height: stitched.height,
+                })
+                if (!outImg.isEmpty()) {
+                  return {
+                    dataUrl: outImg.toDataURL(),
+                    width: stitched.width,
+                    height: stitched.height,
+                  }
+                }
+              }
+            }
           } catch {
-            // ignore detach failure
+            // Fall through cleanly to viewport capture below
+          } finally {
+            if (!targetWc.isDestroyed()) {
+              await targetWc
+                .executeJavaScriptInIsolatedWorld(LONG_CAPTURE_WORLD_ID, [
+                  { code: RESTORE_LONG_CAPTURE_SCRIPT },
+                ])
+                .catch(() => undefined)
+            }
+          }
+        } else {
+          // Short page (no scroll needed) -> clean up state and fall through to fast viewport capture
+          if (!targetWc.isDestroyed()) {
+            await targetWc
+              .executeJavaScriptInIsolatedWorld(LONG_CAPTURE_WORLD_ID, [
+                { code: RESTORE_LONG_CAPTURE_SCRIPT },
+              ])
+              .catch(() => undefined)
           }
         }
       }
     }
 
-    const image = await targetWc.capturePage()
+    const image = await captureFrame()
     const size = image.getSize()
     return {
       dataUrl: image.toDataURL(),
@@ -2817,10 +3134,14 @@ export class BrowserWindowManager
 
     const childWc = oauthView.webContents
     const effectiveUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
-    if (!childWc.isDestroyed()) {
-      childWc.setUserAgent(effectiveUa)
-      if (ws?.isolation.webrtcPolicy) {
-        childWc.setWebRTCIPHandlingPolicy(ws.isolation.webrtcPolicy)
+    if (childWc && !childWc.isDestroyed()) {
+      try {
+        childWc.setUserAgent(effectiveUa)
+        if (ws?.isolation.webrtcPolicy) {
+          childWc.setWebRTCIPHandlingPolicy(ws.isolation.webrtcPolicy)
+        }
+      } catch {
+        // Ignore transient WebContents setup error
       }
       childWc.on('will-navigate', (event, navUrl) => {
         if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true })) {
@@ -2854,7 +3175,7 @@ export class BrowserWindowManager
       if (!originBarView.webContents.isDestroyed()) {
         originBarView.webContents.close({ waitForBeforeUnload: false })
       }
-      if (!childWc.isDestroyed()) {
+      if (childWc && !childWc.isDestroyed()) {
         childWc.close({ waitForBeforeUnload: false })
       }
     })
@@ -2948,31 +3269,45 @@ export class BrowserWindowManager
       }
     })
 
-    wc.on('certificate-error', (event, url, error, certificate, callback) => {
-      let hostname = ''
-      try {
-        hostname = new URL(url).hostname.toLowerCase()
-      } catch {
-        hostname = ''
+    wc.on('did-start-navigation', (details) => {
+      if (details.isMainFrame && details.url && !details.url.startsWith('data:')) {
+        this.bumpTabNavSeq(tabId)
       }
-      if (hostname && this.allowedInsecureCertByTab.get(tabId)?.hostname === hostname) {
-        event.preventDefault()
-        callback(true)
+    })
+
+    wc.on('certificate-error', (event, url, error, certificate, callback) => {
+      if (wc.isDestroyed()) {
+        callback(false)
         return
       }
-      const currentWcUrl = wc.getURL()
-      const isMainNavigation = wc.isLoadingMainFrame() || !currentWcUrl || url === currentWcUrl
-      if (hostname && isMainNavigation) {
-        this.pendingCertErrors.set(tabId, {
-          hostname,
-          url,
-          error,
-          subject: certificate?.subjectName,
-          issuer: certificate?.issuerName,
-          token: randomUUID(),
-        })
+      try {
+        let hostname = ''
+        try {
+          hostname = new URL(url).hostname.toLowerCase()
+        } catch {
+          hostname = ''
+        }
+        if (hostname && this.allowedInsecureCertByTab.get(tabId)?.hostname === hostname) {
+          event.preventDefault()
+          callback(true)
+          return
+        }
+        const currentWcUrl = wc.getURL()
+        const isMainNavigation = wc.isLoadingMainFrame() || !currentWcUrl || url === currentWcUrl
+        if (hostname && isMainNavigation) {
+          this.pendingCertErrors.set(tabId, {
+            hostname,
+            url,
+            error,
+            subject: certificate?.subjectName,
+            issuer: certificate?.issuerName,
+            token: randomUUID(),
+          })
+        }
+        callback(false)
+      } catch {
+        callback(false)
       }
-      callback(false)
     })
 
     wc.on('will-navigate', (event, navUrl) => {
@@ -3014,7 +3349,7 @@ export class BrowserWindowManager
         for (const winId of this.windows.keys()) {
           this.pushSnapshotToWindow(winId, true)
         }
-        void wc.loadURL(pending.url).catch(() => undefined)
+        this.scheduleTabLoadUrl(tabId, wc, pending.url)
         return
       }
       if (navUrl.startsWith('data:text/html')) return
@@ -3034,6 +3369,7 @@ export class BrowserWindowManager
     wc.on('did-navigate', syncNav)
     wc.on('did-navigate-in-page', syncNav)
     wc.on('page-title-updated', (_e, title) => {
+      if (wc.isDestroyed()) return
       const currentUrl = wc.getURL()
       if (currentUrl === NEW_TAB_URL) return
       const safeTitle = sanitizeTabTitle(title)
@@ -3041,30 +3377,33 @@ export class BrowserWindowManager
       void this.historyService?.updateMetadata(workspaceId, currentUrl, { title: safeTitle })
     })
     wc.on('page-favicon-updated', (_e, favicons) => {
+      if (wc.isDestroyed()) return
       const rawFavicon = favicons[0]
       if (!rawFavicon) return
       const pageUrlAtEvent = wc.getURL()
-      void this.fetchWorkspaceIconDataUrl(workspaceId, rawFavicon).then((dataUrl) => {
-        if (!dataUrl || wc.isDestroyed()) return
-        const safeFavicon = sanitizeFaviconUrl(dataUrl)
-        if (!safeFavicon) return
-        const currentUrl = wc.getURL()
-        let sameOrigin = currentUrl === pageUrlAtEvent
-        if (!sameOrigin && currentUrl && pageUrlAtEvent) {
-          try {
-            sameOrigin = new URL(currentUrl).origin === new URL(pageUrlAtEvent).origin
-          } catch {
-            sameOrigin = false
+      void this.fetchWorkspaceIconDataUrl(workspaceId, rawFavicon)
+        .then((dataUrl) => {
+          if (!dataUrl || wc.isDestroyed()) return
+          const safeFavicon = sanitizeFaviconUrl(dataUrl)
+          if (!safeFavicon) return
+          const currentUrl = wc.getURL()
+          let sameOrigin = currentUrl === pageUrlAtEvent
+          if (!sameOrigin && currentUrl && pageUrlAtEvent) {
+            try {
+              sameOrigin = new URL(currentUrl).origin === new URL(pageUrlAtEvent).origin
+            } catch {
+              sameOrigin = false
+            }
           }
-        }
-        if (pageUrlAtEvent && currentUrl && !currentUrl.startsWith('data:') && !sameOrigin) return
-        void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { faviconUrl: safeFavicon })
-        if (pageUrlAtEvent && !pageUrlAtEvent.startsWith('data:')) {
-          void this.historyService?.updateMetadata(workspaceId, pageUrlAtEvent, {
-            faviconUrl: safeFavicon,
-          })
-        }
-      })
+          if (pageUrlAtEvent && currentUrl && !currentUrl.startsWith('data:') && !sameOrigin) return
+          void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { faviconUrl: safeFavicon })
+          if (pageUrlAtEvent && !pageUrlAtEvent.startsWith('data:')) {
+            void this.historyService?.updateMetadata(workspaceId, pageUrlAtEvent, {
+              faviconUrl: safeFavicon,
+            })
+          }
+        })
+        .catch(() => undefined)
     })
     wc.on('did-start-loading', () => {
       void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { loading: true })
@@ -3139,7 +3478,53 @@ export class BrowserWindowManager
         url: validatedURL,
         title: '无法访问此网站',
       })
-      void wc.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`).catch(() => undefined)
+      this.scheduleTabLoadUrl(
+        tabId,
+        wc,
+        `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
+      )
+    })
+    wc.on('select-bluetooth-device', (event, _devices, callback) => {
+      event.preventDefault()
+      callback('')
+    })
+    wc.on('render-process-gone', (_event, details) => {
+      if (details.reason === 'clean-exit' || wc.isDestroyed()) return
+      const wcUrl = wc.getURL()
+      const currentTabUrl = this.tabLifecycle.getTab(workspaceId, tabId)?.url ?? ''
+      const lastUrl =
+        (wcUrl && !wcUrl.startsWith('data:') ? wcUrl : '') ||
+        this.failedTabUrls.get(tabId) ||
+        (currentTabUrl && !currentTabUrl.startsWith('data:') ? currentTabUrl : '')
+
+      this.onCrashLog?.('tab-render-process-gone', {
+        workspaceId,
+        tabId,
+        url: lastUrl,
+        reason: details.reason,
+        exitCode: details.exitCode,
+      })
+
+      if (lastUrl && !lastUrl.startsWith('data:')) {
+        this.failedTabUrls.set(tabId, lastUrl)
+      }
+      const ws = this.workspaceService.get(workspaceId)
+      const html = buildTabCrashedHtml({
+        url: lastUrl || 'about:blank',
+        reason: details.reason,
+        exitCode: details.exitCode,
+        workspaceName: ws?.name ?? workspaceId,
+      })
+      void this.tabLifecycle.updateTabMeta(workspaceId, tabId, {
+        loading: false,
+        ...(lastUrl ? { url: lastUrl } : {}),
+        title: '页面进程异常退出',
+      })
+      this.scheduleTabLoadUrl(
+        tabId,
+        wc,
+        `data:text/html;charset=utf-8,${encodeURIComponent(html)}`,
+      )
     })
     wc.on('media-started-playing', () => {
       void this.tabLifecycle.updateTabMeta(workspaceId, tabId, { audible: true })

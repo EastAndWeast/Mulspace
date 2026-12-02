@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { buildLoadErrorHtml } from '../error-page.js'
+import { buildLoadErrorHtml, buildTabCrashedHtml } from '../error-page.js'
 
 describe('error-page', () => {
   it('renders an actionable fail-closed proxy blocked page with escaped fields and no HTTP downgrade', () => {
@@ -35,5 +35,22 @@ describe('error-page', () => {
     expect(html).toContain('wb-proceed-unsafe')
     expect(html).toContain('仅本次导航')
     expect(html).not.toContain('改用 HTTP')
+  })
+
+  it('renders tab crash recovery HTML with reload button and escapes XSS payloads', () => {
+    const html = buildTabCrashedHtml({
+      url: 'https://wallet.dev.aurellix.com/?q="><script>alert(1)</script>',
+      reason: 'crashed<img src=x onerror=alert(2)>',
+      exitCode: -1073741819,
+      workspaceName: 'Aurellix<b>Space</b>',
+    })
+
+    expect(html).toContain('当前标签页进程异常退出')
+    expect(html).toContain('wb-reload-crashed-tab')
+    expect(html).toContain('-1073741819')
+    expect(html).toContain('Aurellix&lt;b&gt;Space&lt;/b&gt;')
+    expect(html).toContain('crashed&lt;img src=x onerror=alert(2)&gt;')
+    expect(html).not.toContain('<script>alert(1)</script>')
+    expect(html).not.toContain('<img src=x onerror=alert(2)>')
   })
 })

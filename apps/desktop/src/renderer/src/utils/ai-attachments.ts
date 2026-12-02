@@ -3,6 +3,8 @@ import type { AgentAttachment } from '@wb/contracts'
 export const MAX_AI_ATTACHMENTS = 6
 export const MAX_AI_IMAGE_BYTES = 4 * 1024 * 1024
 export const MAX_AI_IMAGE_DATA_URL_LEN = 5_800_000
+export const MAX_AI_OPTIMIZED_IMAGE_BYTES = 450 * 1024
+export const MAX_AI_OPTIMIZED_DATA_URL_LEN = 900_000
 export const MAX_AI_TEXT_FILE_BYTES = 2 * 1024 * 1024
 export const MAX_AI_TEXT_CHARS = 60_000
 
@@ -221,15 +223,35 @@ function readBlobAsDataUrl(blob: Blob): Promise<string> {
   })
 }
 
+function estimateDataUrlBytes(dataUrl: string, fallback: number): number {
+  const commaIdx = dataUrl.indexOf(',')
+  if (commaIdx < 0) return fallback
+  const b64Len = dataUrl.length - commaIdx - 1
+  return Math.max(1, Math.round((b64Len * 3) / 4))
+}
+
 async function compressImageDataUrlIfNeeded(
   dataUrl: string,
   mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif',
   rawSizeBytes: number,
-): Promise<{ dataUrl: string; mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif' } | null> {
-  if (rawSizeBytes <= MAX_AI_IMAGE_BYTES && dataUrl.length <= MAX_AI_IMAGE_DATA_URL_LEN) {
-    return { dataUrl, mimeType }
+): Promise<{
+  dataUrl: string
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+  sizeBytes: number
+} | null> {
+  if (
+    rawSizeBytes <= MAX_AI_OPTIMIZED_IMAGE_BYTES &&
+    dataUrl.length <= MAX_AI_OPTIMIZED_DATA_URL_LEN
+  ) {
+    return { dataUrl, mimeType, sizeBytes: rawSizeBytes }
+  }
+  if (mimeType === 'image/gif' && rawSizeBytes <= 2 * 1024 * 1024 && dataUrl.length <= MAX_AI_IMAGE_DATA_URL_LEN) {
+    return { dataUrl, mimeType, sizeBytes: rawSizeBytes }
   }
   if (typeof Image === 'undefined' || typeof document === 'undefined') {
+    if (rawSizeBytes <= MAX_AI_IMAGE_BYTES && dataUrl.length <= MAX_AI_IMAGE_DATA_URL_LEN) {
+      return { dataUrl, mimeType, sizeBytes: rawSizeBytes }
+    }
     return null
   }
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
@@ -238,9 +260,14 @@ async function compressImageDataUrlIfNeeded(
     el.onerror = () => reject(new Error('图片解码失败'))
     el.src = dataUrl
   }).catch(() => null)
-  if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null
+  if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+    if (rawSizeBytes <= MAX_AI_IMAGE_BYTES && dataUrl.length <= MAX_AI_IMAGE_DATA_URL_LEN) {
+      return { dataUrl, mimeType, sizeBytes: rawSizeBytes }
+    }
+    return null
+  }
 
-  const maxDim = 2048
+  const maxDim = 1600
   const scale = Math.min(1, maxDim / Math.max(img.naturalWidth, img.naturalHeight))
   const width = Math.max(1, Math.round(img.naturalWidth * scale))
   const height = Math.max(1, Math.round(img.naturalHeight * scale))
@@ -248,13 +275,33 @@ async function compressImageDataUrlIfNeeded(
   canvas.width = width
   canvas.height = height
   const ctx = canvas.getContext('2d')
-  if (!ctx) return null
+  if (!ctx) {
+    if (rawSizeBytes <= MAX_AI_IMAGE_BYTES && dataUrl.length <= MAX_AI_IMAGE_DATA_URL_LEN) {
+      return { dataUrl, mimeType, sizeBytes: rawSizeBytes }
+    }
+    return null
+  }
+  ctx.fillStyle = '#ffffff'
+  ctx.fillRect(0, 0, width, height)
   ctx.drawImage(img, 0, 0, width, height)
 
-  for (const quality of [0.85, 0.72]) {
+  for (const quality of [0.82, 0.72, 0.6]) {
     const nextUrl = canvas.toDataURL('image/jpeg', quality)
-    if (nextUrl.length <= MAX_AI_IMAGE_DATA_URL_LEN) {
-      return { dataUrl: nextUrl, mimeType: 'image/jpeg' }
+    if (nextUrl.length <= MAX_AI_OPTIMIZED_DATA_URL_LEN) {
+      return {
+        dataUrl: nextUrl,
+        mimeType: 'image/jpeg',
+        sizeBytes: estimateDataUrlBytes(nextUrl, rawSizeBytes),
+      }
+    }
+  }
+
+  const fallbackUrl = canvas.toDataURL('image/jpeg', 0.6)
+  if (fallbackUrl.length <= MAX_AI_IMAGE_DATA_URL_LEN) {
+    return {
+      dataUrl: fallbackUrl,
+      mimeType: 'image/jpeg',
+      sizeBytes: estimateDataUrlBytes(fallbackUrl, rawSizeBytes),
     }
   }
   return null
@@ -310,7 +357,7 @@ export async function readFilesAsAgentAttachments(
           kind: 'image',
           name: fileName.slice(0, 256),
           mimeType: processed.mimeType,
-          sizeBytes: file.size,
+          sizeBytes: processed.sizeBytes,
           dataUrl: processed.dataUrl,
         })
         currentCount += 1

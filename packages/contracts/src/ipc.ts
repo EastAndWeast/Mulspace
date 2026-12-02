@@ -1,6 +1,9 @@
 import type {
   AgentAttachment,
   AgentMessage,
+  AgentSession,
+  AgentSessionSummary,
+  AgentSessionsState,
   BatchJob,
   McpHostConfig,
   McpHostStatus,
@@ -159,6 +162,11 @@ export const IPC_CHANNELS = {
   AI_RESOLVE_TOOL_CONFIRMATION: 'wb:ai:resolve-tool-confirmation',
   AI_GET_MESSAGES: 'wb:ai:get-messages',
   AI_CLEAR_MESSAGES: 'wb:ai:clear-messages',
+  AI_LIST_SESSIONS: 'wb:ai:list-sessions',
+  AI_CREATE_SESSION: 'wb:ai:create-session',
+  AI_SWITCH_SESSION: 'wb:ai:switch-session',
+  AI_DELETE_SESSION: 'wb:ai:delete-session',
+  AI_RENAME_SESSION: 'wb:ai:rename-session',
   AI_LIST_SKILLS: 'wb:ai:list-skills',
   AI_SAVE_SKILL: 'wb:ai:save-skill',
   AI_DELETE_SKILL: 'wb:ai:delete-skill',
@@ -307,6 +315,24 @@ export interface BrowserApi {
   ): Promise<AgentMessage[]>
   getAgentMessages(workspaceId: WorkspaceId): Promise<AgentMessage[]>
   clearAgentMessages(workspaceId: WorkspaceId): Promise<void>
+  listAgentSessions(workspaceId: WorkspaceId): Promise<AgentSessionsState>
+  createAgentSession(
+    workspaceId: WorkspaceId,
+    title?: string,
+  ): Promise<{ session: AgentSession; sessions: AgentSessionSummary[] }>
+  switchAgentSession(
+    workspaceId: WorkspaceId,
+    sessionId: string,
+  ): Promise<{ session: AgentSession; sessions: AgentSessionSummary[] }>
+  deleteAgentSession(
+    workspaceId: WorkspaceId,
+    sessionId: string,
+  ): Promise<{ activeSession: AgentSession; sessions: AgentSessionSummary[] }>
+  renameAgentSession(
+    workspaceId: WorkspaceId,
+    sessionId: string,
+    title: string,
+  ): Promise<AgentSessionSummary[]>
   listSkills(workspaceId?: WorkspaceId): Promise<SkillDefinition[]>
   saveSkill(skill: SkillDefinition): Promise<SkillDefinition[]>
   deleteSkill(skillId: string): Promise<SkillDefinition[]>

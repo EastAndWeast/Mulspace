@@ -18,6 +18,13 @@ export interface BuildLoadErrorHtmlParams {
   openProxySettingsUrl?: string
 }
 
+export interface BuildTabCrashedHtmlParams {
+  url: string
+  reason: string
+  exitCode: number
+  workspaceName: string
+}
+
 function escapeHtml(raw: string): string {
   return raw
     .replace(/&/g, '&amp;')
@@ -88,32 +95,7 @@ export function diagnoseChromiumError(
   }
 }
 
-export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
-  const diag = params.proxyBlockedReason
-    ? {
-        title: '已阻断网络访问（工作区代理未就绪）',
-        summary:
-          '为防止绕过代理直连泄露真实出口 IP，Mulspace 已阻断当前工作区的外部网络请求。请修复代理配置或显式切换代理模式后重试。',
-        isSslOrConnection: false,
-      }
-    : diagnoseChromiumError(params.errorCode, params.errorDescription)
-  const safeUrl = escapeHtml(params.url)
-  const safeDesc = escapeHtml(params.errorDescription || `CODE_${params.errorCode}`)
-  const safeWs = escapeHtml(params.workspaceName)
-  const safeProxy = escapeHtml(params.proxyMode)
-  const hasProceedUnsafe = Boolean(params.proceedUnsafeUrl && params.hostname)
-  const safeHost = params.hostname ? escapeHtml(params.hostname) : ''
-  const safeBlockedReason = params.proxyBlockedReason ? escapeHtml(params.proxyBlockedReason) : ''
-  const openProxySettingsUrl = params.openProxySettingsUrl || ''
-
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>${escapeHtml(diag.title)}</title>
-  <style>
+const DIAGNOSTIC_CARD_STYLE = `
     :root {
       color-scheme: light dark;
       --bg: #f8fafc;
@@ -222,14 +204,56 @@ export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
       border-color: var(--warn-border);
       color: var(--warn-fg);
     }
-  </style>
+`
+
+function renderDiagnosticDocument(options: {
+  title: string
+  pillText: string
+  heading: string
+  summary: string
+  metaHtml: string
+  actionsHtml: string
+}): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>${escapeHtml(options.title)}</title>
+  <style>${DIAGNOSTIC_CARD_STYLE}</style>
 </head>
 <body>
   <div class="card">
-    <span class="pill">Mulspace 网络诊断 · ${safeDesc} (${params.errorCode})</span>
-    <h1>${escapeHtml(diag.title)}</h1>
-    <p>${escapeHtml(diag.summary)}</p>
-    <div class="meta">
+    <span class="pill">${options.pillText}</span>
+    <h1>${escapeHtml(options.heading)}</h1>
+    <p>${escapeHtml(options.summary)}</p>
+    <div class="meta">${options.metaHtml}</div>
+    <div class="actions">${options.actionsHtml}</div>
+  </div>
+</body>
+</html>`
+}
+
+export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
+  const diag = params.proxyBlockedReason
+    ? {
+        title: '已阻断网络访问（工作区代理未就绪）',
+        summary:
+          '为防止绕过代理直连泄露真实出口 IP，Mulspace 已阻断当前工作区的外部网络请求。请修复代理配置或显式切换代理模式后重试。',
+        isSslOrConnection: false,
+      }
+    : diagnoseChromiumError(params.errorCode, params.errorDescription)
+  const safeUrl = escapeHtml(params.url)
+  const safeDesc = escapeHtml(params.errorDescription || `CODE_${params.errorCode}`)
+  const safeWs = escapeHtml(params.workspaceName)
+  const safeProxy = escapeHtml(params.proxyMode)
+  const hasProceedUnsafe = Boolean(params.proceedUnsafeUrl && params.hostname)
+  const safeHost = params.hostname ? escapeHtml(params.hostname) : ''
+  const safeBlockedReason = params.proxyBlockedReason ? escapeHtml(params.proxyBlockedReason) : ''
+  const openProxySettingsUrl = params.openProxySettingsUrl || ''
+
+  const metaHtml = `
       <div><strong>目标地址：</strong>${safeUrl}</div>
       <div><strong>当前工作区：</strong>${safeWs}（代理模式：${safeProxy}）</div>
       ${
@@ -246,9 +270,9 @@ export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
         hasProceedUnsafe
           ? `<div><strong>隔离说明：</strong>该放行仅对当前标签页的本次访问生效，其它标签页或工作区不受影响，随时可在地址栏撤销。</div>`
           : ''
-      }
-    </div>
-    <div class="actions">
+      }`
+
+  const actionsHtml = `
       ${
         openProxySettingsUrl
           ? `<button id="wb-open-proxy-settings" class="primary" onclick="window.location.href=${escapeHtml(JSON.stringify(openProxySettingsUrl))}">打开代理设置</button>`
@@ -263,9 +287,41 @@ export function buildLoadErrorHtml(params: BuildLoadErrorHtmlParams): string {
         hasProceedUnsafe
           ? `<button id="wb-proceed-unsafe" class="unsafe" onclick="window.location.href=${escapeHtml(JSON.stringify(params.proceedUnsafeUrl!))}">继续前往 ${safeHost}（仅本次导航，不安全）</button>`
           : ''
-      }
-    </div>
-  </div>
-</body>
-</html>`
+      }`
+
+  return renderDiagnosticDocument({
+    title: diag.title,
+    pillText: `Mulspace 网络诊断 · ${safeDesc} (${params.errorCode})`,
+    heading: diag.title,
+    summary: diag.summary,
+    metaHtml,
+    actionsHtml,
+  })
+}
+
+export function buildTabCrashedHtml(params: BuildTabCrashedHtmlParams): string {
+  const title = '当前标签页进程异常退出'
+  const safeUrl = escapeHtml(params.url)
+  const safeReason = escapeHtml(params.reason || 'crashed')
+  const safeWs = escapeHtml(params.workspaceName)
+  const exitCode = Number.isFinite(params.exitCode) ? Math.trunc(params.exitCode) : -1
+
+  const metaHtml = `
+      <div><strong>目标地址：</strong>${safeUrl}</div>
+      <div><strong>当前工作区：</strong>${safeWs}</div>
+      <div><strong>退出原因：</strong>${safeReason}（退出码：${exitCode}）</div>`
+
+  const actionsHtml = /^https?:\/\//i.test(params.url)
+    ? `<button id="wb-reload-crashed-tab" class="primary" onclick="window.location.href=${escapeHtml(JSON.stringify(params.url))}">重新加载</button>`
+    : ''
+
+  return renderDiagnosticDocument({
+    title,
+    pillText: `Mulspace 标签页恢复 · ${safeReason} (${exitCode})`,
+    heading: title,
+    summary:
+      '该网页的渲染进程已意外终止，其他工作区和标签页未受影响。您可以点击下方按钮重新加载当前页面。',
+    metaHtml,
+    actionsHtml,
+  })
 }

@@ -711,6 +711,125 @@
   flex: none;
 }
 
+.wb-sidebar__session-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.wb-sidebar__session-trigger {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  height: 30px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--wb-sys-color-outline-variant);
+  background: var(--wb-chrome-well);
+  color: var(--wb-sys-color-on-surface);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.wb-sidebar__session-trigger:hover {
+  border-color: var(--wb-sys-color-primary);
+}
+
+.wb-sidebar__session-title {
+  flex: 1;
+  min-width: 0;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 550;
+}
+
+.wb-sidebar__session-count {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--wb-sys-color-surface-variant);
+  color: var(--wb-sys-color-on-surface-variant);
+  font-size: 10.5px;
+}
+
+.wb-sidebar__session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 170px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  padding: 4px;
+  border-radius: 9px;
+  border: 1px solid var(--wb-sys-color-outline-variant);
+  background: var(--wb-chrome-well);
+}
+
+.wb-sidebar__session-item {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  border-radius: 7px;
+  padding: 2px 4px;
+}
+
+.wb-sidebar__session-item--active {
+  background: color-mix(in srgb, var(--wb-sys-color-primary-container) 75%, transparent);
+}
+
+.wb-sidebar__session-pick {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: 0;
+  background: transparent;
+  color: var(--wb-sys-color-on-surface);
+  font-size: 11.5px;
+  padding: 4px 5px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.wb-sidebar__session-pick-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wb-sidebar__session-pick-meta {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--wb-sys-color-on-surface-variant);
+}
+
+.wb-sidebar__session-del {
+  width: 20px;
+  height: 20px;
+  flex: none;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--wb-sys-color-on-surface-variant);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+
+.wb-sidebar__session-del:hover {
+  background: var(--wb-sys-color-error-container);
+  color: var(--wb-sys-color-on-error-container);
+}
+
 .wb-sidebar__skills {
   display: flex;
   flex-wrap: wrap;

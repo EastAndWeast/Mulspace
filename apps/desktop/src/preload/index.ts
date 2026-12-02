@@ -128,6 +128,16 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.AI_GET_MESSAGES, workspaceId),
   clearAgentMessages: (workspaceId: WorkspaceId) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_CLEAR_MESSAGES, workspaceId),
+  listAgentSessions: (workspaceId: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AI_LIST_SESSIONS, workspaceId),
+  createAgentSession: (workspaceId: WorkspaceId, title?: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AI_CREATE_SESSION, workspaceId, title),
+  switchAgentSession: (workspaceId: WorkspaceId, sessionId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AI_SWITCH_SESSION, workspaceId, sessionId),
+  deleteAgentSession: (workspaceId: WorkspaceId, sessionId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AI_DELETE_SESSION, workspaceId, sessionId),
+  renameAgentSession: (workspaceId: WorkspaceId, sessionId: string, title: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AI_RENAME_SESSION, workspaceId, sessionId, title),
   listSkills: (workspaceId?: WorkspaceId) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_LIST_SKILLS, workspaceId),
   saveSkill: (skill: SkillDefinition) =>

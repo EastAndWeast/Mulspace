@@ -35,6 +35,7 @@ import {
   app,
   clipboard,
   ClipboardItem,
+  crashReporter,
   desktopCapturer,
   dialog,
   ipcMain,
@@ -42,7 +43,10 @@ import {
   safeStorage,
   session,
   shell,
+  type BaseWindow,
   type IpcMainInvokeEvent,
+  type OpenDialogOptions,
+  type SaveDialogOptions,
 } from 'electron'
 import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
@@ -56,6 +60,11 @@ import {
 } from './capture-utils.js'
 import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
 import { installApplicationMenu } from './app-menu.js'
+import {
+  appendCrashLog,
+  formatCrashLogEntry,
+  installProcessErrorGuards,
+} from './crash-guard.js'
 import { HistoryService } from './history-service.js'
 import {
   assertBoolean,
@@ -113,6 +122,19 @@ if (process.platform === 'win32') {
 let currentSettings: AppSettings = createDefaultAppSettings()
 let maintenanceTimer: ReturnType<typeof setInterval> | null = null
 let activeWindowManager: BrowserWindowManager | null = null
+let isBootstrapped = false
+
+function showOpenDialogSafe(win: BaseWindow | undefined, options: OpenDialogOptions) {
+  return win && !win.isDestroyed()
+    ? dialog.showOpenDialog(win, options)
+    : dialog.showOpenDialog(options)
+}
+
+function showSaveDialogSafe(win: BaseWindow | undefined, options: SaveDialogOptions) {
+  return win && !win.isDestroyed()
+    ? dialog.showSaveDialog(win, options)
+    : dialog.showSaveDialog(options)
+}
 
 async function bootstrap(): Promise<void> {
   app.userAgentFallback = buildCleanChromeUserAgent(app.userAgentFallback, app.getName())
@@ -120,6 +142,15 @@ async function bootstrap(): Promise<void> {
   const isSmokeTest = process.env.WB_SMOKE_TEST === '1'
   const smokeDir = isSmokeTest ? await mkdtemp(join(tmpdir(), 'wb-smoke-')) : null
   const dataDir = smokeDir ?? join(app.getPath('userData'), 'wb-data')
+  const crashLogPath = join(dataDir, 'logs', 'crash.log')
+  const logCrashEvent = (kind: string, detail: unknown): void => {
+    appendCrashLog(crashLogPath, formatCrashLogEntry(kind, detail))
+  }
+
+  installProcessErrorGuards(process, {
+    logFilePath: crashLogPath,
+    isBootstrapped: () => isBootstrapped,
+  })
 
   const storageCipher: StorageSecretCipher | undefined =
     !isSmokeTest && safeStorage.isEncryptionAvailable()
@@ -154,6 +185,7 @@ async function bootstrap(): Promise<void> {
     passwordVault,
     historyService,
   )
+  windowManager.setCrashLogger(logCrashEvent)
   activeWindowManager = windowManager
 
   const tabLifecycle = new TabLifecycleManager(storage, {
@@ -186,6 +218,7 @@ async function bootstrap(): Promise<void> {
   const cdpBridge = new ElectronCdpAutomationBridge(tabLifecycle, windowManager)
   const agentService = new AgentService(storage, {
     skillsDir: join(dataDir, 'skills'),
+    sessionsDir: join(dataDir, 'ai-sessions'),
     getWorkspaces: () => workspaceService.list(),
     getWorkspace: (id) => workspaceService.get(id),
     getActiveLlmProvider: () => {
@@ -242,6 +275,26 @@ async function bootstrap(): Promise<void> {
     .use(updateService)
 
   const { backgroundReady } = await kernel.startWithDeferredBackground(3)
+
+  app.on('render-process-gone', (_event, wc, details) => {
+    if (details.reason === 'clean-exit') return
+    logCrashEvent('app-render-process-gone', {
+      webContentsId: wc.id,
+      url: wc.isDestroyed() ? '' : wc.getURL(),
+      reason: details.reason,
+      exitCode: details.exitCode,
+    })
+  })
+
+  app.on('child-process-gone', (_event, details) => {
+    if (details.reason === 'clean-exit') return
+    logCrashEvent('app-child-process-gone', details)
+  })
+
+  app.on('select-client-certificate', (event, _webContents, _url, _certificateList, callback) => {
+    event.preventDefault()
+    callback()
+  })
 
   // Inject proxy credentials per workspace partition when Electron challenges for proxy auth,
   // but abort immediately if the same credentials are rejected twice in a short window.
@@ -334,6 +387,7 @@ async function bootstrap(): Promise<void> {
 
   installApplicationMenu(windowManager)
   await windowManager.createBrowserWindow(undefined, backgroundReady)
+  isBootstrapped = true
 
   const recoveryNotice = storage.getRecoveryNotice()
   if (recoveryNotice) {
@@ -745,6 +799,36 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.AI_CLEAR_MESSAGES, (_e, workspaceId: WorkspaceId) =>
     agentService.clearMessages(assertSafeId(workspaceId, 'workspaceId')),
   )
+  safeIpcHandle(IPC_CHANNELS.AI_LIST_SESSIONS, (_e, workspaceId: WorkspaceId) =>
+    agentService.listSessions(assertSafeId(workspaceId, 'workspaceId')),
+  )
+  safeIpcHandle(IPC_CHANNELS.AI_CREATE_SESSION, (_e, workspaceId: WorkspaceId, title?: string) =>
+    agentService.createSession(
+      assertSafeId(workspaceId, 'workspaceId'),
+      assertOptionalString(title, 'title', { allowEmpty: true, maxLen: 64 }),
+    ),
+  )
+  safeIpcHandle(IPC_CHANNELS.AI_SWITCH_SESSION, (_e, workspaceId: WorkspaceId, sessionId: string) =>
+    agentService.switchSession(
+      assertSafeId(workspaceId, 'workspaceId'),
+      assertSafeId(sessionId, 'sessionId'),
+    ),
+  )
+  safeIpcHandle(IPC_CHANNELS.AI_DELETE_SESSION, (_e, workspaceId: WorkspaceId, sessionId: string) =>
+    agentService.deleteSession(
+      assertSafeId(workspaceId, 'workspaceId'),
+      assertSafeId(sessionId, 'sessionId'),
+    ),
+  )
+  safeIpcHandle(
+    IPC_CHANNELS.AI_RENAME_SESSION,
+    (_e, workspaceId: WorkspaceId, sessionId: string, title: string) =>
+      agentService.renameSession(
+        assertSafeId(workspaceId, 'workspaceId'),
+        assertSafeId(sessionId, 'sessionId'),
+        assertString(title, 'title', { maxLen: 64 }),
+      ),
+  )
   safeIpcHandle(IPC_CHANNELS.AI_LIST_SKILLS, (_e, workspaceId?: WorkspaceId) =>
     agentService.listSkills(workspaceId === undefined ? undefined : assertSafeId(workspaceId, 'workspaceId')),
   )
@@ -779,12 +863,12 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.EXT_LIST, () => extensionService.list())
   safeIpcHandle(IPC_CHANNELS.EXT_PICK_FOLDER, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showOpenDialog(win!, { properties: ['openDirectory'] })
+    const res = await showOpenDialogSafe(win, { properties: ['openDirectory'] })
     return res.canceled ? null : (res.filePaths[0] ?? null)
   })
   safeIpcHandle(IPC_CHANNELS.EXT_PICK_CRX, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showOpenDialog(win!, {
+    const res = await showOpenDialogSafe(win, {
       properties: ['openFile'],
       filters: [{ name: 'Chrome Extensions', extensions: ['crx'] }],
     })
@@ -889,7 +973,7 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.CAPTURE_GET_SAVE_DIR, () => getEffectiveCaptureSaveDir())
   safeIpcHandle(IPC_CHANNELS.CAPTURE_PICK_SAVE_DIR, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showOpenDialog(win!, {
+    const res = await showOpenDialogSafe(win, {
       title: '选择截图与录屏保存位置',
       defaultPath: getEffectiveCaptureSaveDir(),
       properties: ['openDirectory', 'createDirectory'],
@@ -1139,7 +1223,7 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.MULTAB_SYNC_UNPAIR, () => multabService.unpairSyncVault())
   safeIpcHandle(IPC_CHANNELS.MULTAB_IMPORT_HTML_FILE, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showOpenDialog(win!, {
+    const res = await showOpenDialogSafe(win, {
       properties: ['openFile'],
       filters: [{ name: 'HTML Bookmarks', extensions: ['html', 'htm'] }],
     })
@@ -1153,7 +1237,7 @@ function registerIpcHandlers(deps: {
   })
   safeIpcHandle(IPC_CHANNELS.MULTAB_IMPORT_JSON_FILE, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showOpenDialog(win!, {
+    const res = await showOpenDialogSafe(win, {
       properties: ['openFile'],
       filters: [{ name: 'Multab JSON', extensions: ['json'] }],
     })
@@ -1167,7 +1251,7 @@ function registerIpcHandlers(deps: {
   })
   safeIpcHandle(IPC_CHANNELS.MULTAB_EXPORT_JSON_FILE, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showSaveDialog(win!, {
+    const res = await showSaveDialogSafe(win, {
       defaultPath: 'multab-bookmarks.json',
       filters: [{ name: 'Multab JSON', extensions: ['json'] }],
     })
@@ -1241,7 +1325,7 @@ function registerIpcHandlers(deps: {
   )
   safeIpcHandle(IPC_CHANNELS.MULTAB_PICK_CUSTOM_WALLPAPER, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showOpenDialog(win!, {
+    const res = await showOpenDialogSafe(win, {
       properties: ['openFile'],
       filters: [{ name: '壁纸图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
     })
@@ -1320,6 +1404,13 @@ function registerIpcHandlers(deps: {
 }
 
 const isSmokeTestProcess = process.env.WB_SMOKE_TEST === '1'
+if (!isSmokeTestProcess) {
+  try {
+    crashReporter.start({ uploadToServer: false })
+  } catch {
+    // Ignore if crashReporter is unsupported in this environment
+  }
+}
 const hasSingleInstanceLock = isSmokeTestProcess ? true : app.requestSingleInstanceLock()
 
 if (!hasSingleInstanceLock) {

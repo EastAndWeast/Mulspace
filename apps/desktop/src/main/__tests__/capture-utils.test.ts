@@ -5,12 +5,14 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildCaptureFilename,
   computeFullPageCaptureClip,
+  computeStitchCrop,
   HIGH_DPI_MAX_HEIGHT,
   MAX_FULL_PAGE_HEIGHT,
   MAX_FULL_PAGE_WIDTH,
   resolveCaptureSaveDir,
   resolveUniqueCapturePath,
   sanitizeCaptureFilename,
+  stitchBitmapSlices,
 } from '../capture-utils.js'
 
 const tempDirs: string[] = []
@@ -86,5 +88,87 @@ describe('capture-utils', () => {
 
     const p3 = await resolveUniqueCapturePath(nested, 'shot.png')
     expect(p3).toBe(join(nested, 'shot-3.png'))
+  })
+
+  it('computes overlap-free crop regions for window and inner-container scroll frames', () => {
+    // 2x Retina display: 600px CSS viewport => 1200px bitmap height
+    const f0 = computeStitchCrop({
+      frameHeightPx: 1200,
+      viewportHeightCss: 600,
+      actualScrollCss: 0,
+      coveredBottomCss: 0,
+      isFirstFrame: true,
+    })
+    expect(f0).toEqual({ cropTopPx: 0, cropHeightPx: 1200, nextCoveredBottomCss: 600 })
+
+    const f1 = computeStitchCrop({
+      frameHeightPx: 1200,
+      viewportHeightCss: 600,
+      actualScrollCss: 600,
+      coveredBottomCss: f0.nextCoveredBottomCss,
+      isFirstFrame: false,
+    })
+    expect(f1).toEqual({ cropTopPx: 0, cropHeightPx: 1200, nextCoveredBottomCss: 1200 })
+
+    // Partial final scroll: requested 1200, browser clamped at 950 -> 250 CSS px overlap (500px bitmap overlap)
+    const f2 = computeStitchCrop({
+      frameHeightPx: 1200,
+      viewportHeightCss: 600,
+      actualScrollCss: 950,
+      coveredBottomCss: f1.nextCoveredBottomCss,
+      isFirstFrame: false,
+    })
+    expect(f2).toEqual({ cropTopPx: 500, cropHeightPx: 700, nextCoveredBottomCss: 1550 })
+
+    // Inner SPA container: top=50, height=400 in 600 CSS viewport (1x DPR)
+    const c0 = computeStitchCrop({
+      frameHeightPx: 600,
+      viewportHeightCss: 600,
+      actualScrollCss: 0,
+      coveredBottomCss: 0,
+      isFirstFrame: true,
+      containerTopCss: 50,
+      containerHeightCss: 400,
+    })
+    expect(c0).toEqual({ cropTopPx: 0, cropHeightPx: 450, nextCoveredBottomCss: 400 })
+
+    const c1 = computeStitchCrop({
+      frameHeightPx: 600,
+      viewportHeightCss: 600,
+      actualScrollCss: 300, // overlapped 100 CSS px of container
+      coveredBottomCss: c0.nextCoveredBottomCss,
+      isFirstFrame: false,
+      containerTopCss: 50,
+      containerHeightCss: 400,
+    })
+    expect(c1).toEqual({ cropTopPx: 150, cropHeightPx: 300, nextCoveredBottomCss: 700 })
+  })
+
+  it('stitches BGRA bitmap slices cleanly with overlap trimming and guards mismatched widths', () => {
+    const makeStripeBitmap = (width: number, height: number, fillByte: number): Buffer => {
+      const buf = Buffer.alloc(width * height * 4)
+      for (let r = 0; r < height; r++) {
+        buf.fill((fillByte + r) & 0xff, r * width * 4, (r + 1) * width * 4)
+      }
+      return buf
+    }
+
+    const b1 = makeStripeBitmap(4, 3, 10) // rows carry 10, 11, 12
+    const b2 = makeStripeBitmap(4, 3, 20) // rows carry 20, 21, 22; crop top 1 -> 21, 22
+    const badWidth = makeStripeBitmap(5, 2, 99)
+
+    const stitched = stitchBitmapSlices([
+      { width: 4, height: 3, bitmap: b1, cropTopPx: 0, cropHeightPx: 3 },
+      { width: 5, height: 2, bitmap: badWidth, cropTopPx: 0, cropHeightPx: 2 },
+      { width: 4, height: 3, bitmap: b2, cropTopPx: 1, cropHeightPx: 2 },
+    ])
+
+    expect(stitched.width).toBe(4)
+    expect(stitched.height).toBe(5)
+    expect(stitched.bitmap.byteLength).toBe(4 * 5 * 4)
+    expect(stitched.bitmap[0]).toBe(10)
+    expect(stitched.bitmap[2 * 4 * 4]).toBe(12)
+    expect(stitched.bitmap[3 * 4 * 4]).toBe(21)
+    expect(stitched.bitmap[4 * 4 * 4]).toBe(22)
   })
 })
