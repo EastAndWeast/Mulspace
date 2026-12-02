@@ -1,5 +1,7 @@
 import {
+  type ClipboardEvent as ReactClipboardEvent,
   type CSSProperties,
+  type DragEvent as ReactDragEvent,
   type PointerEvent as ReactPointerEvent,
   Suspense,
   lazy,
@@ -13,8 +15,10 @@ import {
 } from 'react'
 import { NEW_TAB_URL } from '@wb/contracts'
 import type {
+  AgentAttachment,
   AgentMessage,
   BrowserWindowSnapshot,
+  CapturePageMode,
   DownloadRecord,
   MultabItem,
   MultabPrefsPatch,
@@ -39,6 +43,7 @@ import {
   Compass,
   Download,
   ExternalLink,
+  FileText,
   Globe,
   History,
   Home,
@@ -47,6 +52,7 @@ import {
   Moon,
   Network,
   PanelRight,
+  Paperclip,
   Pin,
   Plus,
   Puzzle,
@@ -72,6 +78,12 @@ import { formatIpcError } from './utils/format-error.js'
 import { formatRecDuration } from './utils/format-duration.js'
 import { describeUpdateStatus, hasUpdateIndicator } from './utils/update-status.js'
 import { getWallpaperRotationPool, pickNextWallpaperId } from './utils/wallpapers.js'
+import {
+  AI_ATTACHMENT_ACCEPT,
+  MAX_AI_ATTACHMENTS,
+  formatAttachmentSize,
+  readFilesAsAgentAttachments,
+} from './utils/ai-attachments.js'
 import brandIcon from '../../../build/icon.svg'
 
 const A2UISurface = lazy(() =>
@@ -317,6 +329,7 @@ export function App() {
   const [extDialogOpen, setExtDialogOpen] = useState(false)
   const [aiHubOpen, setAiHubOpen] = useState(false)
   const [captureDialogOpen, setCaptureDialogOpen] = useState(false)
+  const [captureSaveDir, setCaptureSaveDir] = useState('')
   const [cropImageDataUrl, setCropImageDataUrl] = useState<string | null>(null)
   const [translateDialogOpen, setTranslateDialogOpen] = useState(false)
   const [translatedTabIds, setTranslatedTabIds] = useState<Record<string, boolean>>({})
@@ -343,9 +356,16 @@ export function App() {
   const [agentMessages, setAgentMessages] = useState<AgentMessage[]>([])
   const [skills, setSkills] = useState<SkillDefinition[]>([])
   const [chatPrompt, setChatPrompt] = useState('')
+  const [pendingAttachments, setPendingAttachments] = useState<AgentAttachment[]>([])
+  const [composerDragOver, setComposerDragOver] = useState(false)
+  const [previewImageAttachment, setPreviewImageAttachment] = useState<AgentAttachment | null>(null)
   const [agentBusy, setAgentBusy] = useState(false)
   const [dragState, setDragState] = useState<TabDragVisualState | null>(null)
   const [wsDragState, setWsDragState] = useState<WorkspaceDragVisualState | null>(null)
+
+  const attachmentInputRef = useRef<HTMLInputElement | null>(null)
+  const chatTextareaRef = useRef<HTMLTextAreaElement | null>(null)
+  const composerDragDepthRef = useRef(0)
 
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const railListRef = useRef<HTMLDivElement | null>(null)
@@ -488,6 +508,28 @@ export function App() {
       null
     )
   }, [activeWorkspace, workspaceTabs, snapshot?.activeTabId])
+
+  useEffect(() => {
+    setPendingAttachments([])
+    setComposerDragOver(false)
+    composerDragDepthRef.current = 0
+  }, [activeWorkspace?.id])
+
+  useEffect(() => {
+    const el = chatTextareaRef.current
+    if (!el) return
+    el.style.height = 'auto'
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`
+  }, [chatPrompt, aiSidebarOpen])
+
+  useEffect(() => {
+    if (!previewImageAttachment) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setPreviewImageAttachment(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [previewImageAttachment])
 
   useEffect(() => {
     if (!activeWorkspace || !aiSidebarOpen) return
@@ -1216,6 +1258,7 @@ export function App() {
     aiHubOpen ||
     captureDialogOpen ||
     Boolean(cropImageDataUrl) ||
+    Boolean(previewImageAttachment) ||
     translateDialogOpen ||
     downloadsOpen ||
     historyOpen ||
@@ -1244,26 +1287,79 @@ export function App() {
     void window.browserApi.setOverlayOpen(anyModalOpen)
   }, [anyModalOpen])
 
-  const captureCurrentPageDataUrl = async (): Promise<string> => {
+  useEffect(() => {
+    void window.browserApi
+      .getCaptureSaveDir()
+      .then(setCaptureSaveDir)
+      .catch(() => undefined)
+  }, [snapshot?.settings.captureSaveDir])
+
+  const captureCurrentPageDataUrl = async (mode: CapturePageMode): Promise<string> => {
     if (!activeWorkspace || !activeTab) {
       throw new Error('没有可截图的活动标签页')
     }
     setCaptureDialogOpen(false)
     await window.browserApi.setOverlayOpen(false)
     await new Promise((resolve) => window.setTimeout(resolve, 130))
-    const captured = await window.browserApi.capturePage(activeWorkspace.id, activeTab.id)
+    const captured = await window.browserApi.capturePage(activeWorkspace.id, activeTab.id, mode)
     return captured.dataUrl
   }
 
-  const handleCaptureFullPage = async (): Promise<void> => {
-    const dataUrl = await captureCurrentPageDataUrl()
-    await window.browserApi.copyCapturedImage(dataUrl)
-    showChromeToast('已复制当前页面整页截图到剪贴板')
+  const formatCaptureStamp = (): string => {
+    const d = new Date()
+    const pad = (n: number): string => String(n).padStart(2, '0')
+    return `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(
+      d.getMinutes(),
+    )}${pad(d.getSeconds())}`
+  }
+
+  const getPathBasename = (filePath: string): string => {
+    const parts = filePath.split(/[/\\]/)
+    return parts[parts.length - 1] || filePath
+  }
+
+  const saveAndCopyScreenshot = async (
+    dataUrl: string,
+    prefix: 'long' | 'shot' | 'crop',
+    label: string,
+  ): Promise<void> => {
+    const suggested = `mulspace-${prefix}-${formatCaptureStamp()}.png`
+    const [savedPath] = await Promise.all([
+      window.browserApi.saveCapturedImage(dataUrl, suggested),
+      window.browserApi.copyCapturedImage(dataUrl),
+    ])
+    if (savedPath) {
+      showChromeToast(`${label}已保存并复制（${getPathBasename(savedPath)}）`)
+    } else {
+      showChromeToast(`${label}已复制到剪贴板`)
+    }
+  }
+
+  const handleCaptureLongPage = async (): Promise<void> => {
+    const dataUrl = await captureCurrentPageDataUrl('full-page')
+    await saveAndCopyScreenshot(dataUrl, 'long', '长截图')
+  }
+
+  const handleCaptureViewport = async (): Promise<void> => {
+    const dataUrl = await captureCurrentPageDataUrl('viewport')
+    await saveAndCopyScreenshot(dataUrl, 'shot', '截屏')
   }
 
   const handleStartRegionCapture = async (): Promise<void> => {
-    const dataUrl = await captureCurrentPageDataUrl()
+    const dataUrl = await captureCurrentPageDataUrl('viewport')
     setCropImageDataUrl(dataUrl)
+  }
+
+  const handlePickCaptureSaveDir = async (): Promise<void> => {
+    const picked = await window.browserApi.pickCaptureSaveDir()
+    if (picked) {
+      setCaptureSaveDir(picked)
+      showChromeToast(`保存位置已更新：${picked}`)
+    }
+  }
+
+  const handleOpenCaptureSaveDir = async (): Promise<void> => {
+    await window.browserApi.openCaptureSaveDir()
   }
 
   const cleanupRecordingStreams = (): void => {
@@ -1326,7 +1422,7 @@ export function App() {
       void blob.arrayBuffer().then(async (buffer) => {
         const savedPath = await window.browserApi.saveRecordedVideo(new Uint8Array(buffer))
         if (savedPath) {
-          showChromeToast('录屏视频已保存')
+          showChromeToast(`录屏已保存（${getPathBasename(savedPath)}）`)
         }
       })
     }
@@ -1392,13 +1488,96 @@ export function App() {
     return ext.enabledGlobally
   })
 
-  const handleSendChat = async (promptText: string): Promise<void> => {
-    if (!promptText.trim() || agentBusy) return
+  const handleAddAttachments = async (fileList: FileList | File[]): Promise<void> => {
+    const files = Array.from(fileList)
+    if (files.length === 0) return
+    const { attachments, errors } = await readFilesAsAgentAttachments(files, pendingAttachments.length)
+    if (attachments.length > 0) {
+      setPendingAttachments((prev) => [...prev, ...attachments].slice(0, MAX_AI_ATTACHMENTS))
+    }
+    if (errors[0]) {
+      showChromeToast(errors[0])
+    }
+  }
+
+  const handleChatPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>): void => {
+    const clipboard = e.clipboardData
+    if (!clipboard) return
+    const files: File[] = []
+    for (const item of Array.from(clipboard.items)) {
+      if (item.kind === 'file') {
+        const f = item.getAsFile()
+        if (f) files.push(f)
+      }
+    }
+    if (files.length === 0 && clipboard.files.length > 0) {
+      files.push(...Array.from(clipboard.files))
+    }
+    if (files.length === 0) return
+    if (!clipboard.getData('text/plain')) {
+      e.preventDefault()
+    }
+    void handleAddAttachments(files)
+  }
+
+  const hasDraggedFiles = (e: ReactDragEvent<HTMLElement>): boolean =>
+    Array.from(e.dataTransfer?.types ?? []).includes('Files')
+
+  const handleSidebarDragEnter = (e: ReactDragEvent<HTMLElement>): void => {
+    if (!hasDraggedFiles(e)) return
+    e.preventDefault()
+    composerDragDepthRef.current += 1
+    setComposerDragOver(true)
+  }
+
+  const handleSidebarDragOver = (e: ReactDragEvent<HTMLElement>): void => {
+    if (!hasDraggedFiles(e)) return
+    e.preventDefault()
+    e.dataTransfer.dropEffect = 'copy'
+  }
+
+  const handleSidebarDragLeave = (e: ReactDragEvent<HTMLElement>): void => {
+    if (!hasDraggedFiles(e)) return
+    composerDragDepthRef.current = Math.max(0, composerDragDepthRef.current - 1)
+    if (composerDragDepthRef.current === 0) {
+      setComposerDragOver(false)
+    }
+  }
+
+  const handleSidebarDrop = (e: ReactDragEvent<HTMLElement>): void => {
+    if (!hasDraggedFiles(e)) return
+    e.preventDefault()
+    composerDragDepthRef.current = 0
+    setComposerDragOver(false)
+    if (agentBusy) return
+    void handleAddAttachments(e.dataTransfer.files)
+  }
+
+  const handleSendChat = async (
+    promptText: string,
+    explicitAttachments?: AgentAttachment[],
+  ): Promise<void> => {
+    const trimmedPrompt = promptText.trim()
+    const attachmentsToSend = explicitAttachments ?? pendingAttachments
+    if ((!trimmedPrompt && attachmentsToSend.length === 0) || agentBusy) return
     setAgentBusy(true)
-    setChatPrompt('')
+    if (!explicitAttachments) {
+      setChatPrompt('')
+      setPendingAttachments([])
+    }
     try {
-      const updated = await window.browserApi.sendAgentMessage(activeWorkspace.id, promptText.trim())
+      const updated = await window.browserApi.sendAgentMessage(
+        activeWorkspace.id,
+        trimmedPrompt,
+        attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
+      )
       setAgentMessages(updated)
+    } catch (err) {
+      if (!explicitAttachments) {
+        setChatPrompt(promptText)
+        setPendingAttachments(attachmentsToSend)
+      }
+      showChromeToast(formatIpcError(err))
     } finally {
       setAgentBusy(false)
     }
@@ -1680,7 +1859,7 @@ export function App() {
               )}
 
               <IconButton
-                title="网页翻译 / 划词快译"
+                title={activeTab?.id && translatedTabIds[activeTab.id] ? '网页翻译（已开启）' : '网页翻译'}
                 active={translateDialogOpen || Boolean(activeTab?.id && translatedTabIds[activeTab.id])}
                 onClick={() => setTranslateDialogOpen(true)}
               >
@@ -1929,7 +2108,19 @@ export function App() {
             </div>
 
             {aiSidebarOpen ? (
-              <aside className="wb-sidebar" aria-label="工作区 AI 助手侧边栏">
+              <aside
+                className={`wb-sidebar ${composerDragOver ? 'wb-sidebar--drag-over' : ''}`}
+                aria-label="工作区 AI 助手侧边栏"
+                onDragEnter={handleSidebarDragEnter}
+                onDragOver={handleSidebarDragOver}
+                onDragLeave={handleSidebarDragLeave}
+                onDrop={handleSidebarDrop}
+              >
+                {composerDragOver ? (
+                  <div className="wb-sidebar__drop-overlay" aria-hidden="true">
+                    <span>松开鼠标添加图片或文本附件</span>
+                  </div>
+                ) : null}
                 <div className="wb-sidebar__header">
                   <div className="wb-sidebar__identity">
                     <strong>浏览助手</strong>
@@ -2006,7 +2197,39 @@ export function App() {
                             msg.role === 'user' ? 'wb-sidebar__msg--user' : 'wb-sidebar__msg--assistant'
                           }`}
                         >
-                          {msg.content}
+                          {msg.attachments && msg.attachments.length > 0 ? (
+                            <div className="wb-sidebar__msg-attachments">
+                              {msg.attachments.map((att) =>
+                                att.kind === 'image' && att.dataUrl ? (
+                                  <button
+                                    key={att.id}
+                                    type="button"
+                                    className="wb-sidebar__msg-img-btn"
+                                    title={`查看大图：${att.name}`}
+                                    onClick={() => setPreviewImageAttachment(att)}
+                                  >
+                                    <img
+                                      className="wb-sidebar__msg-img"
+                                      src={att.dataUrl}
+                                      alt={att.name}
+                                    />
+                                  </button>
+                                ) : (
+                                  <div key={att.id} className="wb-sidebar__msg-file" title={att.name}>
+                                    <FileText size={13} />
+                                    <span className="wb-sidebar__msg-file-name">{att.name}</span>
+                                    <span className="wb-sidebar__msg-file-size">
+                                      {formatAttachmentSize(att.sizeBytes)}
+                                      {att.truncated ? ' · 已截断' : ''}
+                                    </span>
+                                  </div>
+                                ),
+                              )}
+                            </div>
+                          ) : null}
+                          {msg.content ? (
+                            <div className="wb-sidebar__msg-text">{msg.content}</div>
+                          ) : null}
                         </div>
                         {msg.a2uiCard ? (
                           <Suspense fallback={null}>
@@ -2045,16 +2268,101 @@ export function App() {
                   }}
                 >
                   <input
-                    className="wb-omnibox"
-                    value={chatPrompt}
-                    disabled={agentBusy}
-                    onChange={(e) => setChatPrompt(e.target.value)}
-                    aria-label="给浏览助手发消息"
-                    placeholder={agentBusy ? '正在思考…' : '围绕当前页提问…'}
+                    ref={attachmentInputRef}
+                    type="file"
+                    multiple
+                    accept={AI_ATTACHMENT_ACCEPT}
+                    style={{ display: 'none' }}
+                    onChange={(e) => {
+                      const files = e.target.files
+                      if (files && files.length > 0) {
+                        void handleAddAttachments(files)
+                      }
+                      e.target.value = ''
+                    }}
                   />
-                  <IconButton type="submit" disabled={agentBusy || !chatPrompt.trim()} title="发送">
-                    <Send size={14} />
-                  </IconButton>
+                  {pendingAttachments.length > 0 ? (
+                    <div className="wb-sidebar__attachments" aria-label="待发送附件列表">
+                      {pendingAttachments.map((att) => (
+                        <div key={att.id} className="wb-sidebar__att-chip" title={att.name}>
+                          {att.kind === 'image' && att.dataUrl ? (
+                            <button
+                              type="button"
+                              className="wb-sidebar__att-thumb-btn"
+                              onClick={() => setPreviewImageAttachment(att)}
+                              title="预览图片"
+                            >
+                              <img
+                                className="wb-sidebar__att-thumb"
+                                src={att.dataUrl}
+                                alt={att.name}
+                              />
+                            </button>
+                          ) : (
+                            <span className="wb-sidebar__att-file-icon" aria-hidden="true">
+                              <FileText size={14} />
+                            </span>
+                          )}
+                          <div className="wb-sidebar__att-meta">
+                            <span className="wb-sidebar__att-name">{att.name}</span>
+                            <span className="wb-sidebar__att-size">
+                              {formatAttachmentSize(att.sizeBytes)}
+                              {att.truncated ? ' · 已截断' : ''}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            className="wb-sidebar__att-remove"
+                            aria-label={`移除 ${att.name}`}
+                            title="移除附件"
+                            onClick={() =>
+                              setPendingAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                            }
+                          >
+                            <X size={12} />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="wb-sidebar__composer-row">
+                    <IconButton
+                      type="button"
+                      disabled={agentBusy || pendingAttachments.length >= MAX_AI_ATTACHMENTS}
+                      title="添加图片或文本附件（支持粘贴截图 / 拖放文件）"
+                      onClick={() => attachmentInputRef.current?.click()}
+                    >
+                      <Paperclip size={15} />
+                    </IconButton>
+                    <textarea
+                      ref={chatTextareaRef}
+                      className="wb-sidebar__textarea"
+                      rows={1}
+                      value={chatPrompt}
+                      disabled={agentBusy}
+                      onChange={(e) => setChatPrompt(e.target.value)}
+                      onPaste={handleChatPaste}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                          e.preventDefault()
+                          void handleSendChat(chatPrompt)
+                        }
+                      }}
+                      aria-label="给浏览助手发消息"
+                      placeholder={
+                        agentBusy
+                          ? '正在思考…'
+                          : '提问或分析…（支持粘贴图片、拖入文本文件，Shift+Enter 换行）'
+                      }
+                    />
+                    <IconButton
+                      type="submit"
+                      disabled={agentBusy || (!chatPrompt.trim() && pendingAttachments.length === 0)}
+                      title="发送"
+                    >
+                      <Send size={14} />
+                    </IconButton>
+                  </div>
                 </form>
               </aside>
             ) : null}
@@ -2242,7 +2550,12 @@ export function App() {
             tabId={activeTab?.id}
             hasWebPage={Boolean(activeTab && activeTab.url !== NEW_TAB_URL && /^https?:\/\//i.test(activeTab.url))}
             isPageTranslated={Boolean(activeTab?.id && translatedTabIds[activeTab.id])}
+            defaultTargetLang={snapshot.settings.translateTargetLang}
+            defaultMode={snapshot.settings.translateMode}
             onClose={() => setTranslateDialogOpen(false)}
+            onUpdatePrefs={async (patch) => {
+              await window.browserApi.updateSettings(patch)
+            }}
             onPageTranslatedChange={(translated) => {
               if (!activeTab?.id) return
               setTranslatedTabIds((prev) => ({ ...prev, [activeTab.id]: translated }))
@@ -2374,11 +2687,15 @@ export function App() {
             open={captureDialogOpen}
             recording={recording}
             recordingSeconds={recordingSeconds}
+            saveDir={captureSaveDir}
             onClose={() => setCaptureDialogOpen(false)}
-            onCaptureFullPage={handleCaptureFullPage}
+            onCaptureLongPage={handleCaptureLongPage}
+            onCaptureViewport={handleCaptureViewport}
             onStartRegionCapture={handleStartRegionCapture}
             onStartRecording={handleStartRecording}
             onStopRecording={handleStopRecording}
+            onPickSaveDir={handlePickCaptureSaveDir}
+            onOpenSaveDir={handleOpenCaptureSaveDir}
           />
         ) : null}
 
@@ -2386,13 +2703,15 @@ export function App() {
           <CaptureCropOverlay
             imageDataUrl={cropImageDataUrl}
             onClose={() => setCropImageDataUrl(null)}
+            onSaveAndCopyDataUrl={async (dataUrl) => {
+              await saveAndCopyScreenshot(dataUrl, 'crop', '选区截图')
+            }}
             onCopyDataUrl={async (dataUrl) => {
               await window.browserApi.copyCapturedImage(dataUrl)
               showChromeToast('已复制选区截图到剪贴板')
             }}
             onSaveDataUrl={async (dataUrl) => {
-              const saved = await window.browserApi.saveCapturedImage(dataUrl)
-              if (saved) showChromeToast('选区截图已保存为 PNG')
+              await saveAndCopyScreenshot(dataUrl, 'crop', '选区截图')
             }}
           />
         ) : null}
@@ -2412,6 +2731,30 @@ export function App() {
           }}
         />
       </Suspense>
+
+      {previewImageAttachment?.dataUrl ? (
+        <div
+          className="wb-image-lightbox"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`图片预览：${previewImageAttachment.name}`}
+          onClick={() => setPreviewImageAttachment(null)}
+        >
+          <div className="wb-image-lightbox__inner" onClick={(e) => e.stopPropagation()}>
+            <div className="wb-image-lightbox__bar">
+              <span>{previewImageAttachment.name}</span>
+              <IconButton title="关闭预览" onClick={() => setPreviewImageAttachment(null)}>
+                <X size={16} />
+              </IconButton>
+            </div>
+            <img
+              className="wb-image-lightbox__img"
+              src={previewImageAttachment.dataUrl}
+              alt={previewImageAttachment.name}
+            />
+          </div>
+        </div>
+      ) : null}
 
       {chromeToast ? <div className="wb-chrome-toast">{chromeToast}</div> : null}
     </ThemeProvider>

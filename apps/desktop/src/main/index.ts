@@ -1,7 +1,9 @@
 import { AgentService } from '@wb/ai-runtime'
 import {
   IPC_CHANNELS,
+  type AgentAttachment,
   type AppSettings,
+  type CapturePageMode,
   type CreateWorkspaceInput,
   type ImportProxySubscriptionInput,
   type McpHostConfig,
@@ -43,9 +45,15 @@ import {
   type IpcMainInvokeEvent,
 } from 'electron'
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import {
+  buildCaptureFilename,
+  resolveCaptureSaveDir,
+  resolveUniqueCapturePath,
+  sanitizeCaptureFilename,
+} from './capture-utils.js'
 import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
 import { installApplicationMenu } from './app-menu.js'
 import { HistoryService } from './history-service.js'
@@ -74,6 +82,8 @@ import {
   validateSavePasswordInput,
   validateSkillDefinition,
   validateTranslateMode,
+  validateAgentAttachments,
+  validateCaptureMode,
   validateUpdateWorkspaceInput,
   validateViewportBounds,
 } from './ipc-schemas.js'
@@ -702,11 +712,23 @@ function registerIpcHandlers(deps: {
   })
 
   // Phase 3: AI / Skills / MCP / Batch
-  safeIpcHandle(IPC_CHANNELS.AI_SEND_MESSAGE, (_e, workspaceId: WorkspaceId, prompt: string) =>
-    agentService.sendMessage(
-      assertSafeId(workspaceId, 'workspaceId'),
-      assertString(prompt, 'prompt', { maxLen: 40_000 }),
-    ),
+  safeIpcHandle(
+    IPC_CHANNELS.AI_SEND_MESSAGE,
+    (_e, workspaceId: WorkspaceId, prompt: string, attachments?: AgentAttachment[]) => {
+      const validWorkspaceId = assertSafeId(workspaceId, 'workspaceId')
+      const validAttachments = validateAgentAttachments(attachments)
+      const validPrompt = assertString(prompt, 'prompt', {
+        maxLen: 40_000,
+        allowEmpty: validAttachments.length > 0,
+      })
+      return agentService.sendMessage(
+        validWorkspaceId,
+        validPrompt,
+        undefined,
+        undefined,
+        validAttachments.length > 0 ? validAttachments : undefined,
+      )
+    },
   )
   safeIpcHandle(
     IPC_CHANNELS.AI_RESOLVE_TOOL_CONFIRMATION,
@@ -803,13 +825,20 @@ function registerIpcHandlers(deps: {
     },
   )
 
+  const getEffectiveCaptureSaveDir = (): string =>
+    resolveCaptureSaveDir(currentSettings.captureSaveDir, app.getPath('downloads'))
+
   // Capture & Translation
-  safeIpcHandle(IPC_CHANNELS.CAPTURE_PAGE, async (event, _workspaceId: WorkspaceId, tabId: TabId) => {
-    const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
-    return windowManager.captureTabPage(winId, assertSafeId(tabId, 'tabId'))
-  })
+  safeIpcHandle(
+    IPC_CHANNELS.CAPTURE_PAGE,
+    async (event, _workspaceId: WorkspaceId, tabId: TabId, mode?: CapturePageMode) => {
+      const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
+      const validMode = validateCaptureMode(mode)
+      return windowManager.captureTabPage(winId, assertSafeId(tabId, 'tabId'), validMode)
+    },
+  )
   safeIpcHandle(IPC_CHANNELS.CAPTURE_COPY_IMAGE, async (_e, dataUrl: string) => {
-    const validDataUrl = assertString(dataUrl, 'dataUrl', { maxLen: 15 * 1024 * 1024 })
+    const validDataUrl = assertString(dataUrl, 'dataUrl', { maxLen: 40 * 1024 * 1024 })
     const image = nativeImage.createFromDataURL(validDataUrl)
     if (image.isEmpty()) return false
     const pngBytes = new Uint8Array(image.toPNG())
@@ -821,17 +850,17 @@ function registerIpcHandlers(deps: {
     return true
   })
   safeIpcHandle(IPC_CHANNELS.CAPTURE_SAVE_IMAGE, async (_e, dataUrl: string, suggestedName?: string) => {
-    const validDataUrl = assertString(dataUrl, 'dataUrl', { maxLen: 15 * 1024 * 1024 })
+    const validDataUrl = assertString(dataUrl, 'dataUrl', { maxLen: 40 * 1024 * 1024 })
     const validName = assertOptionalString(suggestedName, 'suggestedName', { maxLen: 256 })
-    const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showSaveDialog(win!, {
-      defaultPath: validName || `mulspace-screenshot-${Date.now()}.png`,
-      filters: [{ name: 'PNG Image', extensions: ['png'] }],
-    })
-    if (res.canceled || !res.filePath) return null
     const image = nativeImage.createFromDataURL(validDataUrl)
-    await writeFile(res.filePath, image.toPNG())
-    return res.filePath
+    if (image.isEmpty()) {
+      throw new Error('截图数据无效，无法保存')
+    }
+    const saveDir = getEffectiveCaptureSaveDir()
+    const filename = sanitizeCaptureFilename(validName, buildCaptureFilename('shot', 'png'), 'png')
+    const filePath = await resolveUniqueCapturePath(saveDir, filename)
+    await writeFile(filePath, image.toPNG())
+    return filePath
   })
   safeIpcHandle(IPC_CHANNELS.CAPTURE_LIST_SOURCES, async () => {
     const sources = await desktopCapturer.getSources({
@@ -851,14 +880,32 @@ function registerIpcHandlers(deps: {
       throw new Error('无效的视频字节数据')
     }
     const validName = assertOptionalString(suggestedName, 'suggestedName', { maxLen: 256 })
+    const saveDir = getEffectiveCaptureSaveDir()
+    const filename = sanitizeCaptureFilename(validName, buildCaptureFilename('rec', 'webm'), 'webm')
+    const filePath = await resolveUniqueCapturePath(saveDir, filename)
+    await writeFile(filePath, Buffer.from(bytes))
+    return filePath
+  })
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_GET_SAVE_DIR, () => getEffectiveCaptureSaveDir())
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_PICK_SAVE_DIR, async () => {
     const win = windowManager.getPrimaryBaseWindow()
-    const res = await dialog.showSaveDialog(win!, {
-      defaultPath: validName || `mulspace-recording-${Date.now()}.webm`,
-      filters: [{ name: 'WebM Video', extensions: ['webm'] }],
+    const res = await dialog.showOpenDialog(win!, {
+      title: '选择截图与录屏保存位置',
+      defaultPath: getEffectiveCaptureSaveDir(),
+      properties: ['openDirectory', 'createDirectory'],
     })
-    if (res.canceled || !res.filePath) return null
-    await writeFile(res.filePath, Buffer.from(bytes))
-    return res.filePath
+    if (res.canceled || !res.filePaths[0]) return null
+    const selected = res.filePaths[0]
+    currentSettings = { ...currentSettings, captureSaveDir: selected }
+    await storage.saveSettings(currentSettings)
+    kernel.events.emit('settings:updated', { settings: currentSettings })
+    return selected
+  })
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_OPEN_SAVE_DIR, async () => {
+    const dir = getEffectiveCaptureSaveDir()
+    await mkdir(dir, { recursive: true })
+    await shell.openPath(dir)
+    return true
   })
   safeIpcHandle(IPC_CHANNELS.TRANSLATE_TEXT, async (_e, workspaceId: WorkspaceId, text: string, targetLang: string) => {
     return translateSingleText(

@@ -1,4 +1,5 @@
 import type {
+  AgentAttachment,
   AgentMessage,
   BatchJob,
   McpHostConfig,
@@ -36,7 +37,7 @@ import type {
   SaveMultabItemInput,
 } from './multab.js'
 import type { ImportProxySubscriptionInput, ProxyEngineStatus, ProxyNode, ProxySubscription } from './proxy.js'
-import type { AppSettings } from './storage.js'
+import type { AppSettings, TranslatePageMode } from './storage.js'
 import type { Tab, TabMemorySummary } from './tab.js'
 import type { ThemeManifest } from './theme.js'
 import type { UpdateInstallResult, UpdateState } from './update.js'
@@ -64,13 +65,15 @@ export interface CaptureSourceItem {
   thumbnailDataUrl: string
 }
 
+export type CapturePageMode = 'full-page' | 'viewport'
+
 export interface CapturePageResult {
   dataUrl: string
   width: number
   height: number
 }
 
-export type TranslatePageMode = 'replace' | 'bilingual'
+export type { TranslatePageMode }
 
 export interface TranslatePageResult {
   translatedCount: number
@@ -183,6 +186,9 @@ export const IPC_CHANNELS = {
   CAPTURE_SAVE_IMAGE: 'wb:capture:save-image',
   CAPTURE_LIST_SOURCES: 'wb:capture:list-sources',
   CAPTURE_SAVE_VIDEO: 'wb:capture:save-video',
+  CAPTURE_GET_SAVE_DIR: 'wb:capture:get-save-dir',
+  CAPTURE_PICK_SAVE_DIR: 'wb:capture:pick-save-dir',
+  CAPTURE_OPEN_SAVE_DIR: 'wb:capture:open-save-dir',
   TRANSLATE_TEXT: 'wb:translate:text',
   TRANSLATE_PAGE: 'wb:translate:page',
   TRANSLATE_RESTORE_PAGE: 'wb:translate:restore-page',
@@ -289,7 +295,11 @@ export interface BrowserApi {
   getProxyData(): Promise<{ subscriptions: ProxySubscription[]; nodes: ProxyNode[] }>
   setProxyBinaryPath(binaryPath: string): Promise<ProxyEngineStatus>
   // Phase 3: AI / Skills / MCP / Batch
-  sendAgentMessage(workspaceId: WorkspaceId, prompt: string): Promise<AgentMessage[]>
+  sendAgentMessage(
+    workspaceId: WorkspaceId,
+    prompt: string,
+    attachments?: AgentAttachment[],
+  ): Promise<AgentMessage[]>
   resolveAgentToolConfirmation(
     workspaceId: WorkspaceId,
     nonce: string,
@@ -319,11 +329,14 @@ export interface BrowserApi {
   openExtensionPopup(workspaceId: WorkspaceId, extensionId: string): Promise<void>
   installExtensionFromStore(workspaceId: WorkspaceId, urlOrId: string): Promise<InstalledExtension>
   // Capture & Translation
-  capturePage(workspaceId: WorkspaceId, tabId: TabId): Promise<CapturePageResult>
+  capturePage(workspaceId: WorkspaceId, tabId: TabId, mode?: CapturePageMode): Promise<CapturePageResult>
   copyCapturedImage(dataUrl: string): Promise<boolean>
   saveCapturedImage(dataUrl: string, suggestedName?: string): Promise<string | null>
   listCaptureSources(): Promise<CaptureSourceItem[]>
   saveRecordedVideo(bytes: Uint8Array, suggestedName?: string): Promise<string | null>
+  getCaptureSaveDir(): Promise<string>
+  pickCaptureSaveDir(): Promise<string | null>
+  openCaptureSaveDir(): Promise<boolean>
   translateText(workspaceId: WorkspaceId, text: string, targetLang: string): Promise<string>
   translatePage(workspaceId: WorkspaceId, tabId: TabId, targetLang: string, mode: TranslatePageMode): Promise<TranslatePageResult>
   restoreTranslatedPage(workspaceId: WorkspaceId, tabId: TabId): Promise<void>

@@ -7,6 +7,7 @@ import {
   NEW_TAB_URL,
   type AppSettings,
   type BrowserWindowSnapshot,
+  type CapturePageMode,
   type CapturePageResult,
   type OmniboxPopupAction,
   type OmniboxPopupAnchor,
@@ -41,6 +42,7 @@ import {
   WebContentsView,
   clipboard,
   dialog,
+  screen,
   session,
   shell,
   type WebContents,
@@ -49,6 +51,7 @@ import {
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { computeFullPageCaptureClip } from './capture-utils.js'
 import {
   buildChromeContextMenuTemplate,
   buildPageContextMenuTemplate,
@@ -2512,17 +2515,60 @@ export class BrowserWindowManager
     return cred ? cred.password : null
   }
 
-  async captureTabPage(windowId: WindowId, tabId: TabId): Promise<CapturePageResult> {
+  async captureTabPage(
+    windowId: WindowId,
+    tabId: TabId,
+    mode: CapturePageMode = 'full-page',
+  ): Promise<CapturePageResult> {
     const view = this.tabViews.get(tabId)
     const win = this.windows.get(windowId) ?? this.getFocusedManagedWindow()
-    const targetWc =
-      view && !view.webContents.isDestroyed() && this.shouldShowTabView(tabId, view)
-        ? view.webContents
-        : win?.chromeView.webContents
+    const isWebTab = Boolean(view && !view.webContents.isDestroyed() && this.shouldShowTabView(tabId, view))
+    const targetWc = isWebTab ? view!.webContents : win?.chromeView.webContents
 
     if (!targetWc || targetWc.isDestroyed()) {
       throw new Error('没有可截图的页面视图')
     }
+
+    if (mode === 'full-page' && isWebTab) {
+      const wasAttached = targetWc.debugger.isAttached()
+      try {
+        if (!wasAttached) {
+          targetWc.debugger.attach('1.3')
+        }
+        const metrics = (await targetWc.debugger.sendCommand('Page.getLayoutMetrics')) as {
+          cssContentSize?: { width?: number; height?: number }
+          contentSize?: { width?: number; height?: number }
+        }
+        const rawW = metrics.cssContentSize?.width ?? metrics.contentSize?.width ?? 0
+        const rawH = metrics.cssContentSize?.height ?? metrics.contentSize?.height ?? 0
+        const dpr = win ? screen.getDisplayMatching(win.baseWindow.getBounds()).scaleFactor : 1
+        const clip = computeFullPageCaptureClip(rawW, rawH, dpr)
+        const shot = (await targetWc.debugger.sendCommand('Page.captureScreenshot', {
+          format: 'png',
+          fromSurface: true,
+          captureBeyondViewport: true,
+          clip,
+        })) as { data?: string }
+        if (shot?.data) {
+          return {
+            dataUrl: `data:image/png;base64,${shot.data}`,
+            width: Math.round(clip.width * clip.scale),
+            height: Math.round(clip.height * clip.scale),
+          }
+        }
+      } catch {
+        // Fallback to viewport capture below if CDP full-page capture fails
+      } finally {
+        if (!wasAttached && !targetWc.isDestroyed() && targetWc.debugger.isAttached()) {
+          try {
+            targetWc.debugger.detach()
+          } catch {
+            // ignore detach failure
+          }
+        }
+      }
+    }
+
     const image = await targetWc.capturePage()
     const size = image.getSize()
     return {

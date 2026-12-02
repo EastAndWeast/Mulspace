@@ -7,6 +7,8 @@ import type { Tab } from './tab.js'
 import type { ThemeManifest, ThemeMode } from './theme.js'
 import type { Workspace, WorkspaceId } from './workspace.js'
 
+export type TranslatePageMode = 'replace' | 'bilingual'
+
 export interface AppSettings {
   themeId: string
   themeMode: ThemeMode
@@ -19,6 +21,9 @@ export interface AppSettings {
   autoCheckUpdates: boolean
   autoDownloadUpdates: boolean
   defaultSearchEngine: SearchEngineId
+  captureSaveDir?: string
+  translateTargetLang?: string
+  translateMode?: TranslatePageMode
   mcpHost: McpHostConfig
   llmProviders: LLMProviderConfig[]
   activeLlmProviderId?: string

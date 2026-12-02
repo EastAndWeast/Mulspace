@@ -52,16 +52,11 @@ export function SettingsDialog({
   return (
     <Dialog
       open={open}
-      title="浏览器设置"
+      title="设置"
       onClose={onClose}
-      footer={
-        <Button variant="filled" onClick={onClose}>
-          完成
-        </Button>
-      }
     >
       <div className="wb-field-label">
-        <span>外观与主题</span>
+        <span>主题</span>
         <div className="wb-theme-list">
           {themes.map((theme) => {
             const active = settings.themeId === theme.id
@@ -80,7 +75,6 @@ export function SettingsDialog({
                   />
                   <span className="wb-theme-choice__text">
                     <strong>{theme.name}</strong>
-                    <span>{theme.description}</span>
                   </span>
                   {active ? (
                     <Check className="wb-theme-choice__check" size={15} strokeWidth={1.9} aria-hidden="true" />
@@ -91,7 +85,7 @@ export function SettingsDialog({
                   onClick={async () => {
                     const json = await window.browserApi.exportThemeJson(theme.id)
                     setThemeJsonText(json)
-                    setThemeMsg(`已导出「${theme.name}」配置`)
+                    setThemeMsg(`已导出「${theme.name}」`)
                   }}
                 >
                   导出
@@ -103,8 +97,8 @@ export function SettingsDialog({
       </div>
 
       <div className="wb-field-label">
-        <span>色彩模式</span>
-        <div className="wb-segmented" role="group" aria-label="色彩模式">
+        <span>外观</span>
+        <div className="wb-segmented" role="group" aria-label="外观模式">
           {(['system', 'light', 'dark'] as ThemeMode[]).map((mode) => {
             const active = settings.themeMode === mode
             return (
@@ -122,14 +116,17 @@ export function SettingsDialog({
         </div>
       </div>
 
-      <label className="wb-check-row">
-        <input
-          type="checkbox"
-          checked={settings.followWorkspaceColor}
-          onChange={(e) => void onUpdateSettings({ followWorkspaceColor: e.target.checked })}
+      <div className="wb-setting-row">
+        <span className="wb-setting-row__title">强调色跟随当前工作区</span>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={settings.followWorkspaceColor}
+          aria-label="强调色跟随当前工作区"
+          className={`wb-switch-btn ${settings.followWorkspaceColor ? 'wb-switch-btn--on' : ''}`}
+          onClick={() => void onUpdateSettings({ followWorkspaceColor: !settings.followWorkspaceColor })}
         />
-        <span>界面强调色跟随当前工作区</span>
-      </label>
+      </div>
 
       <details className="wb-details">
         <summary>导入自定义主题 JSON</summary>
@@ -147,13 +144,13 @@ export function SettingsDialog({
               onClick={async () => {
                 try {
                   await window.browserApi.importThemeJson(themeJsonText)
-                  setThemeMsg('主题已导入，可在上方列表选用。')
+                  setThemeMsg('主题已导入')
                 } catch (err) {
                   setThemeMsg(formatIpcError(err))
                 }
               }}
             >
-              导入并注册主题
+              导入
             </Button>
             {themeMsg ? <span className="wb-details__msg">{themeMsg}</span> : null}
           </div>
@@ -162,12 +159,7 @@ export function SettingsDialog({
 
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
-          <div>
-            <div className="wb-dialog-card__title">默认搜索与导航主页</div>
-            <div className="wb-dialog-card__sub">
-              新标签页与默认启动页为内置导航主页（Multab）
-            </div>
-          </div>
+          <div className="wb-dialog-card__title">搜索与新标签页</div>
           <Button
             variant="tonal"
             onClick={() => {
@@ -175,11 +167,11 @@ export function SettingsDialog({
               onOpenWallpaperDialog()
             }}
           >
-            壁纸与轮播
+            壁纸设置
           </Button>
         </div>
         <label className="wb-field-label">
-          <span>默认搜索引擎（地址栏 / 导航页 / 右键划词）</span>
+          <span>默认搜索引擎</span>
           <select
             className="wb-input"
             value={settings.defaultSearchEngine ?? 'baidu'}
@@ -198,12 +190,9 @@ export function SettingsDialog({
 
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
-          <div>
-            <div className="wb-dialog-card__title">标签页内存调度</div>
-            <div className="wb-dialog-card__sub">自动休眠或释放闲置标签以控制内存占用</div>
-          </div>
+          <div className="wb-dialog-card__title">标签页内存</div>
           <Button variant="tonal" onClick={() => void onSweepMemory()}>
-            立即休眠后台标签
+            立即休眠闲置标签
           </Button>
         </div>
         <div className="wb-stat-strip">
@@ -221,37 +210,32 @@ export function SettingsDialog({
           </div>
           <div className="wb-stat-cell">
             <strong>{memorySummary.totalTabs}</strong>
-            <span>总标签</span>
+            <span>总计</span>
           </div>
         </div>
       </div>
 
-      <div className="wb-dialog-card">
-        <div className="wb-dialog-card__head">
-          <div>
-            <div className="wb-dialog-card__title">谷歌插件扩展兼容</div>
-            <div className="wb-dialog-card__sub">支持前往 Chrome 应用商店、粘贴扩展链接/ID、加载目录或 .crx 安装</div>
-          </div>
-          <div style={{ display: 'flex', gap: 6 }}>
-            <Button
-              variant="outlined"
-              onClick={() => {
-                onClose()
-                onOpenExtensions()
-              }}
-            >
-              管理扩展
-            </Button>
-            <Button
-              variant="tonal"
-              onClick={() => {
-                onClose()
-                onOpenChromeWebStore()
-              }}
-            >
-              前往 Chrome 商店
-            </Button>
-          </div>
+      <div className="wb-setting-row">
+        <span className="wb-setting-row__title">浏览器扩展</span>
+        <div style={{ display: 'flex', gap: 6 }}>
+          <Button
+            variant="outlined"
+            onClick={() => {
+              onClose()
+              onOpenExtensions()
+            }}
+          >
+            管理扩展
+          </Button>
+          <Button
+            variant="tonal"
+            onClick={() => {
+              onClose()
+              onOpenChromeWebStore()
+            }}
+          >
+            应用商店
+          </Button>
         </div>
       </div>
 
@@ -261,9 +245,6 @@ export function SettingsDialog({
             <div className="wb-dialog-card__title">版本更新</div>
             <div className="wb-dialog-card__sub">
               v{updateState.currentVersion} · {updateSummary}
-              {updateState.checkedAt
-                ? ` · ${new Date(updateState.checkedAt).toLocaleTimeString()}`
-                : ''}
             </div>
           </div>
           <div className="wb-dialog-actions">
@@ -283,20 +264,20 @@ export function SettingsDialog({
                 onOpenUpdateCenter()
               }}
             >
-              {updateState.status === 'downloaded' ? '重启安装更新' : '打开更新中心'}
+              {updateState.status === 'downloaded' ? '重启安装' : '更新中心'}
             </Button>
           </div>
         </div>
 
         {!updateState.managedByStore ? (
-          <>
+          <div style={{ display: 'flex', gap: 16, flexWrap: 'wrap' }}>
             <label className="wb-check-row">
               <input
                 type="checkbox"
                 checked={settings.autoCheckUpdates}
                 onChange={(e) => void onUpdateSettings({ autoCheckUpdates: e.target.checked })}
               />
-              <span>启动时及后台自动检查更新</span>
+              <span>自动检查更新</span>
             </label>
             <label className="wb-check-row">
               <input
@@ -304,9 +285,9 @@ export function SettingsDialog({
                 checked={settings.autoDownloadUpdates}
                 onChange={(e) => void onUpdateSettings({ autoDownloadUpdates: e.target.checked })}
               />
-              <span>发现新版本时在后台静默下载</span>
+              <span>后台自动下载</span>
             </label>
-          </>
+          </div>
         ) : null}
       </div>
     </Dialog>

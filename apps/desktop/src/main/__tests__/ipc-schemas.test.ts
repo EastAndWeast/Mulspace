@@ -4,7 +4,9 @@ import {
   assertFiniteInt,
   assertOptionalString,
   assertSafeId,
+  validateAgentAttachments,
   validateAppSettingsPatch,
+  validateCaptureMode,
   validateSkillDefinition,
   validateTranslateMode,
   validateUpdateWorkspaceInput,
@@ -38,5 +40,122 @@ describe('ipc-schemas', () => {
     )
     expect(() => validateTranslateMode('"><img src=x onerror=alert(1)>')).toThrow(/IPC 参数校验失败/)
     expect(validateTranslateMode('bilingual')).toBe('bilingual')
+  })
+
+  it('validates AI agent attachments and rejects malformed or oversized payloads', () => {
+    expect(validateAgentAttachments(undefined)).toEqual([])
+
+    const valid = validateAgentAttachments([
+      {
+        id: 'att_1',
+        kind: 'image',
+        name: 'shot.png',
+        mimeType: 'image/png',
+        sizeBytes: 120,
+        dataUrl: 'data:image/png;base64,AAAA',
+      },
+      {
+        id: 'att_2',
+        kind: 'text',
+        name: 'readme.md',
+        mimeType: 'text/markdown',
+        sizeBytes: 16,
+        textContent: '# Hello',
+        truncated: false,
+      },
+    ])
+    expect(valid).toHaveLength(2)
+    expect(valid[0]?.kind).toBe('image')
+    expect(valid[1]?.textContent).toBe('# Hello')
+
+    // Rejects SVG as image
+    expect(() =>
+      validateAgentAttachments([
+        {
+          id: 'att_svg',
+          kind: 'image',
+          name: 'evil.svg',
+          mimeType: 'image/svg+xml',
+          sizeBytes: 10,
+          dataUrl: 'data:image/svg+xml;base64,AAAA',
+        },
+      ]),
+    ).toThrow(/IPC 参数校验失败/)
+
+    // Rejects MIME mismatch
+    expect(() =>
+      validateAgentAttachments([
+        {
+          id: 'att_mismatch',
+          kind: 'image',
+          name: 'fake.png',
+          mimeType: 'image/png',
+          sizeBytes: 10,
+          dataUrl: 'data:image/jpeg;base64,AAAA',
+        },
+      ]),
+    ).toThrow(/不一致/)
+
+    // Rejects NUL byte in text attachment
+    expect(() =>
+      validateAgentAttachments([
+        {
+          id: 'att_bin',
+          kind: 'text',
+          name: 'bin.txt',
+          mimeType: 'text/plain',
+          sizeBytes: 10,
+          textContent: 'abc\u0000def',
+        },
+      ]),
+    ).toThrow(/NUL/)
+
+    // Rejects more than 6 attachments
+    const tooMany = Array.from({ length: 7 }, (_, i) => ({
+      id: `att_${i}`,
+      kind: 'text',
+      name: `f${i}.txt`,
+      mimeType: 'text/plain',
+      sizeBytes: 1,
+      textContent: 'x',
+    }))
+    expect(() => validateAgentAttachments(tooMany)).toThrow(/数量不能超过/)
+
+    // Rejects prototype pollution
+    expect(() =>
+      validateAgentAttachments([
+        JSON.parse('{"id":"att_p","kind":"text","name":"a.txt","mimeType":"text/plain","sizeBytes":1,"textContent":"a","__proto__":{"polluted":1}}'),
+      ]),
+    ).toThrow(/非法属性键/)
+  })
+
+  it('validates capture mode and captureSaveDir settings patch', () => {
+    expect(validateCaptureMode(undefined)).toBe('full-page')
+    expect(validateCaptureMode('full-page')).toBe('full-page')
+    expect(validateCaptureMode('viewport')).toBe('viewport')
+    expect(() => validateCaptureMode('custom')).toThrow(/IPC 参数校验失败/)
+
+    expect(validateAppSettingsPatch({ captureSaveDir: '  /tmp/shots  ' })).toEqual({
+      captureSaveDir: '/tmp/shots',
+    })
+    expect(validateAppSettingsPatch({ captureSaveDir: '' })).toEqual({
+      captureSaveDir: undefined,
+    })
+
+    expect(
+      validateAppSettingsPatch({
+        translateTargetLang: 'ja',
+        translateMode: 'bilingual',
+      }),
+    ).toEqual({
+      translateTargetLang: 'ja',
+      translateMode: 'bilingual',
+    })
+    expect(() => validateAppSettingsPatch({ translateTargetLang: 'zh-CN;drop' })).toThrow(
+      /IPC 参数校验失败/,
+    )
+    expect(() => validateAppSettingsPatch({ translateMode: 'bad-mode' })).toThrow(
+      /IPC 参数校验失败/,
+    )
   })
 })

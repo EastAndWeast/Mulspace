@@ -1,6 +1,8 @@
 import { isValidSearchEngineId } from '@wb/contracts'
 import type {
+  AgentAttachment,
   AppSettings,
+  CapturePageMode,
   CreateWorkspaceInput,
   ImportProxySubscriptionInput,
   LLMProviderConfig,
@@ -30,6 +32,12 @@ const VALID_PROXY_MODES = new Set(['direct', 'system', 'custom', 'managed-node']
 const VALID_WEBRTC_POLICIES = new Set(['default', 'disable_non_proxied_udp'])
 const VALID_TRANSLATE_MODES = new Set<TranslatePageMode>(['replace', 'bilingual'])
 const VALID_WALLPAPER_ROTATES = new Set(['off', 'newtab', 'hourly', 'daily'])
+const VALID_AGENT_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const AGENT_IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,[A-Za-z0-9+/=]+$/
+const MAX_AGENT_ATTACHMENTS = 6
+const MAX_AGENT_IMAGE_DATA_URL_LEN = 6_000_000
+const MAX_AGENT_TEXT_CONTENT_LEN = 120_000
+const MAX_AGENT_TOTAL_PAYLOAD_LEN = 16_000_000
 
 export class IpcValidationError extends Error {
   constructor(message: string) {
@@ -217,6 +225,19 @@ export function validateAppSettingsPatch(raw: unknown): Partial<AppSettings> {
       throw new IpcValidationError('settings.defaultSearchEngine 无效')
     }
     out.defaultSearchEngine = obj.defaultSearchEngine
+  }
+  if ('captureSaveDir' in obj && obj.captureSaveDir !== undefined) {
+    const dir = assertString(obj.captureSaveDir, 'settings.captureSaveDir', {
+      allowEmpty: true,
+      maxLen: 1024,
+    }).trim()
+    out.captureSaveDir = dir || undefined
+  }
+  if ('translateTargetLang' in obj && obj.translateTargetLang !== undefined) {
+    out.translateTargetLang = validateLanguageCode(obj.translateTargetLang)
+  }
+  if ('translateMode' in obj && obj.translateMode !== undefined) {
+    out.translateMode = validateTranslateMode(obj.translateMode)
   }
   if ('mcpHost' in obj && obj.mcpHost !== undefined) {
     const patch = validateMcpHostConfigPatch(obj.mcpHost)
@@ -411,6 +432,12 @@ export function validateLanguageCode(raw: unknown, name = 'targetLang'): string 
     throw new IpcValidationError(`${name} 必须是合法语言代码`)
   }
   return raw.trim()
+}
+
+export function validateCaptureMode(raw: unknown): CapturePageMode {
+  if (raw === undefined) return 'full-page'
+  if (raw === 'full-page' || raw === 'viewport') return raw
+  throw new IpcValidationError('capture.mode 无效')
 }
 
 export function validateViewportBounds(raw: unknown): ViewportBounds {
@@ -628,4 +655,78 @@ export function validateOmniboxPopupAction(raw: unknown): OmniboxPopupAction {
     return { type: 'close' }
   }
   throw new IpcValidationError('omniboxAction.type 无效')
+}
+
+export function validateAgentAttachments(raw: unknown): AgentAttachment[] {
+  if (raw === undefined) return []
+  if (!Array.isArray(raw)) {
+    throw new IpcValidationError('attachments 必须是数组')
+  }
+  if (raw.length > MAX_AGENT_ATTACHMENTS) {
+    throw new IpcValidationError(`attachments 数量不能超过 ${MAX_AGENT_ATTACHMENTS} 个`)
+  }
+
+  let totalPayloadLen = 0
+  return raw.map((item, idx) => {
+    const label = `attachments[${idx}]`
+    const obj = assertPlainObject(item, label)
+    const id = assertSafeId(obj.id, `${label}.id`)
+    const kind = obj.kind
+    if (kind !== 'image' && kind !== 'text') {
+      throw new IpcValidationError(`${label}.kind 无效`)
+    }
+    const name = assertString(obj.name, `${label}.name`, { maxLen: 256 })
+    const mimeType = assertString(obj.mimeType, `${label}.mimeType`, { maxLen: 128 })
+    const sizeBytes = assertFiniteInt(obj.sizeBytes, `${label}.sizeBytes`, 0, 50_000_000)
+
+    if (kind === 'image') {
+      if (!VALID_AGENT_IMAGE_MIMES.has(mimeType)) {
+        throw new IpcValidationError(`${label}.mimeType 不受支持: ${mimeType}`)
+      }
+      const dataUrl = assertString(obj.dataUrl, `${label}.dataUrl`, {
+        maxLen: MAX_AGENT_IMAGE_DATA_URL_LEN,
+      })
+      const match = AGENT_IMAGE_DATA_URL_RE.exec(dataUrl)
+      if (!match) {
+        throw new IpcValidationError(`${label}.dataUrl 必须是合法的 Base64 图片数据`)
+      }
+      if (match[1] !== mimeType) {
+        throw new IpcValidationError(`${label}.mimeType 与 dataUrl 类型不一致`)
+      }
+      totalPayloadLen += dataUrl.length
+      if (totalPayloadLen > MAX_AGENT_TOTAL_PAYLOAD_LEN) {
+        throw new IpcValidationError('附件总大小超出限制')
+      }
+      return {
+        id,
+        kind: 'image',
+        name,
+        mimeType,
+        sizeBytes,
+        dataUrl,
+      }
+    }
+
+    const textContent = assertString(obj.textContent, `${label}.textContent`, {
+      allowEmpty: true,
+      maxLen: MAX_AGENT_TEXT_CONTENT_LEN,
+    })
+    if (textContent.includes('\u0000')) {
+      throw new IpcValidationError(`${label}.textContent 包含非法二进制 NUL 字节`)
+    }
+    const truncated = assertOptionalBoolean(obj.truncated, `${label}.truncated`)
+    totalPayloadLen += textContent.length
+    if (totalPayloadLen > MAX_AGENT_TOTAL_PAYLOAD_LEN) {
+      throw new IpcValidationError('附件总大小超出限制')
+    }
+    return {
+      id,
+      kind: 'text',
+      name,
+      mimeType,
+      sizeBytes,
+      textContent,
+      ...(truncated !== undefined ? { truncated } : {}),
+    }
+  })
 }

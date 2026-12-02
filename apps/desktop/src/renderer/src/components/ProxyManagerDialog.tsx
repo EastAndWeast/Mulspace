@@ -43,6 +43,7 @@ export function ProxyManagerDialog({
     subscriptions: ProxySubscription[]
     nodes: ProxyNode[]
   } | null>(null)
+  const [activeMode, setActiveMode] = useState<WorkspaceProxyMode>(workspace.proxy.mode)
   const [subName, setSubName] = useState('')
   const [subUrl, setSubUrl] = useState('')
   const [subContent, setSubContent] = useState('')
@@ -62,10 +63,11 @@ export function ProxyManagerDialog({
   }
 
   useEffect(() => {
+    setActiveMode(workspace.proxy.mode)
     setCustomUrl(workspace.proxy.customUrl ?? '')
     setShowCustomUrl(false)
     setError(null)
-  }, [workspace.id, workspace.proxy.customUrl, open])
+  }, [workspace.id, workspace.proxy.mode, workspace.proxy.customUrl, open])
 
   useEffect(() => {
     if (!open) return
@@ -91,294 +93,237 @@ export function ProxyManagerDialog({
     }
   }
 
+  const renderImportFields = (): React.ReactNode => (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+      <div style={{ display: 'flex', gap: 8 }}>
+        <Input
+          value={subName}
+          onChange={(e) => setSubName(e.target.value)}
+          placeholder="名称（可选）"
+        />
+        <Input
+          value={subUrl}
+          onChange={(e) => setSubUrl(e.target.value)}
+          placeholder="订阅链接 URL"
+        />
+      </div>
+      <textarea
+        className="wb-input wb-details__textarea"
+        value={subContent}
+        onChange={(e) => setSubContent(e.target.value)}
+        placeholder="或粘贴 Clash YAML / 节点链接（vless:// trojan:// ss:// 等）"
+      />
+      <Button
+        variant="tonal"
+        disabled={busy || (!subUrl.trim() && !subContent.trim())}
+        onClick={() =>
+          void runAction(async () => {
+            await onImport({
+              name: subName.trim() || '自定义节点组',
+              url: subUrl.trim() || undefined,
+              content: subContent.trim() || undefined,
+            })
+            setSubName('')
+            setSubUrl('')
+            setSubContent('')
+          })
+        }
+      >
+        导入节点
+      </Button>
+    </div>
+  )
+
   return (
     <Dialog
       open={open}
-      title={`单核多路由网络代理 — ${workspace.icon} ${workspace.name}`}
+      title={`网络代理 · ${workspace.name}`}
       onClose={onClose}
-      footer={
-        <Button variant="filled" onClick={onClose}>
-          完成
-        </Button>
-      }
+      backdropClassName="wb-proxy-dialog"
     >
-      {error ? (
-        <div
-          style={{
-            padding: 10,
-            borderRadius: 'var(--wb-sys-radius-sm)',
-            backgroundColor: 'var(--wb-sys-color-error-container)',
-            color: 'var(--wb-sys-color-on-error-container)',
-            fontSize: 12,
-          }}
-        >
-          {error}
+      {error ? <div className="wb-multab-error">{error}</div> : null}
+
+      {wsStatus?.blocked ? (
+        <div className="wb-multab-error">
+          {wsStatus.error || '代理未就绪，已拦截联网以防直连泄露'}
         </div>
       ) : null}
 
-      {/* Current Workspace Proxy Mode */}
-      <div
-        style={{
-          padding: 12,
-          borderRadius: 'var(--wb-sys-radius-md)',
-          backgroundColor: 'var(--wb-sys-color-surface-container)',
-          border: '1px solid var(--wb-sys-color-outline-variant)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 10,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <strong style={{ fontSize: 13 }}>当前工作区出站模式</strong>
-          <Badge
-            tone={wsStatus?.blocked ? 'neutral' : 'primary'}
-            style={
-              wsStatus?.blocked
-                ? {
-                    backgroundColor: 'var(--wb-sys-color-error-container)',
-                    color: 'var(--wb-sys-color-on-error-container)',
-                  }
-                : undefined
-            }
-          >
-            {wsStatus?.blocked
-              ? '已阻断（fail-closed）'
-              : wsStatus?.mode === 'managed-node' && wsStatus.nodeName
-                ? `${wsStatus.nodeName} (${wsStatus.localProxyUrl ?? '待启动'})`
-                : wsStatus?.mode ?? workspace.proxy.mode}
-          </Badge>
-        </div>
-
-        {wsStatus?.blocked ? (
-          <div
-            style={{
-              padding: 10,
-              borderRadius: 'var(--wb-sys-radius-sm)',
-              backgroundColor: 'var(--wb-sys-color-error-container)',
-              color: 'var(--wb-sys-color-on-error-container)',
-              fontSize: 12,
-              lineHeight: 1.5,
-            }}
-          >
-            <strong>安全阻断：</strong>
-            {wsStatus.error || '当前工作区代理未就绪，已阻止外部网络请求以防直连泄露。'}
-          </div>
-        ) : null}
-
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-          {(
-            [
-              { id: 'direct', label: '直连' },
-              { id: 'system', label: '跟随系统' },
-              { id: 'custom', label: '自定义 HTTP/SOCKS5' },
-            ] as Array<{ id: WorkspaceProxyMode; label: string }>
-          ).map((item) => (
-            <Button
+      <div className="wb-mode-bar" role="tablist" aria-label="代理模式">
+        {(
+          [
+            { id: 'direct', label: '直连' },
+            { id: 'system', label: '跟随系统' },
+            { id: 'custom', label: '自定义代理' },
+            { id: 'managed-node', label: '订阅节点' },
+          ] as Array<{ id: WorkspaceProxyMode; label: string }>
+        ).map((item) => {
+          const selected = activeMode === item.id
+          return (
+            <button
               key={item.id}
-              variant={workspace.proxy.mode === item.id ? 'filled' : 'outlined'}
+              type="button"
+              role="tab"
+              aria-selected={selected}
               disabled={busy}
-              onClick={() =>
-                void runAction(async () => {
-                  await onSetWorkspaceProxy(
-                    workspace.id,
-                    item.id === 'custom' ? { mode: 'custom', customUrl } : { mode: item.id },
-                  )
-                })
-              }
+              className={`wb-mode-bar__btn ${selected ? 'wb-mode-bar__btn--active' : ''}`}
+              onClick={() => {
+                setActiveMode(item.id)
+                if (item.id === 'direct' || item.id === 'system') {
+                  void runAction(() => onSetWorkspaceProxy(workspace.id, { mode: item.id }))
+                }
+              }}
             >
-              {item.label}
-            </Button>
-          ))}
-        </div>
+              <span>{item.label}</span>
+              {item.id === 'managed-node' && effectiveNodes.length > 0 ? (
+                <span className="wb-mode-bar__badge">{effectiveNodes.length}</span>
+              ) : null}
+            </button>
+          )
+        })}
+      </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
+      {activeMode === 'custom' ? (
+        <div className="wb-setting-row" style={{ gap: 8 }}>
           <Input
             type={!showCustomUrl && customUrl.includes('@') ? 'password' : 'text'}
             value={customUrl}
             onChange={(e) => setCustomUrl(e.target.value)}
-            placeholder="socks5://user:pass@127.0.0.1:10808 或 http://127.0.0.1:7890"
+            placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
           />
           {customUrl.includes('@') ? (
-            <Button
-              variant="text"
-              onClick={() => setShowCustomUrl((prev) => !prev)}
-            >
+            <Button variant="text" onClick={() => setShowCustomUrl((prev) => !prev)}>
               {showCustomUrl ? '隐藏' : '显示'}
             </Button>
           ) : null}
           <Button
-            variant="tonal"
+            variant="filled"
             disabled={busy || !customUrl.trim()}
             onClick={() =>
               void runAction(async () => {
-                await onSetWorkspaceProxy(workspace.id, { mode: 'custom', customUrl: customUrl.trim() })
+                await onSetWorkspaceProxy(workspace.id, {
+                  mode: 'custom',
+                  customUrl: customUrl.trim(),
+                })
               })
             }
           >
-            应用自定义代理
+            应用
           </Button>
-        </div>
-        {wsStatus?.error && !wsStatus?.blocked ? (
-          <div style={{ fontSize: 11, color: 'var(--wb-sys-color-error)' }}>{wsStatus.error}</div>
-        ) : null}
-      </div>
-
-      {/* Mihomo Core Status */}
-      <div
-        style={{
-          padding: 12,
-          borderRadius: 'var(--wb-sys-radius-md)',
-          backgroundColor: 'var(--wb-sys-color-surface-container)',
-          border: '1px solid var(--wb-sys-color-outline-variant)',
-          display: 'flex',
-          flexDirection: 'column',
-          gap: 8,
-        }}
-      >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <strong style={{ fontSize: 13 }}>内置代理内核（Mihomo / Clash Meta）</strong>
-          <Badge tone={proxyStatus.binaryFound ? 'primary' : 'neutral'}>
-            {proxyStatus.running
-              ? '运行中（单核多端口）'
-              : proxyStatus.binaryFound
-                ? '已检测到内核（按需启动）'
-                : '未检测到内核二进制'}
-          </Badge>
-        </div>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <Input
-            value={binaryInput}
-            onChange={(e) => setBinaryInput(e.target.value)}
-            placeholder="可选：手动指定 mihomo 可执行文件路径（默认查找 resources/bin 或 PATH）"
-          />
-          <Button
-            variant="outlined"
-            disabled={busy}
-            onClick={() => void runAction(() => onSetBinaryPath(binaryInput))}
-          >
-            检测内核
-          </Button>
-        </div>
-      </div>
-
-      {/* Import Clash / V2Ray Subscription */}
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-        <strong style={{ fontSize: 13 }}>导入 Clash YAML / V2Ray 订阅 / 节点链接</strong>
-        <div style={{ display: 'flex', gap: 8 }}>
-          <Input
-            value={subName}
-            onChange={(e) => setSubName(e.target.value)}
-            placeholder="订阅名称（如：机场主线）"
-          />
-          <Input
-            value={subUrl}
-            onChange={(e) => setSubUrl(e.target.value)}
-            placeholder="远程订阅 URL（可选）"
-          />
-        </div>
-        <textarea
-          className="wb-input"
-          style={{ height: 74, padding: 8, resize: 'vertical', fontFamily: 'var(--wb-sys-font-mono)' }}
-          value={subContent}
-          onChange={(e) => setSubContent(e.target.value)}
-          placeholder="或直接粘贴 Clash YAML (proxies: ...) / V2Ray Base64 / vless:// trojan:// vmess:// ss:// hysteria2:// 节点链接"
-        />
-        <Button
-          variant="tonal"
-          disabled={busy || (!subUrl.trim() && !subContent.trim())}
-          onClick={() =>
-            void runAction(async () => {
-              await onImport({
-                name: subName.trim() || '自定义节点组',
-                url: subUrl.trim() || undefined,
-                content: subContent.trim() || undefined,
-              })
-              setSubName('')
-              setSubUrl('')
-              setSubContent('')
-            })
-          }
-        >
-          解析并导入节点
-        </Button>
-      </div>
-
-      {/* Subscriptions & Nodes */}
-      {effectiveSubscriptions.length > 0 ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <strong style={{ fontSize: 12 }}>已导入订阅 ({effectiveSubscriptions.length})</strong>
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-            {effectiveSubscriptions.map((sub) => (
-              <Badge key={sub.id}>
-                <span>
-                  {sub.name} ({sub.nodeCount} 节点)
-                </span>
-                <button
-                  type="button"
-                  style={{ border: 'none', background: 'transparent', cursor: 'pointer', color: 'inherit' }}
-                  onClick={() => void runAction(() => onDeleteSubscription(sub.id))}
-                >
-                  ✕
-                </button>
-              </Badge>
-            ))}
-          </div>
         </div>
       ) : null}
 
-      {effectiveNodes.length > 0 ? (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <strong style={{ fontSize: 12 }}>节点列表（为「{workspace.name}」绑定独立节点）</strong>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
-            {effectiveNodes.map((node) => {
-              const bound =
-                workspace.proxy.mode === 'managed-node' && workspace.proxy.nodeId === node.id
-              return (
-                <div
-                  key={node.id}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    padding: '6px 10px',
-                    borderRadius: 'var(--wb-sys-radius-sm)',
-                    border: bound
-                      ? '1px solid var(--wb-sys-color-primary)'
-                      : '1px solid var(--wb-sys-color-outline-variant)',
-                    backgroundColor: 'var(--wb-sys-color-surface-container-low)',
-                    fontSize: 12,
-                  }}
-                >
-                  <div style={{ minWidth: 0, flex: 1 }}>
-                    <div style={{ fontWeight: 500, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                      {node.name}
-                    </div>
-                    <div style={{ fontSize: 11, color: 'var(--wb-sys-color-on-surface-variant)' }}>
-                      {node.protocol.toUpperCase()} · {node.server}:{node.port}
-                      {node.latencyMs !== undefined && node.latencyMs !== null ? ` · ${node.latencyMs}ms` : ''}
-                    </div>
-                  </div>
-                  <Button variant="text" disabled={busy} onClick={() => void runAction(() => onTestLatency(node.id))}>
-                    测速
-                  </Button>
-                  <Button
-                    variant={bound ? 'filled' : 'tonal'}
-                    disabled={busy}
-                    onClick={() =>
-                      void runAction(() =>
-                        onSetWorkspaceProxy(workspace.id, { mode: 'managed-node', nodeId: node.id }),
-                      )
-                    }
+      {activeMode === 'managed-node' ? (
+        <div className="wb-setting-list">
+          {effectiveSubscriptions.length > 0 ? (
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+              {effectiveSubscriptions.map((sub) => (
+                <Badge key={sub.id}>
+                  <span>
+                    {sub.name} ({sub.nodeCount})
+                  </span>
+                  <button
+                    type="button"
+                    aria-label={`删除订阅 ${sub.name}`}
+                    style={{
+                      border: 'none',
+                      background: 'transparent',
+                      cursor: 'pointer',
+                      color: 'inherit',
+                      padding: 0,
+                      marginLeft: 2,
+                    }}
+                    onClick={() => void runAction(() => onDeleteSubscription(sub.id))}
                   >
-                    {bound ? '当前已绑定' : '绑定到此空间'}
-                  </Button>
-                </div>
-              )
-            })}
-          </div>
+                    ✕
+                  </button>
+                </Badge>
+              ))}
+            </div>
+          ) : null}
+
+          {effectiveNodes.length > 0 ? (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 220, overflowY: 'auto' }}>
+              {effectiveNodes.map((node) => {
+                const bound =
+                  workspace.proxy.mode === 'managed-node' && workspace.proxy.nodeId === node.id
+                return (
+                  <div
+                    key={node.id}
+                    className="wb-setting-row"
+                    style={{
+                      padding: '7px 10px',
+                      borderColor: bound ? 'var(--wb-sys-color-primary)' : undefined,
+                    }}
+                  >
+                    <div className="wb-setting-row__main" style={{ flex: 1 }}>
+                      <div
+                        className="wb-setting-row__title"
+                        style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', display: 'block' }}
+                      >
+                        {node.name}
+                      </div>
+                      <div className="wb-setting-row__sub">
+                        {node.protocol.toUpperCase()}
+                        {node.latencyMs !== undefined && node.latencyMs !== null ? ` · ${node.latencyMs}ms` : ''}
+                      </div>
+                    </div>
+                    <Button variant="text" disabled={busy} onClick={() => void runAction(() => onTestLatency(node.id))}>
+                      测速
+                    </Button>
+                    <Button
+                      variant={bound ? 'filled' : 'tonal'}
+                      disabled={busy}
+                      onClick={() =>
+                        void runAction(() =>
+                          onSetWorkspaceProxy(workspace.id, { mode: 'managed-node', nodeId: node.id }),
+                        )
+                      }
+                    >
+                      {bound ? '已选用' : '使用'}
+                    </Button>
+                  </div>
+                )
+              })}
+            </div>
+          ) : (
+            renderImportFields()
+          )}
+
+          {effectiveNodes.length > 0 ? (
+            <details className="wb-details">
+              <summary>导入新订阅 / 节点</summary>
+              <div className="wb-details__body">{renderImportFields()}</div>
+            </details>
+          ) : null}
         </div>
       ) : null}
+
+      {wsStatus?.error && !wsStatus?.blocked ? (
+        <div className="wb-multab-error">{wsStatus.error}</div>
+      ) : null}
+
+      <details className="wb-details">
+        <summary>
+          高级 · 代理内核（{proxyStatus.running ? '运行中' : proxyStatus.binaryFound ? '已就绪' : '未检测'}）
+        </summary>
+        <div className="wb-details__body">
+          <div style={{ display: 'flex', gap: 8 }}>
+            <Input
+              value={binaryInput}
+              onChange={(e) => setBinaryInput(e.target.value)}
+              placeholder="可选：mihomo 可执行文件路径"
+            />
+            <Button
+              variant="outlined"
+              disabled={busy}
+              onClick={() => void runAction(() => onSetBinaryPath(binaryInput))}
+            >
+              检测
+            </Button>
+          </div>
+        </div>
+      </details>
     </Dialog>
   )
 }

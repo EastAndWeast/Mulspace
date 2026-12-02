@@ -66,11 +66,28 @@ export interface AgentA2UICard {
   nodes: AgentA2UINode[]
 }
 
+export type AgentAttachmentKind = 'image' | 'text'
+
+export interface AgentAttachment {
+  id: string
+  kind: AgentAttachmentKind
+  name: string
+  mimeType: string
+  sizeBytes: number
+  /** Bounded data:image/(png|jpeg|webp|gif);base64,... URL when kind === 'image' */
+  dataUrl?: string
+  /** Bounded UTF-8 text content when kind === 'text' */
+  textContent?: string
+  /** True if textContent was truncated due to size limit */
+  truncated?: boolean
+}
+
 export interface AgentMessage {
   id: string
   workspaceId: WorkspaceId
   role: 'user' | 'assistant' | 'tool'
   content: string
+  attachments?: AgentAttachment[]
   toolName?: string
   a2uiCard?: AgentA2UICard
   isError?: boolean

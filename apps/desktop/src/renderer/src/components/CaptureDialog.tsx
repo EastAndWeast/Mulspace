@@ -1,7 +1,20 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { CaptureSourceItem } from '@wb/contracts'
-import { Button, Dialog } from '@wb/ui-kit'
-import { Camera, Check, Copy, Crop, Download, RefreshCw, Video, X } from 'lucide-react'
+import { Button, Dialog, IconButton } from '@wb/ui-kit'
+import {
+  ArrowLeft,
+  Camera,
+  Check,
+  Copy,
+  Crop,
+  Download,
+  FolderOpen,
+  Mic,
+  RefreshCw,
+  ScrollText,
+  Video,
+  X,
+} from 'lucide-react'
 import { formatRecDuration } from '../utils/format-duration.js'
 import { formatIpcError } from '../utils/format-error.js'
 
@@ -9,11 +22,15 @@ export interface CaptureDialogProps {
   open: boolean
   recording: boolean
   recordingSeconds: number
+  saveDir: string
   onClose: () => void
-  onCaptureFullPage: () => Promise<void>
+  onCaptureLongPage: () => Promise<void>
+  onCaptureViewport: () => Promise<void>
   onStartRegionCapture: () => Promise<void>
   onStartRecording: (sourceId: string, includeMic: boolean) => Promise<void>
   onStopRecording: () => Promise<void>
+  onPickSaveDir: () => Promise<void>
+  onOpenSaveDir: () => Promise<void>
 }
 
 export { formatRecDuration }
@@ -22,20 +39,26 @@ export function CaptureDialog({
   open,
   recording,
   recordingSeconds,
+  saveDir,
   onClose,
-  onCaptureFullPage,
+  onCaptureLongPage,
+  onCaptureViewport,
   onStartRegionCapture,
   onStartRecording,
   onStopRecording,
+  onPickSaveDir,
+  onOpenSaveDir,
 }: CaptureDialogProps) {
+  const [mode, setMode] = useState<'main' | 'record'>('main')
   const [sources, setSources] = useState<CaptureSourceItem[]>([])
   const [selectedSourceId, setSelectedSourceId] = useState('')
+  const [showAllWindows, setShowAllWindows] = useState(false)
   const [includeMic, setIncludeMic] = useState(false)
   const [loadingSources, setLoadingSources] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const loadSources = async (): Promise<void> => {
+  const loadSources = useCallback(async (): Promise<void> => {
     setLoadingSources(true)
     setError(null)
     try {
@@ -46,172 +69,224 @@ export function CaptureDialog({
         list.find((s) => s.kind === 'screen') ??
         list[0]
       if (preferred) {
-        setSelectedSourceId(preferred.id)
+        setSelectedSourceId((prev) =>
+          prev && list.some((s) => s.id === prev) ? prev : preferred.id,
+        )
       }
     } catch (err) {
       setError(formatIpcError(err))
     } finally {
       setLoadingSources(false)
     }
-  }
+  }, [])
 
   useEffect(() => {
-    if (open && !recording) {
+    if (!open) return
+    setError(null)
+    setShowAllWindows(false)
+    setMode(recording ? 'record' : 'main')
+  }, [open, recording])
+
+  useEffect(() => {
+    if (open && mode === 'record' && !recording && sources.length === 0) {
       void loadSources()
     }
-  }, [open, recording])
+  }, [open, mode, recording, sources.length, loadSources])
+
+  const primarySources = useMemo(() => {
+    const essential = sources.filter(
+      (s) => s.kind === 'screen' || /mulspace/i.test(s.name) || s.id === selectedSourceId,
+    )
+    return essential.length > 0 ? essential : sources.slice(0, 4)
+  }, [sources, selectedSourceId])
+
+  const displayedSources = showAllWindows ? sources : primarySources
+  const hiddenCount = Math.max(0, sources.length - displayedSources.length)
+
+  const runAction = async (fn: () => Promise<void>): Promise<void> => {
+    setBusy(true)
+    setError(null)
+    try {
+      await fn()
+    } catch (err) {
+      setError(formatIpcError(err))
+    } finally {
+      setBusy(false)
+    }
+  }
 
   return (
     <Dialog
       open={open}
-      title="截图与录屏工具"
+      title={recording || mode === 'record' ? '屏幕录制' : '截图与录屏'}
       onClose={onClose}
-      footer={
-        <Button variant="text" onClick={onClose}>
-          关闭
-        </Button>
-      }
+      backdropClassName="wb-capture-backdrop"
     >
       {error ? <div className="wb-multab-error">{error}</div> : null}
 
-      <div className="wb-dialog-card">
-        <div className="wb-dialog-card__head">
-          <div>
-            <div className="wb-dialog-card__title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Camera size={14} />
-              <span>网页截图</span>
-            </div>
-            <div className="wb-dialog-card__sub">支持当前网页整页截图或鼠标框选区域截图</div>
+      {recording ? (
+        <div className="wb-capture-recording-card">
+          <div className="wb-capture-recording-status">
+            <span className="wb-rec-pill__dot" aria-hidden="true" />
+            <span>正在录屏 · {formatRecDuration(recordingSeconds)}</span>
           </div>
-          <div style={{ display: 'flex', gap: 6 }}>
+          <Button
+            variant="danger"
+            disabled={busy}
+            onClick={() =>
+              void runAction(async () => {
+                await onStopRecording()
+                onClose()
+              })
+            }
+          >
+            停止并保存
+          </Button>
+        </div>
+      ) : mode === 'main' ? (
+        <div className="wb-capture-actions" role="group" aria-label="截图与录屏操作">
+          <button
+            type="button"
+            className="wb-capture-tile wb-capture-tile--primary"
+            disabled={busy}
+            onClick={() => void runAction(onCaptureLongPage)}
+          >
+            <ScrollText size={20} />
+            <span className="wb-capture-tile__label">长截图</span>
+            <span className="wb-capture-tile__tag">整页</span>
+          </button>
+
+          <button
+            type="button"
+            className="wb-capture-tile"
+            disabled={busy}
+            onClick={() => void runAction(onCaptureViewport)}
+          >
+            <Camera size={20} />
+            <span className="wb-capture-tile__label">截屏</span>
+            <span className="wb-capture-tile__tag">当前屏</span>
+          </button>
+
+          <button
+            type="button"
+            className="wb-capture-tile"
+            disabled={busy}
+            onClick={() => void runAction(onStartRegionCapture)}
+          >
+            <Crop size={20} />
+            <span className="wb-capture-tile__label">选择截屏</span>
+            <span className="wb-capture-tile__tag">框选</span>
+          </button>
+
+          <button
+            type="button"
+            className="wb-capture-tile"
+            disabled={busy}
+            onClick={() => {
+              setMode('record')
+              void loadSources()
+            }}
+          >
+            <Video size={20} />
+            <span className="wb-capture-tile__label">录屏</span>
+            <span className="wb-capture-tile__tag">WebM</span>
+          </button>
+        </div>
+      ) : (
+        <div className="wb-capture-record-panel">
+          <div className="wb-capture-rec-header">
+            <button
+              type="button"
+              className="wb-capture-back"
+              onClick={() => setMode('main')}
+            >
+              <ArrowLeft size={14} />
+              <span>返回</span>
+            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+              {hiddenCount > 0 ? (
+                <Button variant="text" onClick={() => setShowAllWindows(true)}>
+                  更多窗口 ({hiddenCount})
+                </Button>
+              ) : sources.length > primarySources.length ? (
+                <Button variant="text" onClick={() => setShowAllWindows(false)}>
+                  仅看屏幕
+                </Button>
+              ) : null}
+              <IconButton
+                title="刷新录制源"
+                disabled={loadingSources}
+                onClick={() => void loadSources()}
+              >
+                <RefreshCw size={14} />
+              </IconButton>
+            </div>
+          </div>
+
+          <div className="wb-capture-grid wb-capture-grid--compact">
+            {displayedSources.map((src) => {
+              const selected = src.id === selectedSourceId
+              return (
+                <button
+                  key={src.id}
+                  type="button"
+                  className={`wb-capture-source ${selected ? 'wb-capture-source--selected' : ''}`}
+                  onClick={() => setSelectedSourceId(src.id)}
+                >
+                  <img src={src.thumbnailDataUrl} alt="" />
+                  <span>{src.name}</span>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="wb-capture-rec-footer">
+            <label className="wb-check-row" style={{ gap: 6 }}>
+              <input
+                type="checkbox"
+                checked={includeMic}
+                onChange={(e) => setIncludeMic(e.target.checked)}
+              />
+              <Mic size={13} />
+              <span>麦克风</span>
+            </label>
+
             <Button
               variant="filled"
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true)
-                try {
-                  await onCaptureFullPage()
-                } catch (err) {
-                  setError(formatIpcError(err))
-                } finally {
-                  setBusy(false)
-                }
-              }}
-            >
-              <Camera size={13} />
-              整页截图并复制
-            </Button>
-            <Button
-              variant="tonal"
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true)
-                try {
-                  await onStartRegionCapture()
-                } catch (err) {
-                  setError(formatIpcError(err))
-                } finally {
-                  setBusy(false)
-                }
-              }}
-            >
-              <Crop size={13} />
-              框选区域截图
-            </Button>
-          </div>
-        </div>
-      </div>
-
-      <div className="wb-dialog-card">
-        <div className="wb-dialog-card__head">
-          <div>
-            <div className="wb-dialog-card__title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Video size={14} />
-              <span>屏幕 / 窗口录屏（WebM）</span>
-            </div>
-            <div className="wb-dialog-card__sub">
-              {recording
-                ? `正在录制（已录制 ${formatRecDuration(recordingSeconds)}），停止后将弹出保存位置`
-                : '选择要录制的屏幕或应用窗口'}
-            </div>
-          </div>
-          {recording ? (
-            <Button
-              variant="danger"
-              disabled={busy}
-              onClick={async () => {
-                setBusy(true)
-                try {
-                  await onStopRecording()
+              disabled={busy || !selectedSourceId}
+              onClick={() =>
+                void runAction(async () => {
+                  await onStartRecording(selectedSourceId, includeMic)
                   onClose()
-                } catch (err) {
-                  setError(formatIpcError(err))
-                } finally {
-                  setBusy(false)
-                }
-              }}
+                })
+              }
             >
-              停止并保存录屏
+              <Video size={13} />
+              开始录屏
             </Button>
-          ) : (
-            <Button variant="text" disabled={loadingSources} onClick={() => void loadSources()}>
-              <RefreshCw size={13} />
-              刷新源
-            </Button>
-          )}
+          </div>
         </div>
+      )}
 
-        {!recording ? (
-          <>
-            <div className="wb-capture-grid">
-              {sources.map((src) => {
-                const selected = src.id === selectedSourceId
-                return (
-                  <button
-                    key={src.id}
-                    type="button"
-                    className={`wb-capture-source ${selected ? 'wb-capture-source--selected' : ''}`}
-                    onClick={() => setSelectedSourceId(src.id)}
-                  >
-                    <img src={src.thumbnailDataUrl} alt="" />
-                    <span>{src.name}</span>
-                  </button>
-                )
-              })}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <label className="wb-check-row">
-                <input
-                  type="checkbox"
-                  checked={includeMic}
-                  onChange={(e) => setIncludeMic(e.target.checked)}
-                />
-                <span>同时录制麦克风声音</span>
-              </label>
-
-              <Button
-                variant="filled"
-                disabled={busy || !selectedSourceId}
-                onClick={async () => {
-                  setBusy(true)
-                  setError(null)
-                  try {
-                    await onStartRecording(selectedSourceId, includeMic)
-                    onClose()
-                  } catch (err) {
-                    setError(formatIpcError(err))
-                  } finally {
-                    setBusy(false)
-                  }
-                }}
-              >
-                <Video size={13} />
-                开始录屏
-              </Button>
-            </div>
-          </>
-        ) : null}
+      <div className="wb-capture-savebar" title={saveDir}>
+        <FolderOpen size={14} className="wb-capture-savebar__icon" />
+        <span className="wb-capture-savebar__path">{saveDir || '默认下载目录'}</span>
+        <button
+          type="button"
+          className="wb-capture-savebar__btn"
+          disabled={busy}
+          onClick={() => void runAction(onPickSaveDir)}
+        >
+          更改
+        </button>
+        <button
+          type="button"
+          className="wb-capture-savebar__btn"
+          disabled={busy}
+          onClick={() => void runAction(onOpenSaveDir)}
+        >
+          打开
+        </button>
       </div>
     </Dialog>
   )
@@ -227,34 +302,23 @@ interface CropRect {
 export interface CaptureCropOverlayProps {
   imageDataUrl: string | null
   onClose: () => void
+  onSaveAndCopyDataUrl: (dataUrl: string) => Promise<void>
   onCopyDataUrl: (dataUrl: string) => Promise<void>
-  onSaveDataUrl: (dataUrl: string) => Promise<void>
+  onSaveDataUrl?: (dataUrl: string) => Promise<void>
 }
 
 export function CaptureCropOverlay({
   imageDataUrl,
   onClose,
+  onSaveAndCopyDataUrl,
   onCopyDataUrl,
-  onSaveDataUrl,
 }: CaptureCropOverlayProps) {
   const imgRef = useRef<HTMLImageElement | null>(null)
   const [selection, setSelection] = useState<CropRect | null>(null)
   const [dragging, setDragging] = useState(false)
   const startPointRef = useRef<{ x: number; y: number } | null>(null)
 
-  useEffect(() => {
-    if (!imageDataUrl) return
-    setSelection(null)
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [imageDataUrl, onClose])
-
-  if (!imageDataUrl) return null
-
-  const exportCroppedDataUrl = (): string | null => {
+  const exportCroppedDataUrl = useCallback((): string | null => {
     const img = imgRef.current
     if (!img || !selection || selection.w < 4 || selection.h < 4) return null
     const rect = img.getBoundingClientRect()
@@ -272,7 +336,33 @@ export function CaptureCropOverlay({
     if (!ctx) return null
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
     return canvas.toDataURL('image/png')
-  }
+  }, [selection])
+
+  useEffect(() => {
+    if (!imageDataUrl) return
+    setSelection(null)
+  }, [imageDataUrl])
+
+  useEffect(() => {
+    if (!imageDataUrl) return
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') {
+        onClose()
+        return
+      }
+      if (e.key === 'Enter' && selection && selection.w > 8 && selection.h > 8) {
+        e.preventDefault()
+        const cropped = exportCroppedDataUrl()
+        if (cropped) {
+          void onSaveAndCopyDataUrl(cropped).then(onClose)
+        }
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [imageDataUrl, selection, exportCroppedDataUrl, onSaveAndCopyDataUrl, onClose])
+
+  if (!imageDataUrl) return null
 
   return (
     <div
@@ -293,9 +383,14 @@ export function CaptureCropOverlay({
         setSelection({ x, y, w, h })
       }}
       onPointerUp={() => setDragging(false)}
+      onDoubleClick={() => {
+        if (!selection || selection.w <= 8 || selection.h <= 8) return
+        const cropped = exportCroppedDataUrl()
+        if (cropped) void onSaveAndCopyDataUrl(cropped).then(onClose)
+      }}
     >
       <img ref={imgRef} src={imageDataUrl} alt="" className="wb-crop-image" draggable={false} />
-      <div className="wb-crop-hint">按住鼠标左键拖动框选区域 · 按 Esc 退出</div>
+      <div className="wb-crop-hint">拖动框选区域 · 双击或 Enter 保存并复制 · Esc 取消</div>
 
       {selection && selection.w > 2 && selection.h > 2 ? (
         <div
@@ -316,32 +411,32 @@ export function CaptureCropOverlay({
               className="wb-crop-btn wb-crop-btn--primary"
               onClick={() => {
                 const cropped = exportCroppedDataUrl()
-                if (cropped) void onCopyDataUrl(cropped).then(onClose)
+                if (cropped) void onSaveAndCopyDataUrl(cropped).then(onClose)
               }}
             >
               <Check size={14} />
-              复制选区
+              保存并复制
             </button>
             <button
               type="button"
               className="wb-crop-btn"
               onClick={() => {
                 const cropped = exportCroppedDataUrl()
-                if (cropped) void onSaveDataUrl(cropped).then(onClose)
+                if (cropped) void onCopyDataUrl(cropped).then(onClose)
               }}
             >
-              <Download size={14} />
-              保存 PNG
+              <Copy size={14} />
+              仅复制
             </button>
           </>
         ) : (
           <button
             type="button"
             className="wb-crop-btn wb-crop-btn--primary"
-            onClick={() => void onCopyDataUrl(imageDataUrl).then(onClose)}
+            onClick={() => void onSaveAndCopyDataUrl(imageDataUrl).then(onClose)}
           >
-            <Copy size={14} />
-            复制整页截图
+            <Download size={14} />
+            保存当前屏
           </button>
         )}
         <button type="button" className="wb-crop-btn" onClick={onClose}>

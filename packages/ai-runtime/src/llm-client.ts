@@ -1,4 +1,4 @@
-import type { LLMProviderConfig } from '@wb/contracts'
+import type { AgentAttachment, LLMProviderConfig } from '@wb/contracts'
 
 export interface LLMToolDeclaration {
   name: string
@@ -9,8 +9,66 @@ export interface LLMToolDeclaration {
 export interface LLMChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool'
   content: string
+  attachments?: AgentAttachment[]
   toolCallId?: string
   toolCalls?: Array<{ id: string; name: string; arguments: Record<string, unknown> }>
+}
+
+const IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,([A-Za-z0-9+/=]+)$/
+
+interface ParsedImageAttachment {
+  mimeType: string
+  base64: string
+  dataUrl: string
+}
+
+function parseImageAttachment(att: AgentAttachment): ParsedImageAttachment | null {
+  if (att.kind !== 'image' || !att.dataUrl) return null
+  const match = IMAGE_DATA_URL_RE.exec(att.dataUrl)
+  if (!match || !match[1] || !match[2]) return null
+  return {
+    mimeType: match[1],
+    base64: match[2],
+    dataUrl: att.dataUrl,
+  }
+}
+
+function chooseFence(content: string): string {
+  let maxRun = 2
+  const matches = content.match(/`+/g)
+  if (matches) {
+    for (const m of matches) {
+      if (m.length > maxRun) maxRun = m.length
+    }
+  }
+  return '`'.repeat(maxRun + 1)
+}
+
+function formatTextAttachments(attachments?: AgentAttachment[]): string {
+  if (!attachments || attachments.length === 0) return ''
+  const textBlocks: string[] = []
+  for (const att of attachments) {
+    if (att.kind !== 'text') continue
+    const body = att.textContent ?? ''
+    const fence = chooseFence(body)
+    const truncNote = att.truncated ? '，内容已截断' : ''
+    textBlocks.push(
+      `[附件文件: ${att.name} (${att.mimeType}, ${att.sizeBytes} bytes${truncNote})]\n${fence}text\n${body}\n${fence}`,
+    )
+  }
+  return textBlocks.join('\n\n')
+}
+
+function buildUserText(content: string, attachments?: AgentAttachment[], hasImages = false): string {
+  const parts: string[] = []
+  const trimmed = content.trim()
+  if (trimmed) parts.push(trimmed)
+  const textAtts = formatTextAttachments(attachments)
+  if (textAtts) parts.push(textAtts)
+  if (parts.length === 0 && hasImages) {
+    return '请分析用户上传的图片附件。'
+  }
+  return parts.join('\n\n')
 }
 
 export interface LLMResponse {
@@ -123,6 +181,25 @@ export class LLMClient {
               type: 'function',
               function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
             })),
+          }
+        }
+        if (m.role === 'user') {
+          const images = (m.attachments ?? [])
+            .map(parseImageAttachment)
+            .filter((img): img is ParsedImageAttachment => img !== null)
+          const text = buildUserText(m.content, m.attachments, images.length > 0)
+          if (images.length === 0) {
+            return { role: 'user', content: text }
+          }
+          return {
+            role: 'user',
+            content: [
+              { type: 'text', text },
+              ...images.map((img) => ({
+                type: 'image_url',
+                image_url: { url: img.dataUrl },
+              })),
+            ],
           }
         }
         return { role: m.role, content: m.content }
@@ -239,7 +316,28 @@ export class LLMClient {
         }
         continue
       }
-      nonSystem.push({ role: 'user', content: m.content })
+      const images = (m.attachments ?? [])
+        .map(parseImageAttachment)
+        .filter((img): img is ParsedImageAttachment => img !== null)
+      const text = buildUserText(m.content, m.attachments, images.length > 0)
+      if (images.length === 0) {
+        nonSystem.push({ role: 'user', content: text })
+      } else {
+        nonSystem.push({
+          role: 'user',
+          content: [
+            ...images.map((img) => ({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: img.mimeType,
+                data: img.base64,
+              },
+            })),
+            { type: 'text', text },
+          ],
+        })
+      }
     }
 
     const res = await fetchFn(`${base}/v1/messages`, {
@@ -348,9 +446,22 @@ export class LLMClient {
         }
         continue
       }
+      const images = (m.attachments ?? [])
+        .map(parseImageAttachment)
+        .filter((img): img is ParsedImageAttachment => img !== null)
+      const text = buildUserText(m.content, m.attachments, images.length > 0)
+      const parts: Array<Record<string, unknown>> = [{ text }]
+      for (const img of images) {
+        parts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.base64,
+          },
+        })
+      }
       contents.push({
         role: 'user',
-        parts: [{ text: m.content }],
+        parts,
       })
     }
 

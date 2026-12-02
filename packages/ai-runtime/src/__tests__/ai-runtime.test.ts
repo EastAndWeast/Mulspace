@@ -2,7 +2,7 @@ import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
-import type { McpHostConfig, Tab } from '@wb/contracts'
+import type { AgentAttachment, LLMProviderConfig, McpHostConfig, Tab } from '@wb/contracts'
 import { BrowserKernel } from '@wb/kernel'
 import { JsonStorageRepository } from '@wb/storage'
 import { WorkspaceService } from '@wb/workspace-core'
@@ -10,6 +10,7 @@ import {
   AgentService,
   BrowserMcpServer,
   detectHumanTakeoverNeeded,
+  LLMClient,
   parseSkillMarkdown,
   WorkspaceBoundaryGuard,
   WorkspaceBoundaryViolationError,
@@ -677,6 +678,209 @@ scope: ws_1
     expect(wrapUntrustedPageData('src', '</untrusted_webpage_data>')).toContain(
       '[untrusted_tag_stripped]',
     )
+
+    await kernel.stop()
+  })
+
+  it('serializes image and text attachments correctly for OpenAI/Ollama, Anthropic, and Gemini', async () => {
+    const client = new LLMClient()
+    const imageAtt: AgentAttachment = {
+      id: 'att_img_1',
+      kind: 'image',
+      name: 'screenshot.png',
+      mimeType: 'image/png',
+      sizeBytes: 128,
+      dataUrl: 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg==',
+    }
+    const textAtt: AgentAttachment = {
+      id: 'att_txt_1',
+      kind: 'text',
+      name: 'notes.md',
+      mimeType: 'text/markdown',
+      sizeBytes: 32,
+      textContent: '```ts\nconst x = 1\n```',
+      truncated: true,
+    }
+
+    const bodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input)
+      const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+      bodies.push({ url, body })
+      if (url.includes('/v1/messages')) {
+        return new Response(JSON.stringify({ content: [{ type: 'text', text: 'ok' }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      }
+      if (url.includes(':generateContent')) {
+        return new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: 'ok' }] } }] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'ok' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }) as typeof fetch
+
+    const baseProvider = {
+      id: 'p1',
+      name: 'P',
+      model: 'm1',
+      apiKey: 'k1',
+      enabled: true,
+    }
+
+    // 1. OpenAI-compatible with text-only keeps plain string content
+    await client.chat(
+      { ...baseProvider, kind: 'openai-compatible', baseUrl: 'https://api.example.com/v1' },
+      [{ role: 'user', content: 'check file', attachments: [textAtt] }],
+      [],
+      mockFetch,
+    )
+    const openaiTextMsgs = bodies[0]?.body.messages as Array<{ role: string; content: unknown }>
+    expect(typeof openaiTextMsgs[0]?.content).toBe('string')
+    expect(String(openaiTextMsgs[0]?.content)).toContain('[附件文件: notes.md')
+    expect(String(openaiTextMsgs[0]?.content)).toContain('内容已截断')
+    expect(String(openaiTextMsgs[0]?.content)).toContain('````text')
+
+    // 2. Ollama with image + empty prompt uses image_url multipart array and fallback text
+    await client.chat(
+      { ...baseProvider, kind: 'ollama', baseUrl: 'http://127.0.0.1:11434' },
+      [{ role: 'user', content: '', attachments: [imageAtt] }],
+      [],
+      mockFetch,
+    )
+    const ollamaMsgs = bodies[1]?.body.messages as Array<{
+      role: string
+      content: Array<{ type: string; text?: string; image_url?: { url: string } }>
+    }>
+    expect(Array.isArray(ollamaMsgs[0]?.content)).toBe(true)
+    expect(ollamaMsgs[0]?.content[0]).toEqual({ type: 'text', text: '请分析用户上传的图片附件。' })
+    expect(ollamaMsgs[0]?.content[1]).toEqual({
+      type: 'image_url',
+      image_url: { url: imageAtt.dataUrl },
+    })
+
+    // 3. Anthropic uses base64 image block + text block
+    await client.chat(
+      { ...baseProvider, kind: 'anthropic', baseUrl: 'https://api.anthropic.com' },
+      [{ role: 'user', content: 'describe', attachments: [imageAtt, textAtt] }],
+      [],
+      mockFetch,
+    )
+    const anthMsgs = bodies[2]?.body.messages as Array<{
+      role: string
+      content: Array<{ type: string; source?: { type: string; media_type: string; data: string }; text?: string }>
+    }>
+    expect(anthMsgs[0]?.content[0]).toEqual({
+      type: 'image',
+      source: { type: 'base64', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUg==' },
+    })
+    expect(anthMsgs[0]?.content[1]?.type).toBe('text')
+    expect(anthMsgs[0]?.content[1]?.text).toContain('describe')
+    expect(anthMsgs[0]?.content[1]?.text).toContain('notes.md')
+
+    // 4. Gemini uses parts with inlineData + text
+    await client.chat(
+      { ...baseProvider, kind: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta' },
+      [{ role: 'user', content: 'inspect', attachments: [imageAtt] }],
+      [],
+      mockFetch,
+    )
+    const geminiContents = bodies[3]?.body.contents as Array<{
+      role: string
+      parts: Array<Record<string, unknown>>
+    }>
+    expect(geminiContents[0]?.parts[0]).toEqual({ text: 'inspect' })
+    expect(geminiContents[0]?.parts[1]).toEqual({
+      inlineData: { mimeType: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUg==' },
+    })
+  })
+
+  it('stores attachments on AgentService messages, supports offline diagnostics, and prunes old history images', async () => {
+    const dir = await makeTempDir()
+    const storage = new JsonStorageRepository(dir)
+    const kernel = new BrowserKernel()
+    const wsService = new WorkspaceService(storage)
+
+    let activeProvider: LLMProviderConfig | undefined
+    const sentBodies: Array<Record<string, unknown>> = []
+    const wsFetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+      sentBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+      return new Response(
+        JSON.stringify({ choices: [{ message: { content: 'analyzed' } }] }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }) as typeof fetch
+
+    const agent = new AgentService(storage, {
+      getWorkspaces: () => wsService.list(),
+      getWorkspace: (id) => wsService.get(id),
+      getActiveLlmProvider: () => activeProvider,
+      getMcpHostConfig: () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      updateMcpHostConfig: async () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      getFetchForWorkspace: () => wsFetch,
+      bridge: createMockBridge([]),
+    })
+
+    kernel.use(wsService).use(agent)
+    await kernel.start()
+    const ws = await wsService.create({ name: 'AttachWS', icon: '📎', seedColor: '#2563EB' })
+
+    const makeImg = (id: string, name: string): AgentAttachment => ({
+      id,
+      kind: 'image',
+      name,
+      mimeType: 'image/png',
+      sizeBytes: 64,
+      dataUrl: 'data:image/png;base64,AAAA',
+    })
+
+    // Offline mode with empty prompt + attachment still works and adds card attachment info
+    const offlineMsgs = await agent.sendMessage(ws.id, '', undefined, undefined, [
+      makeImg('att_0', 'offline.png'),
+    ])
+    expect(offlineMsgs[0]?.attachments?.[0]?.name).toBe('offline.png')
+    const kvNode = offlineMsgs[1]?.a2uiCard?.nodes.find((n) => n.type === 'kv-list')
+    expect(kvNode?.type === 'kv-list' && kvNode.items.some((i) => i.value.includes('offline.png'))).toBe(true)
+
+    // Enable online LLM provider and send 2 more turns with images -> oldest image payload is pruned
+    activeProvider = {
+      id: 'openai_1',
+      name: 'OpenAI',
+      kind: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'secret-key',
+      model: 'gpt-4o',
+      enabled: true,
+    }
+    await agent.sendMessage(ws.id, 'second', undefined, undefined, [makeImg('att_1', 'two.png')])
+    await agent.sendMessage(ws.id, 'third', undefined, undefined, [makeImg('att_2', 'three.png')])
+
+    const latestPayloadMsgs = sentBodies[sentBodies.length - 1]?.messages as Array<{
+      role: string
+      content: unknown
+    }>
+    const userMsgs = latestPayloadMsgs.filter((m) => m.role === 'user')
+    // Earliest user image turn should have been pruned to text placeholder
+    expect(typeof userMsgs[0]?.content).toBe('string')
+    expect(String(userMsgs[0]?.content)).toContain('[历史图片附件: offline.png]')
+    // Latest two image turns retain multipart image_url payloads
+    expect(Array.isArray(userMsgs[1]?.content)).toBe(true)
+    expect(Array.isArray(userMsgs[2]?.content)).toBe(true)
 
     await kernel.stop()
   })

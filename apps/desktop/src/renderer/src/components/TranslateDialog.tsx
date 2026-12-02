@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import type { TranslatePageMode } from '@wb/contracts'
-import { Button, Dialog } from '@wb/ui-kit'
-import { Copy, Languages, RotateCcw } from 'lucide-react'
+import { Dialog } from '@wb/ui-kit'
+import { Languages } from 'lucide-react'
 import { formatIpcError } from '../utils/format-error.js'
 
 const TARGET_LANGUAGES = [
   { code: 'zh-CN', label: '简体中文' },
+  { code: 'zh-TW', label: '繁體中文' },
   { code: 'en', label: 'English (英语)' },
   { code: 'ja', label: '日本語 (日语)' },
   { code: 'ko', label: '한국어 (韩语)' },
@@ -15,6 +16,7 @@ const TARGET_LANGUAGES = [
 ]
 
 const LANG_STORAGE_KEY = 'mulspace:translate:target-lang'
+const MODE_STORAGE_KEY = 'mulspace:translate:mode'
 
 export interface TranslateDialogProps {
   open: boolean
@@ -22,7 +24,13 @@ export interface TranslateDialogProps {
   tabId?: string
   hasWebPage: boolean
   isPageTranslated: boolean
+  defaultTargetLang?: string
+  defaultMode?: TranslatePageMode
   onClose: () => void
+  onUpdatePrefs: (patch: {
+    translateTargetLang?: string
+    translateMode?: TranslatePageMode
+  }) => Promise<void>
   onPageTranslatedChange: (translated: boolean) => void
   onToast: (message: string) => void
 }
@@ -33,48 +41,53 @@ export function TranslateDialog({
   tabId,
   hasWebPage,
   isPageTranslated,
+  defaultTargetLang,
+  defaultMode,
   onClose,
+  onUpdatePrefs,
   onPageTranslatedChange,
   onToast,
 }: TranslateDialogProps) {
   const [targetLang, setTargetLang] = useState<string>(
-    () => window.localStorage.getItem(LANG_STORAGE_KEY) || 'zh-CN',
+    () => defaultTargetLang || window.localStorage.getItem(LANG_STORAGE_KEY) || 'zh-CN',
   )
-  const [sourceText, setSourceText] = useState('')
-  const [translatedText, setTranslatedText] = useState('')
-  const [pageStatus, setPageStatus] = useState<string | null>(null)
+  const [displayMode, setDisplayMode] = useState<TranslatePageMode>(() => {
+    if (defaultMode === 'replace' || defaultMode === 'bilingual') return defaultMode
+    const stored = window.localStorage.getItem(MODE_STORAGE_KEY)
+    return stored === 'bilingual' ? 'bilingual' : 'replace'
+  })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
   useEffect(() => {
+    if (defaultTargetLang) {
+      setTargetLang(defaultTargetLang)
+    }
+  }, [defaultTargetLang])
+
+  useEffect(() => {
+    if (defaultMode === 'replace' || defaultMode === 'bilingual') {
+      setDisplayMode(defaultMode)
+    }
+  }, [defaultMode])
+
+  useEffect(() => {
     if (!open) return
     setError(null)
-    setPageStatus(null)
-    if (hasWebPage && tabId) {
-      void window.browserApi.getTabSelectionText(workspaceId, tabId).then((sel) => {
-        if (sel) {
-          setSourceText(sel)
-        }
-      })
-    }
-  }, [open, hasWebPage, workspaceId, tabId])
+  }, [open, tabId])
 
-  const handleChangeLang = (lang: string): void => {
-    setTargetLang(lang)
-    window.localStorage.setItem(LANG_STORAGE_KEY, lang)
-  }
+  const getLangLabel = (code: string): string =>
+    TARGET_LANGUAGES.find((item) => item.code === code)?.label ?? code
 
-  const handleTranslatePage = async (mode: TranslatePageMode): Promise<void> => {
+  const runTranslate = async (lang: string, mode: TranslatePageMode): Promise<void> => {
     if (!tabId || !hasWebPage) return
     setBusy(true)
     setError(null)
-    setPageStatus(null)
     try {
-      const res = await window.browserApi.translatePage(workspaceId, tabId, targetLang, mode)
+      await window.browserApi.translatePage(workspaceId, tabId, lang, mode)
       onPageTranslatedChange(true)
-      const msg = `已完成${mode === 'bilingual' ? '双语对照' : '整页'}翻译（共 ${res.translatedCount} 处文本）`
-      setPageStatus(msg)
-      onToast(msg)
+      const modeText = mode === 'bilingual' ? '原文 + 译文' : '仅译文'
+      onToast(`已翻译为 ${getLangLabel(lang)}（${modeText}）`)
     } catch (err) {
       setError(formatIpcError(err))
     } finally {
@@ -82,14 +95,17 @@ export function TranslateDialog({
     }
   }
 
-  const handleRestorePage = async (): Promise<void> => {
-    if (!tabId) return
+  const handleToggleTranslate = async (): Promise<void> => {
+    if (!tabId || !hasWebPage || busy) return
+    if (!isPageTranslated) {
+      await runTranslate(targetLang, displayMode)
+      return
+    }
     setBusy(true)
     setError(null)
     try {
       await window.browserApi.restoreTranslatedPage(workspaceId, tabId)
       onPageTranslatedChange(false)
-      setPageStatus('已恢复网页原文')
       onToast('已恢复网页原文')
     } catch (err) {
       setError(formatIpcError(err))
@@ -98,35 +114,77 @@ export function TranslateDialog({
     }
   }
 
-  const handleTranslateText = async (): Promise<void> => {
-    if (!sourceText.trim() || busy) return
-    setBusy(true)
-    setError(null)
-    try {
-      const res = await window.browserApi.translateText(workspaceId, sourceText, targetLang)
-      setTranslatedText(res)
-    } catch (err) {
-      setError(formatIpcError(err))
-    } finally {
-      setBusy(false)
+  const handleChangeLang = (nextLang: string): void => {
+    setTargetLang(nextLang)
+    window.localStorage.setItem(LANG_STORAGE_KEY, nextLang)
+    void onUpdatePrefs({ translateTargetLang: nextLang }).catch(() => undefined)
+    if (isPageTranslated && hasWebPage && tabId) {
+      void runTranslate(nextLang, displayMode)
     }
   }
+
+  const handleChangeMode = (nextMode: TranslatePageMode): void => {
+    if (nextMode === displayMode) return
+    setDisplayMode(nextMode)
+    window.localStorage.setItem(MODE_STORAGE_KEY, nextMode)
+    void onUpdatePrefs({ translateMode: nextMode }).catch(() => undefined)
+    if (isPageTranslated && hasWebPage && tabId) {
+      void runTranslate(targetLang, nextMode)
+    }
+  }
+
+  const statusLabel = !hasWebPage
+    ? '请先打开网页'
+    : busy
+      ? '处理中…'
+      : isPageTranslated
+        ? '已开启'
+        : '未开启'
 
   return (
     <Dialog
       open={open}
-      title="智能翻译助手"
+      title="网页翻译"
       onClose={onClose}
-      footer={
-        <Button variant="text" onClick={onClose}>
-          关闭
-        </Button>
-      }
+      backdropClassName="wb-translate-backdrop"
     >
-      <label className="wb-field-label">
-        目标语言
+      {error ? <div className="wb-multab-error">{error}</div> : null}
+
+      <div className="wb-translate-toggle-row">
+        <div className="wb-translate-toggle-info">
+          <Languages size={17} />
+          <div>
+            <div className="wb-translate-toggle-title">翻译当前网页</div>
+            <div
+              className={`wb-translate-status ${
+                isPageTranslated && hasWebPage ? 'wb-translate-status--on' : ''
+              }`}
+            >
+              {statusLabel}
+            </div>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={isPageTranslated && hasWebPage}
+          aria-label="翻译当前网页"
+          disabled={busy || !hasWebPage}
+          className={`wb-translate-switch ${
+            isPageTranslated && hasWebPage ? 'wb-translate-switch--on' : ''
+          }`}
+          onClick={() => void handleToggleTranslate()}
+        />
+      </div>
+
+      <div className="wb-translate-row">
+        <label htmlFor="wb-translate-lang-select" className="wb-translate-row__label">
+          目标语言
+        </label>
         <select
-          className="wb-input"
+          id="wb-translate-lang-select"
+          className="wb-input wb-translate-select"
+          disabled={busy}
           value={targetLang}
           onChange={(e) => handleChangeLang(e.target.value)}
         >
@@ -136,83 +194,36 @@ export function TranslateDialog({
             </option>
           ))}
         </select>
-      </label>
-
-      {error ? <div className="wb-multab-error">{error}</div> : null}
-      {pageStatus ? <div className="wb-multab-notice">{pageStatus}</div> : null}
-
-      <div className="wb-dialog-card">
-        <div className="wb-dialog-card__head">
-          <div>
-            <div className="wb-dialog-card__title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-              <Languages size={14} />
-              <span>当前网页整页翻译</span>
-            </div>
-            <div className="wb-dialog-card__sub">
-              {hasWebPage
-                ? '使用当前工作区网络环境翻译网页文本（支持双语对照与一键还原）'
-                : '当前为新标签页，打开任意网页后可一键整页翻译或双语对照'}
-            </div>
-          </div>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <Button
-            variant="filled"
-            disabled={busy || !hasWebPage}
-            onClick={() => void handleTranslatePage('replace')}
-          >
-            整页翻译
-          </Button>
-          <Button
-            variant="tonal"
-            disabled={busy || !hasWebPage}
-            onClick={() => void handleTranslatePage('bilingual')}
-          >
-            双语对照翻译
-          </Button>
-          {isPageTranslated || pageStatus ? (
-            <Button variant="outlined" disabled={busy || !hasWebPage} onClick={() => void handleRestorePage()}>
-              <RotateCcw size={13} />
-              恢复原文
-            </Button>
-          ) : null}
-        </div>
       </div>
 
-      <div className="wb-dialog-card">
-        <div className="wb-dialog-card__head">
-          <div>
-            <div className="wb-dialog-card__title">划词 / 文本快译</div>
-            <div className="wb-dialog-card__sub">打开时会自动读取网页中选中的文字，也可直接粘贴任意文本</div>
-          </div>
-          <Button variant="filled" disabled={busy || !sourceText.trim()} onClick={() => void handleTranslateText()}>
-            {busy ? '翻译中…' : '立即翻译'}
-          </Button>
+      <div className="wb-translate-row">
+        <span className="wb-translate-row__label">默认显示</span>
+        <div className="wb-translate-segmented" role="radiogroup" aria-label="默认显示模式">
+          <button
+            type="button"
+            role="radio"
+            aria-checked={displayMode === 'replace'}
+            disabled={busy}
+            className={`wb-translate-seg-btn ${
+              displayMode === 'replace' ? 'wb-translate-seg-btn--active' : ''
+            }`}
+            onClick={() => handleChangeMode('replace')}
+          >
+            单语译文
+          </button>
+          <button
+            type="button"
+            role="radio"
+            aria-checked={displayMode === 'bilingual'}
+            disabled={busy}
+            className={`wb-translate-seg-btn ${
+              displayMode === 'bilingual' ? 'wb-translate-seg-btn--active' : ''
+            }`}
+            onClick={() => handleChangeMode('bilingual')}
+          >
+            原文 + 译文
+          </button>
         </div>
-
-        <textarea
-          className="wb-input wb-details__textarea"
-          value={sourceText}
-          onChange={(e) => setSourceText(e.target.value)}
-          placeholder="输入或粘贴要翻译的内容（打开弹窗会自动带入网页当前划词）…"
-        />
-
-        {translatedText ? (
-          <div className="wb-translate-result">
-            <div className="wb-translate-result__text">{translatedText}</div>
-            <Button
-              variant="text"
-              onClick={() => {
-                void navigator.clipboard?.writeText(translatedText)
-                onToast('已复制译文到剪贴板')
-              }}
-            >
-              <Copy size={13} />
-              复制译文
-            </Button>
-          </div>
-        ) : null}
       </div>
     </Dialog>
   )

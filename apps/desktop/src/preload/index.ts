@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import {
   IPC_CHANNELS,
+  type AgentAttachment,
   type AppSettings,
   type BrowserApi,
   type BrowserWindowSnapshot,
+  type CapturePageMode,
   type CreateWorkspaceInput,
   type DownloadRecord,
   type ImportProxySubscriptionInput,
@@ -118,8 +120,8 @@ const api: BrowserApi = {
   setProxyBinaryPath: (binaryPath: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.PROXY_SET_BINARY_PATH, binaryPath),
   // Phase 3: AI / Skills / MCP / Batch
-  sendAgentMessage: (workspaceId: WorkspaceId, prompt: string) =>
-    ipcRenderer.invoke(IPC_CHANNELS.AI_SEND_MESSAGE, workspaceId, prompt),
+  sendAgentMessage: (workspaceId: WorkspaceId, prompt: string, attachments?: AgentAttachment[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.AI_SEND_MESSAGE, workspaceId, prompt, attachments),
   resolveAgentToolConfirmation: (workspaceId: WorkspaceId, nonce: string, approved: boolean) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_RESOLVE_TOOL_CONFIRMATION, workspaceId, nonce, approved),
   getAgentMessages: (workspaceId: WorkspaceId) =>
@@ -163,8 +165,8 @@ const api: BrowserApi = {
   installExtensionFromStore: (workspaceId: WorkspaceId, urlOrId: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.EXT_INSTALL_FROM_STORE, workspaceId, urlOrId),
   // Capture & Translation
-  capturePage: (workspaceId: WorkspaceId, tabId: TabId) =>
-    ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_PAGE, workspaceId, tabId),
+  capturePage: (workspaceId: WorkspaceId, tabId: TabId, mode?: CapturePageMode) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_PAGE, workspaceId, tabId, mode),
   copyCapturedImage: (dataUrl: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_COPY_IMAGE, dataUrl),
   saveCapturedImage: (dataUrl: string, suggestedName?: string) =>
@@ -172,6 +174,9 @@ const api: BrowserApi = {
   listCaptureSources: () => ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_LIST_SOURCES),
   saveRecordedVideo: (bytes: Uint8Array, suggestedName?: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_SAVE_VIDEO, bytes, suggestedName),
+  getCaptureSaveDir: () => ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_GET_SAVE_DIR),
+  pickCaptureSaveDir: () => ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_PICK_SAVE_DIR),
+  openCaptureSaveDir: () => ipcRenderer.invoke(IPC_CHANNELS.CAPTURE_OPEN_SAVE_DIR),
   translateText: (workspaceId: WorkspaceId, text: string, targetLang: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.TRANSLATE_TEXT, workspaceId, text, targetLang),
   translatePage: (workspaceId: WorkspaceId, tabId: TabId, targetLang: string, mode: TranslatePageMode) =>
