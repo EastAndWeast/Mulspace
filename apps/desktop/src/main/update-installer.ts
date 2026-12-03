@@ -17,6 +17,8 @@ const DEFAULT_WIN_SIGNER_PATTERNS: readonly RegExp[] = [
   /\bEastAndWeast\b/i,
 ]
 
+export type UnsignedWindowsInstallAction = 'silent' | 'reveal' | 'cancel'
+
 /** Raised when a Windows `.exe` installer passes SHA-512 verification but carries no Authenticode signature. */
 export class WindowsUnsignedInstallerError extends Error {
   readonly code = 'WIN_NOT_SIGNED'
@@ -295,6 +297,8 @@ export async function installDownloadedUpdate(options: {
   requestQuit: () => void
   verifyMacBundle?: (bundlePath: string) => Promise<void>
   verifyWinAuthenticode?: (exePath: string) => Promise<void>
+  confirmUnsignedWindowsInstall?: (filePath: string) => Promise<UnsignedWindowsInstallAction>
+  spawnInstaller?: typeof spawn
 }): Promise<UpdateInstallResult> {
   const resolvedUpdatesDir = resolve(options.updatesDir)
   const resolvedFile = resolve(options.filePath)
@@ -320,6 +324,7 @@ export async function installDownloadedUpdate(options: {
   const lower = resolvedFile.toLowerCase()
   const verifyMac = options.verifyMacBundle ?? verifyMacBundleSignature
   const verifyWin = options.verifyWinAuthenticode ?? verifyWindowsAuthenticode
+  const spawnFn = options.spawnInstaller ?? spawn
 
   if (platform === 'win32') {
     if (lower.endsWith('.exe')) {
@@ -327,17 +332,36 @@ export async function installDownloadedUpdate(options: {
         await verifyWin(resolvedFile)
       } catch (err) {
         if (err instanceof WindowsUnsignedInstallerError) {
-          shell.showItemInFolder(resolvedFile)
-          return {
-            ok: true,
-            mode: 'revealed',
-            message:
-              '安装包已通过 SHA-512 校验，但独立安装包尚未签名；已为你定位文件，请双击手动安装（推荐通过 Microsoft Store 安装以支持自动静默更新）',
+          if (!options.confirmUnsignedWindowsInstall) {
+            shell.showItemInFolder(resolvedFile)
+            return {
+              ok: true,
+              mode: 'revealed',
+              message:
+                '安装包已通过 SHA-512 校验，但独立安装包尚未签名；已为你定位文件，请双击手动安装（推荐通过 Microsoft Store 安装以支持自动静默更新）',
+            }
           }
+          const action = await options.confirmUnsignedWindowsInstall(resolvedFile)
+          if (action === 'cancel') {
+            return {
+              ok: false,
+              mode: 'cancelled',
+              message: '已取消本次更新安装',
+            }
+          }
+          if (action === 'reveal') {
+            shell.showItemInFolder(resolvedFile)
+            return {
+              ok: true,
+              mode: 'revealed',
+              message: '已在文件夹中定位更新包，可随时双击安装',
+            }
+          }
+        } else {
+          throw err
         }
-        throw err
       }
-      const child = spawn(resolvedFile, ['/S', '--updated', '--force-run'], {
+      const child = spawnFn(resolvedFile, ['/S', '--updated', '--force-run'], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,

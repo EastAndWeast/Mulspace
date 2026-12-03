@@ -40,7 +40,7 @@ export function UpdateDialog({
       if (res.message) {
         onToast(res.message)
       }
-      if (res.mode !== 'silent-relaunch') {
+      if (res.mode !== 'silent-relaunch' && res.mode !== 'cancelled') {
         onClose()
       }
     } catch (err) {

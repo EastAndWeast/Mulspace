@@ -38,6 +38,6 @@ export interface UpdateState {
 
 export interface UpdateInstallResult {
   ok: boolean
-  mode: 'silent-relaunch' | 'opened-installer' | 'revealed'
+  mode: 'silent-relaunch' | 'opened-installer' | 'revealed' | 'cancelled'
   message?: string
 }

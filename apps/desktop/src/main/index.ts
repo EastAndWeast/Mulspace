@@ -1150,6 +1150,26 @@ function registerIpcHandlers(deps: {
         isPackaged: app.isPackaged,
         execPath: process.execPath,
         requestQuit: () => app.quit(),
+        confirmUnsignedWindowsInstall: async (filePath) => {
+          const win = windowManager.getPrimaryBaseWindow()
+          const msgOptions = {
+            type: 'question' as const,
+            title: '确认静默升级并重启',
+            message:
+              '新版本安装包已通过 GitHub Release SHA-512 完整性校验，但独立安装包暂未配置 Windows 代码签名。',
+            detail: `安装包：${filePath}\n\n确认后将关闭 Mulspace 并在后台静默覆盖升级，完成后自动重启；桌面与任务栏固定图标保持不变。`,
+            buttons: ['立即静默升级并重启', '在文件夹中查看', '取消'],
+            defaultId: 0,
+            cancelId: 2,
+          }
+          const res =
+            win && !win.isDestroyed()
+              ? await dialog.showMessageBox(win, msgOptions)
+              : await dialog.showMessageBox(msgOptions)
+          if (res.response === 0) return 'silent'
+          if (res.response === 1) return 'reveal'
+          return 'cancel'
+        },
       })
       if (result.mode !== 'silent-relaunch') {
         updateService.restoreDownloadedState()
