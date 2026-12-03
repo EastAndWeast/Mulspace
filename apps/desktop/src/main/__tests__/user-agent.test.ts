@@ -3,6 +3,7 @@ import {
   applyClientHintHeaders,
   buildCleanChromeUserAgent,
   parseAuthPopupOptions,
+  resolveWindowOpenDecision,
 } from '../user-agent.js'
 
 describe('buildCleanChromeUserAgent', () => {
@@ -117,6 +118,133 @@ describe('parseAuthPopupOptions', () => {
       isPopup: false,
       width: 520,
       height: 680,
+    })
+  })
+})
+
+describe('resolveWindowOpenDecision', () => {
+  it('opens Douyin Laike modal/sized popups, async about:blank, blob previews, POST forms, and named targets in managed popups', () => {
+    expect(
+      resolveWindowOpenDecision({
+        url: 'https://life.douyin.com/p/contract-preview',
+        disposition: 'new-window',
+        features: 'width=900,height=700',
+      }),
+    ).toEqual({
+      action: 'popup',
+      url: 'https://life.douyin.com/p/contract-preview',
+      width: 900,
+      height: 700,
+      isOAuth: false,
+    })
+
+    expect(
+      resolveWindowOpenDecision({
+        url: '',
+        disposition: 'foreground-tab',
+        features: '',
+      }),
+    ).toEqual({
+      action: 'popup',
+      url: 'about:blank',
+      width: 960,
+      height: 720,
+      isOAuth: false,
+    })
+
+    expect(
+      resolveWindowOpenDecision({
+        url: 'about:blank',
+        disposition: 'foreground-tab',
+        features: '',
+      }),
+    ).toEqual({
+      action: 'popup',
+      url: 'about:blank',
+      width: 960,
+      height: 720,
+      isOAuth: false,
+    })
+
+    expect(
+      resolveWindowOpenDecision({
+        url: 'blob:https://life.douyin.com/1234',
+        disposition: 'foreground-tab',
+        features: '',
+      }),
+    ).toEqual({
+      action: 'popup',
+      url: 'blob:https://life.douyin.com/1234',
+      width: 1040,
+      height: 760,
+      isOAuth: false,
+    })
+
+    expect(
+      resolveWindowOpenDecision({
+        url: 'https://life.douyin.com/export',
+        disposition: 'foreground-tab',
+        hasPostBody: true,
+      }),
+    ).toEqual({
+      action: 'popup',
+      url: 'https://life.douyin.com/export',
+      width: 1040,
+      height: 760,
+      isOAuth: false,
+    })
+
+    expect(
+      resolveWindowOpenDecision({
+        url: 'https://life.douyin.com/im',
+        disposition: 'foreground-tab',
+        frameName: 'douyin_im',
+      }),
+    ).toEqual({
+      action: 'popup',
+      url: 'https://life.douyin.com/im',
+      width: 960,
+      height: 720,
+      isOAuth: false,
+    })
+  })
+
+  it('opens standard links in tabs and denies dangerous schemes', () => {
+    expect(
+      resolveWindowOpenDecision({
+        url: 'https://life.douyin.com/detail',
+        disposition: 'foreground-tab',
+        features: '',
+        frameName: '_blank',
+      }),
+    ).toEqual({
+      action: 'tab',
+      url: 'https://life.douyin.com/detail',
+      activate: true,
+    })
+
+    expect(
+      resolveWindowOpenDecision({
+        url: 'https://life.douyin.com/detail',
+        disposition: 'background-tab',
+        features: '',
+      }),
+    ).toEqual({
+      action: 'tab',
+      url: 'https://life.douyin.com/detail',
+      activate: false,
+    })
+
+    expect(resolveWindowOpenDecision({ url: 'javascript:alert(1)' })).toEqual({ action: 'deny' })
+    expect(resolveWindowOpenDecision({ url: 'file:///etc/passwd' })).toEqual({ action: 'deny' })
+    expect(resolveWindowOpenDecision({ url: 'data:text/html,<script>1</script>' })).toEqual({
+      action: 'deny',
+    })
+    expect(resolveWindowOpenDecision({ url: 'blob:file:///etc/passwd' })).toEqual({
+      action: 'deny',
+    })
+    expect(resolveWindowOpenDecision({ url: 'blob:null/1234' })).toEqual({
+      action: 'deny',
     })
   })
 })

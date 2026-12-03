@@ -28,6 +28,23 @@ describe('url-security', () => {
     expect(isSafeWebNavigationUrl('view-source:file:///etc/passwd', { allowViewSource: true })).toBe(
       false,
     )
+
+    expect(isSafeWebNavigationUrl('blob:https://life.douyin.com/uuid-123')).toBe(false)
+    expect(
+      isSafeWebNavigationUrl('blob:https://life.douyin.com/uuid-123', { allowBlob: true }),
+    ).toBe(true)
+    expect(
+      isSafeWebNavigationUrl('blob:http://127.0.0.1:8080/uuid-123', { allowBlob: true }),
+    ).toBe(true)
+    expect(
+      isSafeWebNavigationUrl('blob:file:///etc/passwd', { allowBlob: true }),
+    ).toBe(false)
+    expect(
+      isSafeWebNavigationUrl('blob:null/uuid-123', { allowBlob: true }),
+    ).toBe(false)
+    expect(
+      isSafeWebNavigationUrl('blob:javascript:alert(1)', { allowBlob: true }),
+    ).toBe(false)
   })
 
   it('restricts external release downloads to GitHub HTTPS origins', () => {

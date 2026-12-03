@@ -13,7 +13,7 @@ const ALLOWED_EXTERNAL_RELEASE_HOSTS = new Set([
 
 export function isSafeWebNavigationUrl(
   rawUrl: string,
-  options?: { allowAboutBlank?: boolean; allowViewSource?: boolean },
+  options?: { allowAboutBlank?: boolean; allowViewSource?: boolean; allowBlob?: boolean },
 ): boolean {
   const trimmed = rawUrl.trim()
   if (!trimmed) return false
@@ -34,7 +34,20 @@ export function isSafeWebNavigationUrl(
 
   if (options?.allowViewSource && proto === 'view-source:') {
     const inner = trimmed.slice('view-source:'.length)
-    return isSafeWebNavigationUrl(inner, { allowAboutBlank: false, allowViewSource: false })
+    return isSafeWebNavigationUrl(inner, {
+      allowAboutBlank: false,
+      allowViewSource: false,
+      allowBlob: false,
+    })
+  }
+
+  if (options?.allowBlob && proto === 'blob:') {
+    const inner = trimmed.slice('blob:'.length)
+    return isSafeWebNavigationUrl(inner, {
+      allowAboutBlank: false,
+      allowViewSource: false,
+      allowBlob: false,
+    })
   }
 
   return false

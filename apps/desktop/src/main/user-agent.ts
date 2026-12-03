@@ -1,3 +1,5 @@
+import { isSafeWebNavigationUrl } from './url-security.js'
+
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -147,5 +149,76 @@ export function parseAuthPopupOptions(
     isPopup: true,
     width: clampDimension(widthMatch?.[1], 520, 420, 960),
     height: clampDimension(heightMatch?.[1], 680, 520, 860),
+  }
+}
+
+export interface WindowOpenRequestLike {
+  url: string
+  disposition?: string
+  features?: string
+  frameName?: string
+  hasPostBody?: boolean
+}
+
+export type WindowOpenDecision =
+  | { action: 'deny' }
+  | { action: 'tab'; url: string; activate: boolean }
+  | { action: 'popup'; url: string; width: number; height: number; isOAuth: boolean }
+
+/**
+ * Classifies `window.open` / `target="_blank"` requests into:
+ * - `deny` for unsafe schemes (`javascript:`, `file:`, `data:`, non-HTTP `blob:`),
+ * - `popup` (hosted in a managed popup window with an unspoofable origin bar) when `window.opener`,
+ *   popup sizing/features, `about:blank` / empty URL, `blob:` previews, POST forms, named frames,
+ *   or OAuth flows need a real child WebContents,
+ * - `tab` for ordinary new-tab links.
+ */
+export function resolveWindowOpenDecision(details: WindowOpenRequestLike): WindowOpenDecision {
+  const rawUrl = (details.url ?? '').trim()
+  const effectiveUrl = rawUrl === '' ? 'about:blank' : rawUrl
+
+  if (!isSafeWebNavigationUrl(effectiveUrl, { allowAboutBlank: true, allowBlob: true })) {
+    return { action: 'deny' }
+  }
+
+  const isOAuth = isStrictOAuthPopupUrl(effectiveUrl)
+  const isAboutBlank = effectiveUrl.toLowerCase() === 'about:blank'
+  const isBlob = effectiveUrl.toLowerCase().startsWith('blob:')
+  const hasPostBody = Boolean(details.hasPostBody)
+  const disposition = details.disposition ?? 'foreground-tab'
+  const features = details.features ?? ''
+
+  const widthMatch = features.match(/\bwidth\s*=\s*(\d+)/i)
+  const heightMatch = features.match(/\bheight\s*=\s*(\d+)/i)
+  const explicitPopup = /\bpopup\s*(?:=\s*(?:yes|1|true)\b|(?=,|$))/i.test(features)
+  const hasPopupFeatures = Boolean(widthMatch || heightMatch || explicitPopup)
+
+  const trimmedFrame = (details.frameName ?? '').trim()
+  const isNamedTarget = Boolean(trimmedFrame) && !/^_(?:blank|self|parent|top)$/i.test(trimmedFrame)
+
+  if (
+    isOAuth ||
+    disposition === 'new-window' ||
+    hasPopupFeatures ||
+    isAboutBlank ||
+    isBlob ||
+    hasPostBody ||
+    isNamedTarget
+  ) {
+    const defaultWidth = isOAuth ? 520 : isBlob || hasPostBody ? 1040 : 960
+    const defaultHeight = isOAuth ? 680 : isBlob || hasPostBody ? 760 : 720
+    return {
+      action: 'popup',
+      url: effectiveUrl,
+      width: clampDimension(widthMatch?.[1], defaultWidth, 360, 1280),
+      height: clampDimension(heightMatch?.[1], defaultHeight, 400, 900),
+      isOAuth,
+    }
+  }
+
+  return {
+    action: 'tab',
+    url: effectiveUrl,
+    activate: disposition !== 'background-tab',
   }
 }

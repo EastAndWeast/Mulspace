@@ -84,8 +84,8 @@ import {
 import { SessionCookieStore } from './session-cookie-store.js'
 import {
   applyClientHintHeaders,
-  parseAuthPopupOptions,
   precomputeClientHints,
+  resolveWindowOpenDecision,
   type PrecomputedClientHints,
 } from './user-agent.js'
 import {
@@ -139,6 +139,8 @@ export class BrowserWindowManager
 {
   private readonly windows = new Map<WindowId, ManagedWindow>()
   private readonly chromeWebContentsToWindowId = new Map<number, WindowId>()
+  private readonly managedPopupWindows = new Set<BaseWindow>()
+  private static readonly MAX_MANAGED_POPUP_WINDOWS = 8
   private readonly tabViews = new Map<TabId, WebContentsView>()
   private readonly webContentsIdToTabId = new Map<number, TabId>()
   private readonly deferredNewTabSpecs = new Map<TabId, { tab: Tab; workspace: Workspace }>()
@@ -3027,14 +3029,44 @@ export class BrowserWindowManager
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;')
 
-    let originText = currentUrl
-    let isHttps = false
-    try {
-      const parsed = new URL(currentUrl)
-      isHttps = parsed.protocol === 'https:'
-      originText = parsed.origin && parsed.origin !== 'null' ? parsed.origin : currentUrl
-    } catch {
-      originText = currentUrl
+    const trimmedUrl = (currentUrl || '').trim()
+    let originText = trimmedUrl || 'about:blank'
+    let lockSymbol = '⚠️'
+    let lockColor = '#b91c1c'
+    let lockTitle = '非 HTTPS 连接'
+
+    if (!trimmedUrl || trimmedUrl.toLowerCase() === 'about:blank') {
+      originText = 'about:blank'
+      lockSymbol = '🌐'
+      lockColor = '#475569'
+      lockTitle = '空白页'
+    } else if (trimmedUrl.toLowerCase().startsWith('blob:')) {
+      const inner = trimmedUrl.slice('blob:'.length)
+      try {
+        const innerParsed = new URL(inner)
+        const innerHttps = innerParsed.protocol === 'https:'
+        const innerOrigin =
+          innerParsed.origin && innerParsed.origin !== 'null' ? innerParsed.origin : inner
+        originText = `blob · ${innerOrigin}`
+        lockSymbol = innerHttps ? '🔒' : '⚠️'
+        lockColor = innerHttps ? '#15803d' : '#b91c1c'
+        lockTitle = innerHttps ? 'HTTPS 安全预览' : 'HTTP 预览'
+      } catch {
+        originText = 'blob'
+      }
+    } else {
+      try {
+        const parsed = new URL(trimmedUrl)
+        const isHttps = parsed.protocol === 'https:'
+        originText = parsed.origin && parsed.origin !== 'null' ? parsed.origin : trimmedUrl
+        if (isHttps) {
+          lockSymbol = '🔒'
+          lockColor = '#15803d'
+          lockTitle = 'HTTPS 安全连接'
+        }
+      } catch {
+        originText = trimmedUrl
+      }
     }
 
     const html = `<!doctype html>
@@ -3054,7 +3086,7 @@ export class BrowserWindowManager
       padding: 2px 8px; border-radius: 999px; background: #e2e8f0; color: #1e293b;
       font-weight: 600; flex-shrink: 0; max-width: 140px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
     }
-    .lock { color: ${isHttps ? '#15803d' : '#b91c1c'}; flex-shrink: 0; font-size: 12px; }
+    .lock { color: ${lockColor}; flex-shrink: 0; font-size: 12px; }
     .origin {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
       overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #334155;
@@ -3063,32 +3095,89 @@ export class BrowserWindowManager
 </head>
 <body>
   <span class="ws">${escapeText(workspaceName)}</span>
-  <span class="lock" title="${isHttps ? 'HTTPS 安全连接' : '非 HTTPS 连接'}">${isHttps ? '🔒' : '⚠️'}</span>
+  <span class="lock" title="${lockTitle}">${lockSymbol}</span>
   <span class="origin">${escapeText(originText)}</span>
 </body>
 </html>`
     return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`
   }
 
-  private createManagedOAuthPopupWindow(
+  private handleWebContentsWindowOpen(
+    workspaceId: WorkspaceId,
+    sourceTabId: TabId,
+    details: Electron.HandlerDetails,
+  ): Electron.WindowOpenHandlerResponse {
+    const decision = resolveWindowOpenDecision({
+      url: details.url,
+      disposition: details.disposition,
+      features: details.features,
+      frameName: details.frameName,
+      hasPostBody: Boolean(details.postBody),
+    })
+    if (decision.action === 'deny') {
+      return { action: 'deny' }
+    }
+
+    if (
+      decision.action === 'popup' &&
+      this.managedPopupWindows.size < BrowserWindowManager.MAX_MANAGED_POPUP_WINDOWS
+    ) {
+      const ses = this.getWorkspaceSession(workspaceId)
+      return {
+        action: 'allow',
+        overrideBrowserWindowOptions: {
+          width: decision.width,
+          height: decision.height,
+          autoHideMenuBar: true,
+          webPreferences: {
+            session: ses,
+            contextIsolation: true,
+            nodeIntegration: false,
+            sandbox: true,
+          },
+        },
+        createWindow: (options) =>
+          this.createManagedPopupWindow(workspaceId, sourceTabId, decision.url, decision, options),
+      }
+    }
+
+    if (/^https?:\/\//i.test(decision.url)) {
+      const targetWinId =
+        [...this.windows.values()].find((w) => w.attachedTabId === sourceTabId)?.id ??
+        this.windows.keys().next().value
+      void this.tabLifecycle.createTab(
+        {
+          workspaceId,
+          url: decision.url,
+          activate: decision.action === 'tab' ? decision.activate : true,
+        },
+        targetWinId,
+      )
+    }
+    return { action: 'deny' }
+  }
+
+  private createManagedPopupWindow(
     workspaceId: WorkspaceId,
     sourceTabId: TabId,
     initialUrl: string,
-    size: { width: number; height: number },
+    size: { width: number; height: number; isOAuth: boolean },
     options: Electron.BrowserWindowConstructorOptions,
   ): WebContents {
     const ws = this.workspaceService.get(workspaceId)
     const workspaceName = ws?.name ?? workspaceId
     const ORIGIN_BAR_HEIGHT = 36
+    const defaultTitlePrefix = size.isOAuth ? '安全登录' : '弹出窗口'
 
     const popupWin = new BaseWindow({
       width: size.width,
       height: size.height,
       minWidth: 360,
-      minHeight: 420,
+      minHeight: 400,
       autoHideMenuBar: true,
-      title: `安全登录 · ${workspaceName}`,
+      title: `${defaultTitlePrefix} · ${workspaceName}`,
     })
+    this.managedPopupWindows.add(popupWin)
 
     const originBarView = new WebContentsView({
       webPreferences: {
@@ -3100,13 +3189,13 @@ export class BrowserWindowManager
     })
     originBarView.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
 
-    const oauthView = new WebContentsView({
+    const popupView = new WebContentsView({
       webContents: (options as unknown as { webContents?: WebContents }).webContents,
       webPreferences: options.webPreferences,
     } as Electron.WebContentsViewConstructorOptions)
 
     popupWin.contentView.addChildView(originBarView)
-    popupWin.contentView.addChildView(oauthView)
+    popupWin.contentView.addChildView(popupView)
 
     const syncBounds = (): void => {
       if (popupWin.isDestroyed()) return
@@ -3114,7 +3203,7 @@ export class BrowserWindowManager
       const width = Math.max(200, w ?? size.width)
       const height = Math.max(200, h ?? size.height)
       originBarView.setBounds({ x: 0, y: 0, width, height: ORIGIN_BAR_HEIGHT })
-      oauthView.setBounds({
+      popupView.setBounds({
         x: 0,
         y: ORIGIN_BAR_HEIGHT,
         width,
@@ -3126,14 +3215,24 @@ export class BrowserWindowManager
 
     const updateOriginBar = (urlToShow: string): void => {
       if (popupWin.isDestroyed() || originBarView.webContents.isDestroyed()) return
+      if (urlToShow.startsWith('data:text/html')) return
       void originBarView.webContents
         .loadURL(this.buildManagedOriginBarDataUrl(workspaceName, urlToShow))
         .catch(() => undefined)
     }
     updateOriginBar(initialUrl)
 
-    const childWc = oauthView.webContents
+    const childWc = popupView.webContents
     const effectiveUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
+    const loadDeferredPopupHtml = (html: string): void => {
+      setImmediate(() => {
+        if (!childWc || childWc.isDestroyed()) return
+        void childWc
+          .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
+          .catch(() => undefined)
+      })
+    }
+
     if (childWc && !childWc.isDestroyed()) {
       try {
         childWc.setUserAgent(effectiveUa)
@@ -3144,34 +3243,84 @@ export class BrowserWindowManager
         // Ignore transient WebContents setup error
       }
       childWc.on('will-navigate', (event, navUrl) => {
-        if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true })) {
+        if (navUrl.startsWith('data:text/html')) return
+        if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true, allowBlob: true })) {
           event.preventDefault()
           return
+        }
+        if (/^https?:\/\//i.test(navUrl)) {
+          const blockReason = this.getWorkspaceProxyBlockReason(workspaceId)
+          if (blockReason) {
+            event.preventDefault()
+            const html = buildLoadErrorHtml({
+              url: navUrl,
+              errorCode: -20,
+              errorDescription: 'ERR_PROXY_FAIL_CLOSED',
+              workspaceName,
+              proxyMode: ws?.proxy.mode ?? 'managed-node',
+              proxyBlockedReason: blockReason,
+            })
+            loadDeferredPopupHtml(html)
+            return
+          }
         }
         updateOriginBar(navUrl)
       })
       childWc.on('did-navigate', (_e, navUrl) => updateOriginBar(navUrl))
       childWc.on('did-navigate-in-page', (_e, navUrl) => updateOriginBar(navUrl))
       childWc.on('did-redirect-navigation', (_e, navUrl) => updateOriginBar(navUrl))
+      childWc.on('page-title-updated', (_e, title) => {
+        if (popupWin.isDestroyed() || childWc.isDestroyed()) return
+        if (childWc.getURL().startsWith('data:text/html')) return
+        const safeTitle = sanitizeTabTitle(title)
+        if (safeTitle) {
+          popupWin.setTitle(`${safeTitle} · ${workspaceName}`)
+        }
+      })
+      childWc.on('select-bluetooth-device', (event, _devices, callback) => {
+        event.preventDefault()
+        callback('')
+      })
+      childWc.on('did-fail-load', (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+        if (childWc.isDestroyed() || !isMainFrame) return
+        if (errorCode === -3 || !validatedURL || validatedURL.startsWith('data:')) return
+        const html = buildLoadErrorHtml({
+          url: validatedURL,
+          errorCode,
+          errorDescription,
+          workspaceName,
+          proxyMode: ws?.proxy.mode ?? 'system',
+        })
+        loadDeferredPopupHtml(html)
+      })
+      childWc.on('render-process-gone', (_e, details) => {
+        if (details.reason === 'clean-exit' || childWc.isDestroyed()) return
+        const url = childWc.getURL()
+        this.onCrashLog?.('popup-render-process-gone', {
+          workspaceId,
+          sourceTabId,
+          url,
+          reason: details.reason,
+          exitCode: details.exitCode,
+        })
+        const html = buildTabCrashedHtml({
+          url: url && !url.startsWith('data:') ? url : 'about:blank',
+          reason: details.reason,
+          exitCode: details.exitCode,
+          workspaceName,
+        })
+        loadDeferredPopupHtml(html)
+      })
       childWc.on('destroyed', () => {
         if (!popupWin.isDestroyed()) popupWin.close()
       })
-      childWc.setWindowOpenHandler(({ url: nestedUrl }) => {
-        if (!isSafeWebNavigationUrl(nestedUrl, { allowAboutBlank: true })) {
-          return { action: 'deny' }
-        }
-        const targetWinId =
-          [...this.windows.values()].find((w) => w.attachedTabId === sourceTabId)?.id ??
-          this.windows.keys().next().value
-        void this.tabLifecycle.createTab(
-          { workspaceId, url: nestedUrl, activate: true },
-          targetWinId,
-        )
-        return { action: 'deny' }
-      })
+      childWc.setWindowOpenHandler((nestedDetails) =>
+        this.handleWebContentsWindowOpen(workspaceId, sourceTabId, nestedDetails),
+      )
     }
 
     popupWin.on('closed', () => {
+      this.managedPopupWindows.delete(popupWin)
       if (!originBarView.webContents.isDestroyed()) {
         originBarView.webContents.close({ waitForBeforeUnload: false })
       }
@@ -3186,37 +3335,9 @@ export class BrowserWindowManager
   private wireWebContentsEvents(tabId: TabId, workspaceId: WorkspaceId, view: WebContentsView): void {
     const wc = view.webContents
 
-    wc.setWindowOpenHandler(({ url, disposition, features }) => {
-      if (!isSafeWebNavigationUrl(url, { allowAboutBlank: true })) {
-        return { action: 'deny' }
-      }
-      const popup = parseAuthPopupOptions(url, disposition, features)
-      if (popup.isPopup) {
-        const ses = this.getWorkspaceSession(workspaceId)
-        return {
-          action: 'allow',
-          overrideBrowserWindowOptions: {
-            width: popup.width,
-            height: popup.height,
-            autoHideMenuBar: true,
-            webPreferences: {
-              session: ses,
-              contextIsolation: true,
-              nodeIntegration: false,
-              sandbox: true,
-            },
-          },
-          createWindow: (options) =>
-            this.createManagedOAuthPopupWindow(workspaceId, tabId, url, popup, options),
-        }
-      }
-
-      const targetWinId =
-        [...this.windows.values()].find((w) => w.attachedTabId === tabId)?.id ??
-        this.windows.keys().next().value
-      void this.tabLifecycle.createTab({ workspaceId, url, activate: true }, targetWinId)
-      return { action: 'deny' }
-    })
+    wc.setWindowOpenHandler((details) =>
+      this.handleWebContentsWindowOpen(workspaceId, tabId, details),
+    )
 
     const syncNav = (): void => {
       if (wc.isDestroyed()) return
@@ -3353,7 +3474,7 @@ export class BrowserWindowManager
         return
       }
       if (navUrl.startsWith('data:text/html')) return
-      if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true, allowViewSource: true })) {
+      if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true, allowViewSource: true, allowBlob: true })) {
         event.preventDefault()
         return
       }
