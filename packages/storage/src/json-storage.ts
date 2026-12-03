@@ -51,6 +51,8 @@ function normalizePersistedTab(tab: Tab): Tab {
   }
 }
 
+export const CURRENT_SEARCH_ENGINE_DEFAULT_VERSION = 2
+
 export function createDefaultAppSettings(): AppSettings {
   return {
     themeId: 'material-you',
@@ -62,6 +64,7 @@ export function createDefaultAppSettings(): AppSettings {
     autoCheckUpdates: true,
     autoDownloadUpdates: true,
     defaultSearchEngine: 'baidu',
+    searchEngineDefaultVersion: CURRENT_SEARCH_ENGINE_DEFAULT_VERSION,
     mcpHost: {
       enabled: false,
       port: 0,
@@ -362,37 +365,64 @@ export class JsonStorageRepository implements IStorageRepository {
     return normalized
   }
 
-  private parseStateJson(raw: string): PersistedBrowserState | null {
+  private parseStateWithMigration(raw: string): { state: PersistedBrowserState; migrated: boolean } | null {
     const parsed = JSON.parse(raw) as Partial<PersistedBrowserState>
     if (!parsed || parsed.schemaVersion !== 1 || !Array.isArray(parsed.workspaces) || parsed.workspaces.length === 0) {
       return null
     }
     const defaults = createDefaultAppSettings()
-    return this.decryptSecretsFromDisk({
+    const rawSettings = parsed.settings
+    const isLegacySearchDefault =
+      typeof rawSettings?.searchEngineDefaultVersion !== 'number' ||
+      rawSettings.searchEngineDefaultVersion < CURRENT_SEARCH_ENGINE_DEFAULT_VERSION
+
+    const mergedSettings: AppSettings = {
+      ...defaults,
+      ...(rawSettings ?? {}),
+      searchEngineDefaultVersion: CURRENT_SEARCH_ENGINE_DEFAULT_VERSION,
+      mcpHost: {
+        ...defaults.mcpHost,
+        ...(rawSettings?.mcpHost ?? {}),
+      },
+      llmProviders:
+        Array.isArray(rawSettings?.llmProviders) && rawSettings.llmProviders.length > 0
+          ? rawSettings.llmProviders
+          : defaults.llmProviders,
+    }
+
+    let mergedMultab = parsed.multab
+    if (isLegacySearchDefault) {
+      if (mergedSettings.defaultSearchEngine === 'bing') {
+        mergedSettings.defaultSearchEngine = 'baidu'
+      }
+      if (mergedMultab && mergedMultab.searchEngine === 'bing') {
+        mergedMultab = {
+          ...mergedMultab,
+          searchEngine: 'baidu',
+        }
+      }
+    }
+
+    const state = this.decryptSecretsFromDisk({
       schemaVersion: 1,
       workspaces: parsed.workspaces,
       tabsByWorkspace: this.normalizeLoadedTabsByWorkspace(parsed.tabsByWorkspace),
       lastActiveWorkspaceId: parsed.lastActiveWorkspaceId ?? parsed.workspaces[0]!.id,
-      settings: {
-        ...defaults,
-        ...(parsed.settings ?? {}),
-        mcpHost: {
-          ...defaults.mcpHost,
-          ...(parsed.settings?.mcpHost ?? {}),
-        },
-        llmProviders:
-          Array.isArray(parsed.settings?.llmProviders) && parsed.settings.llmProviders.length > 0
-            ? parsed.settings.llmProviders
-            : defaults.llmProviders,
-      },
+      settings: mergedSettings,
       proxySubscriptions: parsed.proxySubscriptions ?? [],
       proxyNodes: parsed.proxyNodes ?? [],
       skills: parsed.skills ?? [],
       mcpServers: parsed.mcpServers ?? [],
       extensions: parsed.extensions ?? [],
       customThemes: parsed.customThemes ?? [],
-      multab: parsed.multab,
+      multab: mergedMultab,
     })
+
+    return { state, migrated: isLegacySearchDefault }
+  }
+
+  private parseStateJson(raw: string): PersistedBrowserState | null {
+    return this.parseStateWithMigration(raw)?.state ?? null
   }
 
   private async preserveCorruptStateFile(): Promise<void> {
@@ -458,10 +488,13 @@ export class JsonStorageRepository implements IStorageRepository {
     try {
       const raw = await readFile(this.filePath, 'utf8')
       fileExists = true
-      const loaded = this.parseStateJson(raw)
+      const loaded = this.parseStateWithMigration(raw)
       if (loaded) {
-        this.state = loaded
+        this.state = loaded.state
         this.diskFileHealthy = true
+        if (loaded.migrated) {
+          await this.flush(this.state)
+        }
         return structuredClone(this.state)
       }
     } catch (err) {

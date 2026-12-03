@@ -21,6 +21,7 @@ export interface AppSettings {
   autoCheckUpdates: boolean
   autoDownloadUpdates: boolean
   defaultSearchEngine: SearchEngineId
+  searchEngineDefaultVersion?: number
   captureSaveDir?: string
   translateTargetLang?: string
   translateMode?: TranslatePageMode

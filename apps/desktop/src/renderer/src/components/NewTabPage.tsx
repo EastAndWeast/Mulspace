@@ -443,7 +443,7 @@ export const NewTabPage = memo(function NewTabPage({
   onShuffleWallpaper,
 }: NewTabPageProps) {
   const [query, setQuery] = useState('')
-  const [searchMode, setSearchMode] = useState<'bookmarks' | 'web'>('bookmarks')
+  const [searchMode, setSearchMode] = useState<'bookmarks' | 'web'>('web')
   const [searchFocused, setSearchFocused] = useState(false)
   const [engineMenuOpen, setEngineMenuOpen] = useState(false)
   const [activeMatchIdx, setActiveMatchIdx] = useState(-1)
@@ -1234,6 +1234,13 @@ export const NewTabPage = memo(function NewTabPage({
                 <div className="wb-multab__search-switch" role="group" aria-label="搜索范围">
                   <button
                     type="button"
+                    className={searchMode === 'web' ? 'is-active' : ''}
+                    onClick={() => setSearchMode('web')}
+                  >
+                    搜网页
+                  </button>
+                  <button
+                    type="button"
                     className={searchMode === 'bookmarks' ? 'is-active' : ''}
                     onClick={() => {
                       setSearchMode('bookmarks')
@@ -1241,13 +1248,6 @@ export const NewTabPage = memo(function NewTabPage({
                     }}
                   >
                     {selectedCategoryId === 'home' ? '搜书签' : '搜当前组'}
-                  </button>
-                  <button
-                    type="button"
-                    className={searchMode === 'web' ? 'is-active' : ''}
-                    onClick={() => setSearchMode('web')}
-                  >
-                    搜网页
                   </button>
                 </div>
 

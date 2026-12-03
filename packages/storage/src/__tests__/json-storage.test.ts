@@ -245,4 +245,70 @@ describe('JsonStorageRepository', () => {
     expect(recovered.tabsByWorkspace['ws_kept']?.[0]?.title.length).toBeLessThanOrEqual(512)
     expect(recovered.tabsByWorkspace['ws_kept']?.[0]?.faviconUrl).toBeUndefined()
   })
+
+  it('migrates legacy default bing search engine to baidu once while preserving post-migration choices and non-bing engines', async () => {
+    const legacyDir = await createTempDir()
+    const seedRepo = new JsonStorageRepository(legacyDir)
+    const seeded = await seedRepo.loadState()
+    const legacyPayload = {
+      ...seeded,
+      settings: {
+        ...seeded.settings,
+        defaultSearchEngine: 'bing',
+      },
+      multab: {
+        schemaVersion: 1,
+        searchEngine: 'bing',
+        categories: [],
+        items: [],
+      },
+    }
+    delete legacyPayload.settings.searchEngineDefaultVersion
+    await writeFile(join(legacyDir, 'browser-state.json'), JSON.stringify(legacyPayload), 'utf8')
+
+    const migratedRepo = new JsonStorageRepository(legacyDir)
+    const migrated = await migratedRepo.loadState()
+    expect(migrated.settings.defaultSearchEngine).toBe('baidu')
+    expect(migrated.multab?.searchEngine).toBe('baidu')
+    expect(migrated.settings.searchEngineDefaultVersion).toBe(2)
+
+    // Subsequent explicit user selection of 'bing' must be preserved across restarts
+    await migratedRepo.saveSettings({
+      ...migrated.settings,
+      defaultSearchEngine: 'bing',
+    })
+    await migratedRepo.saveMultab({
+      schemaVersion: 1,
+      searchEngine: 'bing',
+      categories: [],
+      items: [],
+    })
+    await migratedRepo.flushNow()
+
+    const reloaded = await new JsonStorageRepository(legacyDir).loadState()
+    expect(reloaded.settings.defaultSearchEngine).toBe('bing')
+    expect(reloaded.multab?.searchEngine).toBe('bing')
+
+    // Legacy non-bing engine choices (e.g., 'google') remain intact
+    const googleDir = await createTempDir()
+    const googleLegacyPayload = {
+      ...seeded,
+      settings: {
+        ...seeded.settings,
+        defaultSearchEngine: 'google',
+      },
+      multab: {
+        schemaVersion: 1,
+        searchEngine: 'google',
+        categories: [],
+        items: [],
+      },
+    }
+    delete googleLegacyPayload.settings.searchEngineDefaultVersion
+    await writeFile(join(googleDir, 'browser-state.json'), JSON.stringify(googleLegacyPayload), 'utf8')
+
+    const googleLoaded = await new JsonStorageRepository(googleDir).loadState()
+    expect(googleLoaded.settings.defaultSearchEngine).toBe('google')
+    expect(googleLoaded.multab?.searchEngine).toBe('google')
+  })
 })
