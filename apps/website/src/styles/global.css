@@ -480,6 +480,139 @@ button {
   min-height: 22px;
 }
 
+.hero-highlights {
+  list-style: none;
+  margin: 22px 0 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.hero-highlights__item {
+  padding: 6px 14px;
+  border-radius: 999px;
+  background-color: rgba(255, 255, 255, 0.7);
+  border: 1px solid var(--hairline);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+/* =========================
+   Features Section
+   ========================= */
+
+.features-section {
+  padding-top: clamp(56px, 7vw, 96px);
+  padding-bottom: clamp(24px, 4vw, 48px);
+}
+
+.features-head {
+  margin-bottom: clamp(28px, 4vw, 48px);
+}
+
+.features-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 14px;
+  font-size: 15px;
+  font-weight: 500;
+  color: var(--ink-secondary);
+}
+
+.features-heading {
+  font-size: clamp(32px, 4.6vw, 56px);
+}
+
+.features-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  border-top: 1px solid var(--hairline);
+}
+
+.feature-row {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr) minmax(0, 1.1fr);
+  gap: clamp(16px, 3vw, 40px);
+  padding: clamp(24px, 3vw, 36px) 0;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.feature-row__index {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--accent-blue);
+  letter-spacing: 0.02em;
+  padding-top: 4px;
+}
+
+.feature-row__icon {
+  color: var(--accent-blue);
+  margin-bottom: 12px;
+}
+
+.feature-row__title {
+  margin: 0;
+  font-size: clamp(20px, 2.2vw, 26px);
+  font-weight: 800;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  color: var(--ink-primary);
+}
+
+.feature-row__lead {
+  margin: 8px 0 0;
+  font-size: 15px;
+  color: var(--ink-muted);
+}
+
+.feature-row__desc {
+  margin: 0;
+  font-size: 15.5px;
+  line-height: 1.75;
+  color: var(--ink-secondary);
+}
+
+.feature-row__points {
+  list-style: none;
+  margin: 14px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--ink-primary);
+}
+
+.feature-row__points li {
+  position: relative;
+  padding-left: 16px;
+}
+
+.feature-row__points li::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 0.7em;
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background-color: var(--accent-blue);
+}
+
+@media (max-width: 860px) {
+  .feature-row {
+    grid-template-columns: 40px minmax(0, 1fr);
+  }
+
+  .feature-row__body {
+    grid-column: 2;
+  }
+}
+
 /* =========================
    Scenarios Section
    ========================= */

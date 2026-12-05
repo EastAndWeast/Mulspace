@@ -51,7 +51,7 @@ export function ScenariosSection() {
                 className="scenarios-footnote__icon"
                 aria-hidden="true"
               />
-              <span>独立 Cookie 与存储，让不同工作账号各自保留登录状态。</span>
+              <span>每个空间各自保存登录状态，不同工作账号互不影响。</span>
             </div>
           </div>
         </div>

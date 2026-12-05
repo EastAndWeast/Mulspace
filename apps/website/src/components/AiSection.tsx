@@ -25,7 +25,7 @@ export function AiSection() {
               跟上你的工作节奏。
             </h2>
             <p className="ai-subtitle">
-              连接模型、Skills 与 MCP，在工作区中调用常用工具。
+              连接 AI 模型，在每个空间里直接使用常用工具。
             </p>
           </div>
 

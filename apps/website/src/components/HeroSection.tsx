@@ -2,7 +2,7 @@ import { Fragment, useState } from 'react'
 import { Folder, Layers, Sparkles } from 'lucide-react'
 import productDark from '../assets/product-dark.png'
 import productLight from '../assets/product-light.png'
-import { LINKS, SCENARIOS, type ScenarioId } from '../data/content'
+import { HERO_HIGHLIGHTS, LINKS, SCENARIOS, type ScenarioId } from '../data/content'
 import type { PlatformDownloadLink, PrimaryDownloadState } from '../hooks/useReleaseDownload'
 import type { VisitorOs } from '../lib/downloads'
 import { DownloadButtons } from './DownloadButtons'
@@ -52,6 +52,14 @@ export function HeroSection({
           <p className="hero-subtitle">
             在独立工作区之间自由切换，把工具、账号与灵感放回各自的位置。
           </p>
+
+          <ul className="hero-highlights" aria-label="核心亮点">
+            {HERO_HIGHLIGHTS.map((item) => (
+              <li key={item} className="hero-highlights__item">
+                {item}
+              </li>
+            ))}
+          </ul>
 
           <div className="hero-actions">
             <DownloadButtons

@@ -1,5 +1,6 @@
 import { Navbar } from './components/Navbar'
 import { HeroSection } from './components/HeroSection'
+import { FeaturesSection } from './components/FeaturesSection'
 import { ScenariosSection } from './components/ScenariosSection'
 import { AiSection } from './components/AiSection'
 import { FooterSection } from './components/FooterSection'
@@ -20,6 +21,7 @@ export function App() {
           winDownload={winDownload}
           platformLinks={platformLinks}
         />
+        <FeaturesSection />
         <ScenariosSection />
         <AiSection />
       </main>
