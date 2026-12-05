@@ -9,6 +9,7 @@ import type {
   McpHostConfig,
   McpServerConfig,
   MultabPrefsPatch,
+  MultabRolePackId,
   OmniboxPopupAction,
   OmniboxPopupUpdateInput,
   RunBatchJobInput,
@@ -32,6 +33,7 @@ const VALID_PROXY_MODES = new Set(['direct', 'system', 'custom', 'managed-node']
 const VALID_WEBRTC_POLICIES = new Set(['default', 'disable_non_proxied_udp'])
 const VALID_TRANSLATE_MODES = new Set<TranslatePageMode>(['replace', 'bilingual'])
 const VALID_WALLPAPER_ROTATES = new Set(['off', 'newtab', 'hourly', 'daily'])
+const VALID_ROLE_PACK_IDS = new Set<MultabRolePackId>(['general', 'trade', 'hotel', 'qa', 'product'])
 const VALID_AGENT_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const AGENT_IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,[A-Za-z0-9+/=]+$/
 const MAX_AGENT_ATTACHMENTS = 6
@@ -554,8 +556,30 @@ export function validateMultabPrefsPatch(raw: unknown): MultabPrefsPatch {
   if ('notes' in obj && obj.notes !== undefined) {
     out.notes = assertString(obj.notes, 'multab.notes', { allowEmpty: true, maxLen: 100_000 })
   }
+  if ('roleOnboardingDismissed' in obj && obj.roleOnboardingDismissed !== undefined) {
+    out.roleOnboardingDismissed = assertBoolean(
+      obj.roleOnboardingDismissed,
+      'multab.roleOnboardingDismissed',
+    )
+  }
   if ('syncRelayUrl' in obj && obj.syncRelayUrl !== undefined) {
     out.syncRelayUrl = assertString(obj.syncRelayUrl, 'multab.syncRelayUrl', { allowEmpty: true, maxLen: 1024 })
+  }
+  return out
+}
+
+export function validateMultabRolePackIds(raw: unknown): MultabRolePackId[] {
+  if (!Array.isArray(raw) || raw.length === 0 || raw.length > 10) {
+    throw new IpcValidationError('rolePackIds 无效')
+  }
+  const out: MultabRolePackId[] = []
+  for (const item of raw) {
+    if (typeof item !== 'string' || !VALID_ROLE_PACK_IDS.has(item as MultabRolePackId)) {
+      throw new IpcValidationError(`未知行业场景包：${String(item)}`)
+    }
+    if (!out.includes(item as MultabRolePackId)) {
+      out.push(item as MultabRolePackId)
+    }
   }
   return out
 }

@@ -16,7 +16,11 @@ import {
   validateSnapshot,
 } from '../multab/multab-crypto.js'
 import { normalizeRelayUrl, readBoundedJson } from '../multab/multab-service.js'
-import { createSyncServer } from '../../../../../servers/mulspace-sync/server.mjs'
+import {
+  createSyncServer,
+  getClientSubnetKey,
+  normalizeClientIpKey,
+} from '../../../../../servers/mulspace-sync/server.mjs'
 
 const tempDirs: string[] = []
 const closeCallbacks: Array<() => Promise<void>> = []
@@ -342,5 +346,81 @@ describe('Stage 2 Node sync relay server hardening', () => {
     await new Promise((r) => setTimeout(r, 220))
     const filesLeft = await readdir(join(dir, 'vaults'))
     expect(filesLeft.filter((name) => name.endsWith('.json'))).toEqual([])
+  })
+
+  it('aggregates IPv6 /64 prefixes, throttles by pairing slotId, and enforces subnet/global caps', async () => {
+    expect(normalizeClientIpKey('2001:db8:85a3:1:aa::1')).toBe('2001:0db8:85a3:0001::/64')
+    expect(normalizeClientIpKey('2001:db8:85a3:1:ffff:1234::9')).toBe('2001:0db8:85a3:0001::/64')
+    expect(normalizeClientIpKey('::ffff:198.51.100.7')).toBe('198.51.100.7')
+    expect(getClientSubnetKey('198.51.100.7')).toBe('198.51.100.0/24')
+
+    const dir = await mkdtemp(join(tmpdir(), 'wb-sync-quotas-'))
+    tempDirs.push(dir)
+    const server = createSyncServer({
+      dataDir: dir,
+      trustProxy: true,
+      maxActiveSlots: 20,
+      maxActiveSlotsPerSubnet: 3,
+      pushRateMaxPerSubnet: 10,
+      pullRateMaxPerIp: 20,
+      slotRateMaxPerCode: 3,
+      globalPushRateMax: 12,
+      globalVaultCreateMax: 3,
+    })
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()))
+    closeCallbacks.push(() => new Promise((r) => server.close(() => r())))
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`
+
+    // Rotating hosts inside same /64 share one subnet quota -> capped at 3 slots (4th -> 429),
+    // while another subnet succeeds (200)
+    const v6Statuses: number[] = []
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/v1/sync/push`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Real-IP': `2001:db8:1:2::${i + 10}`,
+        },
+        body: JSON.stringify({ slotId: randomHex(16), envelope: sampleEnvelope() }),
+      })
+      v6Statuses.push(r.status)
+    }
+    expect(v6Statuses).toEqual([200, 200, 200, 429])
+
+    const otherSubnetPush = await fetch(`${base}/v1/sync/push`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Real-IP': '192.0.2.50' },
+      body: JSON.stringify({ slotId: randomHex(16), envelope: sampleEnvelope() }),
+    })
+    expect(otherSubnetPush.status).toBe(200)
+
+    // Per-pairing-code rate limit stops repeated pulls on one slotId across distinct IPs
+    const targetSlot = randomHex(16)
+    const slotPulls: number[] = []
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/v1/sync/pull`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Real-IP': `198.51.${i + 1}.10` },
+        body: JSON.stringify({ slotId: targetSlot }),
+      })
+      slotPulls.push(r.status)
+    }
+    expect(slotPulls).toEqual([404, 404, 404, 429])
+
+    // Global vault creation limit stops distinct-IP/distinct-subnet creation floods
+    const vaultStatuses: number[] = []
+    for (let i = 0; i < 4; i++) {
+      const r = await fetch(`${base}/v1/vault/${randomHex(16)}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer tok_${randomHex(24)}`,
+          'X-Real-IP': `203.0.${i + 1}.1`,
+        },
+        body: JSON.stringify({ expectedRevision: 0, envelope: sampleEnvelope() }),
+      })
+      vaultStatuses.push(r.status)
+    }
+    expect(vaultStatuses).toEqual([200, 200, 200, 429])
   })
 })

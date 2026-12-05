@@ -10,15 +10,23 @@ const MAX_SLOT_BYTES = 512 * 1024
 const MAX_VAULT_BYTES = 1024 * 1024
 const DEFAULT_MAX_ACTIVE_SLOTS = 2_000
 const DEFAULT_MAX_TOTAL_SLOT_BYTES = 32 * 1024 * 1024
+const DEFAULT_MAX_ACTIVE_SLOTS_PER_SUBNET = 60
 const DEFAULT_MAX_TOTAL_VAULTS = 10_000
 const DEFAULT_MAX_TOTAL_VAULT_BYTES = 512 * 1024 * 1024
 const DEFAULT_TTL_SECONDS = 300
 const PULL_RATE_WINDOW_MS = 60_000
 const DEFAULT_PULL_RATE_MAX_PER_IP = 15
+const DEFAULT_PULL_RATE_MAX_PER_SUBNET = 80
 const PUSH_RATE_WINDOW_MS = 60_000
 const DEFAULT_PUSH_RATE_MAX_PER_IP = 10
+const DEFAULT_PUSH_RATE_MAX_PER_SUBNET = 60
+const DEFAULT_GLOBAL_PUSH_RATE_MAX = 600
+const SLOT_RATE_WINDOW_MS = 60_000
+const DEFAULT_SLOT_RATE_MAX_PER_CODE = 15
 const VAULT_CREATE_WINDOW_MS = 60 * 60 * 1000
 const DEFAULT_VAULT_CREATE_MAX_PER_IP = 5
+const DEFAULT_VAULT_CREATE_MAX_PER_SUBNET = 50
+const DEFAULT_GLOBAL_VAULT_CREATE_MAX = 250
 const VAULT_AUTH_FAIL_WINDOW_MS = 60_000
 const DEFAULT_VAULT_AUTH_FAIL_MAX_PER_IP = 15
 const DEFAULT_VAULT_IDLE_TTL_MS = 90 * 24 * 60 * 60 * 1000
@@ -98,17 +106,52 @@ function readJsonBody(req, maxBytes) {
   })
 }
 
+export function normalizeClientIpKey(rawIp) {
+  if (typeof rawIp !== 'string') return 'unknown'
+  const cleaned = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0].toLowerCase()
+  if (!cleaned) return 'unknown'
+  const v4Mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(cleaned)
+  if (v4Mapped) return v4Mapped[1]
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleaned)) return cleaned
+  if (!cleaned.includes(':')) return cleaned
+
+  // Expand IPv6 and normalize to /64 prefix so host rotation within a /64 shares one quota bucket.
+  const halves = cleaned.split('::')
+  if (halves.length > 2) return cleaned
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : []
+  const right = halves[1] ? halves[1].split(':').filter(Boolean) : []
+  const missing = 8 - (left.length + right.length)
+  if (missing < 0) return cleaned
+  const groups = [
+    ...left,
+    ...Array.from({ length: missing }, () => '0'),
+    ...right,
+  ].slice(0, 8)
+  const prefix = groups
+    .slice(0, 4)
+    .map((g) => g.padStart(4, '0'))
+    .join(':')
+  return `${prefix}::/64`
+}
+
+export function getClientSubnetKey(rawIp) {
+  const norm = normalizeClientIpKey(rawIp)
+  const v4 = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/.exec(norm)
+  if (v4) return `${v4[1]}.0/24`
+  return norm
+}
+
 function getClientIp(req, trustProxy) {
   const peerIp = req.socket?.remoteAddress || 'unknown'
   if (!trustProxy || !LOOPBACK_IPS.has(peerIp)) {
-    return peerIp
+    return normalizeClientIpKey(peerIp)
   }
   // Only trust X-Real-IP overwritten by the local Nginx reverse proxy; never trust X-Forwarded-For.
   const realIp = req.headers['x-real-ip']
   if (typeof realIp === 'string' && realIp.trim()) {
-    return realIp.trim()
+    return normalizeClientIpKey(realIp.trim())
   }
-  return peerIp
+  return normalizeClientIpKey(peerIp)
 }
 
 function extractBearerToken(req) {
@@ -164,24 +207,45 @@ export function createSyncServer(options = {}) {
 
   const maxActiveSlots = options.maxActiveSlots ?? DEFAULT_MAX_ACTIVE_SLOTS
   const maxTotalSlotBytes = options.maxTotalSlotBytes ?? DEFAULT_MAX_TOTAL_SLOT_BYTES
+  const maxActiveSlotsPerSubnet =
+    options.maxActiveSlotsPerSubnet ?? DEFAULT_MAX_ACTIVE_SLOTS_PER_SUBNET
   const pullRateMaxPerIp = options.pullRateMaxPerIp ?? DEFAULT_PULL_RATE_MAX_PER_IP
+  const pullRateMaxPerSubnet = options.pullRateMaxPerSubnet ?? DEFAULT_PULL_RATE_MAX_PER_SUBNET
   const pushRateMaxPerIp = options.pushRateMaxPerIp ?? DEFAULT_PUSH_RATE_MAX_PER_IP
+  const pushRateMaxPerSubnet = options.pushRateMaxPerSubnet ?? DEFAULT_PUSH_RATE_MAX_PER_SUBNET
+  const globalPushRateMax = options.globalPushRateMax ?? DEFAULT_GLOBAL_PUSH_RATE_MAX
+  const slotRateMaxPerCode = options.slotRateMaxPerCode ?? DEFAULT_SLOT_RATE_MAX_PER_CODE
   const maxVaultCreatesPerIp = options.maxVaultCreatesPerIp ?? DEFAULT_VAULT_CREATE_MAX_PER_IP
+  const maxVaultCreatesPerSubnet =
+    options.maxVaultCreatesPerSubnet ?? DEFAULT_VAULT_CREATE_MAX_PER_SUBNET
+  const globalVaultCreateMax = options.globalVaultCreateMax ?? DEFAULT_GLOBAL_VAULT_CREATE_MAX
   const maxVaultAuthFailsPerIp = options.maxVaultAuthFailsPerIp ?? DEFAULT_VAULT_AUTH_FAIL_MAX_PER_IP
   const maxTotalVaults = options.maxTotalVaults ?? DEFAULT_MAX_TOTAL_VAULTS
   const maxTotalVaultBytes = options.maxTotalVaultBytes ?? DEFAULT_MAX_TOTAL_VAULT_BYTES
   const vaultIdleTtlMs = options.vaultIdleTtlMs ?? DEFAULT_VAULT_IDLE_TTL_MS
 
-  /** @type {Map<string, { envelope: unknown, byteLength: number, expiresAt: number }>} */
+  /** @type {Map<string, { envelope: unknown, byteLength: number, expiresAt: number, subnetKey: string }>} */
   const slots = new Map()
   let totalSlotBytes = 0
 
   /** @type {Map<string, number[]>} */
   const pullAttemptsByIp = new Map()
   /** @type {Map<string, number[]>} */
+  const pullAttemptsBySubnet = new Map()
+  /** @type {Map<string, number[]>} */
   const pushAttemptsByIp = new Map()
   /** @type {Map<string, number[]>} */
+  const pushAttemptsBySubnet = new Map()
+  /** @type {Map<string, number[]>} */
+  const globalPushAttempts = new Map()
+  /** @type {Map<string, number[]>} */
+  const slotAttemptsByCode = new Map()
+  /** @type {Map<string, number[]>} */
   const vaultCreatesByIp = new Map()
+  /** @type {Map<string, number[]>} */
+  const vaultCreatesBySubnet = new Map()
+  /** @type {Map<string, number[]>} */
+  const globalVaultCreates = new Map()
   /** @type {Map<string, number[]>} */
   const vaultAuthFailsByIp = new Map()
 
@@ -314,8 +378,14 @@ export function createSyncServer(options = {}) {
     const now = Date.now()
     sweepExpiredSlots(now)
     pruneWindowMap(pullAttemptsByIp, PULL_RATE_WINDOW_MS, now)
+    pruneWindowMap(pullAttemptsBySubnet, PULL_RATE_WINDOW_MS, now)
     pruneWindowMap(pushAttemptsByIp, PUSH_RATE_WINDOW_MS, now)
+    pruneWindowMap(pushAttemptsBySubnet, PUSH_RATE_WINDOW_MS, now)
+    pruneWindowMap(globalPushAttempts, PUSH_RATE_WINDOW_MS, now)
+    pruneWindowMap(slotAttemptsByCode, SLOT_RATE_WINDOW_MS, now)
     pruneWindowMap(vaultCreatesByIp, VAULT_CREATE_WINDOW_MS, now)
+    pruneWindowMap(vaultCreatesBySubnet, VAULT_CREATE_WINDOW_MS, now)
+    pruneWindowMap(globalVaultCreates, VAULT_CREATE_WINDOW_MS, now)
     pruneWindowMap(vaultAuthFailsByIp, VAULT_AUTH_FAIL_WINDOW_MS, now)
     void sweepIdleVaults(now)
   }, Math.min(60_000, Math.max(50, vaultIdleTtlMs)))
@@ -331,6 +401,7 @@ export function createSyncServer(options = {}) {
 
       const url = new URL(req.url || '/', 'http://localhost')
       const clientIp = getClientIp(req, trustProxy)
+      const clientSubnet = getClientSubnetKey(clientIp)
 
       if (req.method === 'GET' && url.pathname === '/health') {
         jsonResponse(res, { ok: true, service: 'mulspace-sync', version: 2, node: nodeName })
@@ -338,7 +409,21 @@ export function createSyncServer(options = {}) {
       }
 
       if (req.method === 'POST' && url.pathname === '/v1/sync/push') {
-        if (!checkSlidingWindow(pushAttemptsByIp, clientIp, pushRateMaxPerIp, PUSH_RATE_WINDOW_MS)) {
+        if (
+          !checkSlidingWindow(pushAttemptsByIp, clientIp, pushRateMaxPerIp, PUSH_RATE_WINDOW_MS) ||
+          !checkSlidingWindow(
+            pushAttemptsBySubnet,
+            clientSubnet,
+            pushRateMaxPerSubnet,
+            PUSH_RATE_WINDOW_MS,
+          ) ||
+          !checkSlidingWindow(
+            globalPushAttempts,
+            '__global__',
+            globalPushRateMax,
+            PUSH_RATE_WINDOW_MS,
+          )
+        ) {
           jsonResponse(res, { error: '推送配对码过于频繁，请 1 分钟后再试' }, 429)
           return
         }
@@ -346,6 +431,17 @@ export function createSyncServer(options = {}) {
         const body = await readJsonBody(req, MAX_SLOT_BYTES)
         if (typeof body.slotId !== 'string' || !SLOT_ID_RE.test(body.slotId)) {
           jsonResponse(res, { error: '无效的 slotId' }, 400)
+          return
+        }
+        if (
+          !checkSlidingWindow(
+            slotAttemptsByCode,
+            body.slotId,
+            slotRateMaxPerCode,
+            SLOT_RATE_WINDOW_MS,
+          )
+        ) {
+          jsonResponse(res, { error: '该配对口令操作过于频繁，请稍后再试' }, 429)
           return
         }
         if (!body.envelope || typeof body.envelope !== 'object') {
@@ -359,6 +455,15 @@ export function createSyncServer(options = {}) {
         const existing = slots.get(body.slotId)
         if (existing && existing.expiresAt > now) {
           jsonResponse(res, { error: '该同步槽位已被占用，请重新生成' }, 409)
+          return
+        }
+
+        let subnetActiveCount = 0
+        for (const s of slots.values()) {
+          if (s.subnetKey === clientSubnet) subnetActiveCount += 1
+        }
+        if (subnetActiveCount >= maxActiveSlotsPerSubnet) {
+          jsonResponse(res, { error: '当前网段活跃配对槽位已达上限，请稍后再试' }, 429)
           return
         }
 
@@ -377,6 +482,7 @@ export function createSyncServer(options = {}) {
           envelope: body.envelope,
           byteLength: entryBytes,
           expiresAt: now + ttlSeconds * 1000,
+          subnetKey: clientSubnet,
         })
         totalSlotBytes += entryBytes
 
@@ -385,7 +491,15 @@ export function createSyncServer(options = {}) {
       }
 
       if (req.method === 'POST' && url.pathname === '/v1/sync/pull') {
-        if (!checkSlidingWindow(pullAttemptsByIp, clientIp, pullRateMaxPerIp, PULL_RATE_WINDOW_MS)) {
+        if (
+          !checkSlidingWindow(pullAttemptsByIp, clientIp, pullRateMaxPerIp, PULL_RATE_WINDOW_MS) ||
+          !checkSlidingWindow(
+            pullAttemptsBySubnet,
+            clientSubnet,
+            pullRateMaxPerSubnet,
+            PULL_RATE_WINDOW_MS,
+          )
+        ) {
           jsonResponse(res, { error: '尝试过于频繁，请 1 分钟后再试' }, 429)
           return
         }
@@ -393,6 +507,17 @@ export function createSyncServer(options = {}) {
         const body = await readJsonBody(req, 16 * 1024)
         if (typeof body.slotId !== 'string' || !SLOT_ID_RE.test(body.slotId)) {
           jsonResponse(res, { error: '无效的 slotId' }, 400)
+          return
+        }
+        if (
+          !checkSlidingWindow(
+            slotAttemptsByCode,
+            body.slotId,
+            slotRateMaxPerCode,
+            SLOT_RATE_WINDOW_MS,
+          )
+        ) {
+          jsonResponse(res, { error: '该配对口令尝试过于频繁，请 1 分钟后再试' }, 429)
           return
         }
 
@@ -487,6 +612,20 @@ export function createSyncServer(options = {}) {
                   vaultCreatesByIp,
                   clientIp,
                   maxVaultCreatesPerIp,
+                  VAULT_CREATE_WINDOW_MS,
+                  now,
+                ) ||
+                !checkSlidingWindow(
+                  vaultCreatesBySubnet,
+                  clientSubnet,
+                  maxVaultCreatesPerSubnet,
+                  VAULT_CREATE_WINDOW_MS,
+                  now,
+                ) ||
+                !checkSlidingWindow(
+                  globalVaultCreates,
+                  '__global__',
+                  globalVaultCreateMax,
                   VAULT_CREATE_WINDOW_MS,
                   now,
                 )

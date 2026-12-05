@@ -1,14 +1,25 @@
 import { Fragment } from 'react'
-import { ArrowUpRight, Download } from 'lucide-react'
 import { LINKS } from '../data/content'
-import type { PlatformDownloadLink, PrimaryDownloadState } from '../hooks/useReleaseDownload'
+import type { PlatformDownloadLink } from '../hooks/useReleaseDownload'
+import type { VisitorOs } from '../lib/downloads'
+import { DownloadButtons } from './DownloadButtons'
 
 interface FooterSectionProps {
-  primaryDownload: PrimaryDownloadState
+  detectedOs: VisitorOs
+  macDownloads: {
+    arm64: PlatformDownloadLink
+    x64: PlatformDownloadLink
+  }
+  winDownload: PlatformDownloadLink
   platformLinks: PlatformDownloadLink[]
 }
 
-export function FooterSection({ primaryDownload, platformLinks }: FooterSectionProps) {
+export function FooterSection({
+  detectedOs,
+  macDownloads,
+  winDownload,
+  platformLinks,
+}: FooterSectionProps) {
   return (
     <section className="footer-section" aria-labelledby="cta-heading">
       <div className="container">
@@ -17,20 +28,11 @@ export function FooterSection({ primaryDownload, platformLinks }: FooterSectionP
         </h2>
 
         <div className="footer-cta-action">
-          <a
-            href={primaryDownload.href}
-            download={primaryDownload.isDirect ? primaryDownload.filename : undefined}
-            target={primaryDownload.isDirect ? undefined : '_blank'}
-            rel={primaryDownload.isDirect ? undefined : 'noopener noreferrer'}
-            className="btn-dark btn-dark--hero"
-          >
-            <span>{primaryDownload.label}</span>
-            {primaryDownload.isDirect ? (
-              <Download size={18} strokeWidth={2.2} aria-hidden="true" />
-            ) : (
-              <ArrowUpRight size={18} strokeWidth={2.2} aria-hidden="true" />
-            )}
-          </a>
+          <DownloadButtons
+            detectedOs={detectedOs}
+            macDownloads={macDownloads}
+            winDownload={winDownload}
+          />
         </div>
 
         <p className="footer-download-links" aria-label="其他平台下载">

@@ -25,6 +25,61 @@ describe('cdp-bridge security guardrails', () => {
     expect(typeScript).toContain('current-password')
   })
 
+  it('masks sensitive input values by default and only allows allowlisted non-sensitive controls', () => {
+    const makeEl = (opts: {
+      tagName: string
+      attrs?: Record<string, string>
+      value?: string
+      innerText?: string
+      maxLength?: number
+    }) => ({
+      tagName: opts.tagName,
+      value: opts.value ?? '',
+      innerText: opts.innerText ?? '',
+      maxLength: opts.maxLength ?? -1,
+      getAttribute: (k: string) => opts.attrs?.[k] ?? null,
+      getBoundingClientRect: () => ({ width: 100, height: 24 }),
+    })
+
+    const nodes = [
+      makeEl({ tagName: 'INPUT', attrs: { type: 'password', 'aria-label': 'Password' }, value: 's3cr3t' }),
+      makeEl({ tagName: 'INPUT', attrs: { autocomplete: 'cc-number', 'aria-label': 'Card' }, value: '4111-1111' }),
+      makeEl({ tagName: 'INPUT', attrs: { autocomplete: 'one-time-code', 'aria-label': 'OTP' }, value: '123456' }),
+      makeEl({
+        tagName: 'INPUT',
+        attrs: { type: 'tel', inputmode: 'numeric', 'aria-label': '短信动态码' },
+        maxLength: 6,
+        value: '654321',
+      }),
+      makeEl({ tagName: 'INPUT', attrs: { type: 'text', 'aria-label': 'API Key' }, value: 'sk-live-secret' }),
+      makeEl({ tagName: 'INPUT', attrs: { type: 'text', 'aria-label': 'Username' }, value: 'alice' }),
+      makeEl({ tagName: 'TEXTAREA', attrs: { 'aria-label': 'Notes' }, value: 'private notes' }),
+      makeEl({ tagName: 'INPUT', attrs: { type: 'search', 'aria-label': 'Search' }, value: 'playwright' }),
+      makeEl({ tagName: 'SELECT', attrs: { 'aria-label': 'Country' }, value: 'CN' }),
+    ]
+
+    const fn = new Function(
+      'document',
+      `return ${buildSnapshotIsolatedScript().replace(/^return\s*/, '')}`,
+    )
+    const res = fn({
+      querySelectorAll: () => nodes,
+      querySelector: () => null,
+      body: { innerText: 'Test form' },
+    }) as { elements: Array<{ name: string; value?: string }> }
+
+    const byName = new Map(res.elements.map((e) => [e.name, e.value]))
+    expect(byName.get('Password')).toBeUndefined()
+    expect(byName.get('Card')).toBeUndefined()
+    expect(byName.get('OTP')).toBeUndefined()
+    expect(byName.get('短信动态码')).toBeUndefined()
+    expect(byName.get('API Key')).toBeUndefined()
+    expect(byName.get('Username')).toBeUndefined()
+    expect(byName.get('Notes')).toBeUndefined()
+    expect(byName.get('Search')).toBe('playwright')
+    expect(byName.get('Country')).toBe('CN')
+  })
+
   it('executes snapshot, click, type, and scroll only inside AI_ISOLATED_WORLD_ID and throws on password inputs', async () => {
     const execIsolated = vi.fn(async (_worldId: number, _scripts: Array<{ code: string }>) => {
       const code = _scripts[0]?.code ?? ''
@@ -88,6 +143,12 @@ describe('cdp-bridge security guardrails', () => {
 
     await bridge.clickRef('tab_1', 'wb_2')
     await bridge.scroll('tab_1', 'down', 300)
+    await expect(
+      bridge.typeRef('tab_1', 'wb_2', 'hello', 'false' as unknown as boolean),
+    ).rejects.toThrow(/submit/)
+    await expect(
+      bridge.typeRef('tab_1', 123 as unknown as string, 'hello', false),
+    ).rejects.toThrow(/非法的元素引用/)
     expect(execMain).not.toHaveBeenCalled()
   })
 })

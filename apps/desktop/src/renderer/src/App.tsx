@@ -13,7 +13,7 @@ import {
   useRef,
   useState,
 } from 'react'
-import { NEW_TAB_URL } from '@wb/contracts'
+import { HOME_CATEGORY_ID, NEW_TAB_URL } from '@wb/contracts'
 import type {
   AgentAttachment,
   AgentMessage,
@@ -24,6 +24,8 @@ import type {
   DownloadRecord,
   MultabItem,
   MultabPrefsPatch,
+  MultabRolePackId,
+  MultabRolePackInfo,
   MultabSearchEngineId,
   MultabState,
   MultabViewMode,
@@ -118,6 +120,9 @@ const MultabSyncDialog = lazy(() =>
 )
 const PasswordsDialog = lazy(() =>
   import('./components/PasswordsDialog.js').then((m) => ({ default: m.PasswordsDialog })),
+)
+const RolePacksDialog = lazy(() =>
+  import('./components/RolePacksDialog.js').then((m) => ({ default: m.RolePacksDialog })),
 )
 const ProxyManagerDialog = lazy(() =>
   import('./components/ProxyManagerDialog.js').then((m) => ({ default: m.ProxyManagerDialog })),
@@ -314,9 +319,14 @@ export function App() {
   const [multabState, setMultabState] = useState<MultabState>({
     schemaVersion: 1,
     searchEngine: 'baidu',
+    wallpaperEnabled: true,
+    bingWallpaperEnabled: true,
+    wallpaperId: 'bing:0',
     categories: [],
     items: [],
   })
+  const [rolePacks, setRolePacks] = useState<MultabRolePackInfo[]>([])
+  const [rolePacksDialogOpen, setRolePacksDialogOpen] = useState(false)
   const [wallpaperGallery, setWallpaperGallery] = useState<MultabWallpaperGallery>({
     bingWallpapers: [],
     customWallpaperDataUrl: null,
@@ -409,6 +419,7 @@ export function App() {
   useEffect(() => {
     void window.browserApi.getState().then(setSnapshot)
     void window.browserApi.getMultabState().then(setMultabState)
+    void window.browserApi.listMultabRolePacks().then(setRolePacks).catch(() => undefined)
     void window.browserApi.listDownloads().then((initialDownloads) => {
       for (const item of initialDownloads) {
         seenDownloadIdsRef.current.add(item.id)
@@ -497,7 +508,7 @@ export function App() {
     return () => {
       cancelled = true
     }
-  }, [Boolean(multabState.bingWallpaperEnabled), activeWorkspace?.id])
+  }, [multabState.bingWallpaperEnabled ?? true, activeWorkspace?.id])
 
   const workspaceTabs: Tab[] = useMemo(() => {
     if (!snapshot || !activeWorkspace) return []
@@ -665,18 +676,6 @@ export function App() {
     })
   }, [])
 
-  const handleToggleMultabPin = useCallback(async (item: MultabItem): Promise<void> => {
-    await window.browserApi.saveMultabItem({
-      id: item.id,
-      categoryId: item.categoryId,
-      title: item.title,
-      url: item.url,
-      iconUrl: item.iconUrl,
-      iconBg: item.iconBg,
-      pinned: !item.pinned,
-    })
-  }, [])
-
   const handleReorderMultabCategories = useCallback((orderedIds: string[]): void => {
     void window.browserApi.reorderMultabCategories(orderedIds)
   }, [])
@@ -705,6 +704,21 @@ export function App() {
     setMultabSyncOpen(true)
   }, [])
 
+  const handleOpenRolePacksDialog = useCallback((): void => {
+    setRolePacksDialogOpen(true)
+  }, [])
+
+  const handleApplyRolePacks = useCallback(async (packIds: MultabRolePackId[]) => {
+    const res = await window.browserApi.applyMultabRolePacks(packIds)
+    setMultabState(res.state)
+    const parts: string[] = []
+    if (res.addedCategories > 0) parts.push(`新增 ${res.addedCategories} 个分组`)
+    if (res.addedItems > 0) parts.push(`新增 ${res.addedItems} 个网址`)
+    if (res.skippedDuplicates > 0) parts.push(`跳过 ${res.skippedDuplicates} 个重复`)
+    showChromeToast(parts.length > 0 ? `已追加行业导航：${parts.join('，')}` : '所选导航网址已在工作台中')
+    return res
+  }, [])
+
   const handleOpenWallpaperDialog = useCallback((): void => {
     setWallpaperDialogOpen(true)
   }, [])
@@ -724,7 +738,7 @@ export function App() {
   const handleShuffleWallpaper = useCallback((): void => {
     const pool = getWallpaperRotationPool(
       wallpaperGallery,
-      Boolean(multabState.bingWallpaperEnabled),
+      multabState.bingWallpaperEnabled ?? true,
     )
     const nextId = pickNextWallpaperId(pool, multabState.wallpaperId)
     if (!nextId) return
@@ -1232,6 +1246,9 @@ export function App() {
   }, [activeTab?.url, bookmarksByNormalizedUrl])
 
   const openBookmarkModal = useCallback((): void => {
+    const homeCategoryId =
+      multabState.categories.find((c) => c.id === HOME_CATEGORY_ID)?.id ??
+      multabState.categories[0]?.id
     if (activeTab && activeTab.url !== NEW_TAB_URL && /^https?:\/\//i.test(activeTab.url)) {
       if (currentTabBookmark) {
         setEditingMultabItem(currentTabBookmark)
@@ -1242,13 +1259,13 @@ export function App() {
           title: activeTab.title || activeTab.url,
           url: activeTab.url,
           iconUrl: activeTab.faviconUrl,
-          categoryId: multabState.categories[0]?.id,
+          categoryId: homeCategoryId,
         })
       }
     } else {
       setEditingMultabItem(null)
       setMultabItemDraft(null)
-      setMultabDefaultCatId(multabState.categories[0]?.id)
+      setMultabDefaultCatId(homeCategoryId)
     }
     setMultabDialogFromStar(true)
     setMultabItemDialogOpen(true)
@@ -1283,6 +1300,7 @@ export function App() {
     passwordsOpen ||
     multabItemDialogOpen ||
     multabSyncOpen ||
+    rolePacksDialogOpen ||
     wallpaperDialogOpen ||
     Boolean(confirmDeleteCategoryId)
 
@@ -2171,7 +2189,6 @@ export function App() {
                   onDeleteItem={handleDeleteMultabItem}
                   onReorderItems={handleReorderMultabItems}
                   onMoveItemToCategory={handleMoveMultabItem}
-                  onTogglePinItem={handleToggleMultabPin}
                   onReorderCategories={handleReorderMultabCategories}
                   onSaveCategory={handleSaveMultabCategory}
                   onDeleteCategory={handleDeleteMultabCategory}
@@ -2179,6 +2196,11 @@ export function App() {
                   onChangeViewMode={handleChangeMultabViewMode}
                   onUpdatePrefs={handleUpdateMultabPrefs}
                   onOpenSyncDialog={handleOpenMultabSync}
+                  rolePacks={rolePacks}
+                  onOpenRolePacksDialog={handleOpenRolePacksDialog}
+                  onApplyRolePacks={async (packIds) => {
+                    await handleApplyRolePacks(packIds)
+                  }}
                   wallpaperGallery={wallpaperGallery}
                   onOpenWallpaperDialog={handleOpenWallpaperDialog}
                   onShuffleWallpaper={handleShuffleWallpaper}
@@ -2389,8 +2411,32 @@ export function App() {
                               schema={msg.a2uiCard}
                               onAction={(act) => {
                                 if (act === 'open-ai-hub') setAiHubOpen(true)
-                                if (act === 'resume-after-takeover') {
-                                  void handleSendChat('我已完成人工验证，请继续读取当前页面。')
+                                if (
+                                  act === 'resume-after-takeover' ||
+                                  act.startsWith('resume-after-takeover:')
+                                ) {
+                                  const resumeNonce = act.startsWith('resume-after-takeover:')
+                                    ? act.slice('resume-after-takeover:'.length)
+                                    : ''
+                                  if (resumeNonce) {
+                                    if (!agentBusy) {
+                                      setAgentBusy(true)
+                                      void window.browserApi
+                                        .resolveAgentToolConfirmation(
+                                          activeWorkspace.id,
+                                          `takeover:${resumeNonce}`,
+                                          true,
+                                        )
+                                        .then((updated) => {
+                                          setAgentMessages(updated)
+                                          void refreshAgentSessions(activeWorkspace.id)
+                                        })
+                                        .catch((err) => showChromeToast(formatIpcError(err)))
+                                        .finally(() => setAgentBusy(false))
+                                    }
+                                  } else {
+                                    void handleSendChat('我已完成人工验证，请继续读取当前页面。')
+                                  }
                                 }
                                 if (act.startsWith('confirm-tool:') || act.startsWith('reject-tool:')) {
                                   const approved = act.startsWith('confirm-tool:')
@@ -2736,10 +2782,16 @@ export function App() {
             onDelete={async (itemId) => {
               await window.browserApi.deleteMultabItem(itemId)
             }}
-            onCreateCategory={async (name) => {
-              const updated = await window.browserApi.saveMultabCategory({ name, icon: 'folder' })
-              return updated.categories.find((c) => c.name === name)?.id
-            }}
+          />
+        ) : null}
+
+        {rolePacksDialogOpen ? (
+          <RolePacksDialog
+            open={rolePacksDialogOpen}
+            packs={rolePacks}
+            appliedPackIds={multabState.appliedRolePacks ?? []}
+            onClose={() => setRolePacksDialogOpen(false)}
+            onApply={handleApplyRolePacks}
           />
         ) : null}
 

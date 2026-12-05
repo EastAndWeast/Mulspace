@@ -12,21 +12,23 @@ export const PLATFORM_LABELS: Record<
   { short: string; button: string; hint: string }
 > = {
   'mac-arm64': {
-    short: 'macOS (M 系列)',
-    button: '下载 macOS 版',
-    hint: 'Apple Silicon (M 系列)',
+    short: 'macOS Apple 芯片 (arm64)',
+    button: 'macOS · Apple 芯片 (arm64)',
+    hint: 'Apple Silicon (M1–M4 / arm64)',
   },
   'mac-x64': {
-    short: 'macOS (Intel)',
-    button: '下载 macOS (Intel)',
-    hint: 'Intel 芯片',
+    short: 'macOS Intel 芯片 (x64)',
+    button: 'macOS · Intel 芯片 (x64)',
+    hint: 'Intel 芯片 (x64)',
   },
   'win-x64': {
-    short: 'Windows',
-    button: '下载 Windows 版',
+    short: 'Windows (x64)',
+    button: '下载 Windows (x64)',
     hint: 'Windows x64 安装包',
   },
 }
+
+export type VisitorOs = 'macos' | 'windows' | null
 
 interface NavigatorWithUAData extends Navigator {
   userAgentData?: {
@@ -38,29 +40,27 @@ interface NavigatorWithUAData extends Navigator {
   }
 }
 
-export function detectVisitorPlatformSync(): DownloadPlatformId | null {
+export function detectVisitorOsSync(): VisitorOs {
   if (typeof navigator === 'undefined') return null
   const nav = navigator as NavigatorWithUAData
   const ua = navigator.userAgent || ''
   const platform = nav.userAgentData?.platform || navigator.platform || ''
   const combined = `${platform} ${ua}`.toLowerCase()
 
-  // Ignore mobile/tablet browsers so mobile visitors don't get desktop binary labels by mistake
   if (/iphone|ipad|ipod|android/.test(combined)) {
     return null
   }
+  if (combined.includes('win')) return 'windows'
+  if (combined.includes('mac')) return 'macos'
+  return null
+}
 
-  if (combined.includes('win')) {
-    return 'win-x64'
-  }
-
-  if (combined.includes('mac')) {
-    if (combined.includes('intel') && !combined.includes('arm')) {
-      return 'mac-x64'
-    }
-    return 'mac-arm64'
-  }
-
+export function detectVisitorPlatformSync(): DownloadPlatformId | null {
+  const os = detectVisitorOsSync()
+  if (os === 'windows') return 'win-x64'
+  // Freeze strings in macOS UA report "Intel Mac OS X" even on Apple Silicon;
+  // default to arm64 while UI always displays both arm64 and x64 side by side.
+  if (os === 'macos') return 'mac-arm64'
   return null
 }
 

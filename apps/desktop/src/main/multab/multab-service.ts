@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import {
   createServiceToken,
   DEFAULT_SEARCH_ENGINE_ID,
+  HOME_CATEGORY_ID,
   isValidSearchEngineId,
+  type ApplyMultabRolePacksResult,
   type IKernelContext,
   type IKernelModule,
   type IStorageRepository,
@@ -10,6 +12,8 @@ import {
   type MultabImportResult,
   type MultabItem,
   type MultabPrefsPatch,
+  type MultabRolePackId,
+  type MultabRolePackInfo,
   type MultabSearchEngineId,
   type MultabSiteMetadata,
   type MultabState,
@@ -35,6 +39,12 @@ import {
 } from './multab-crypto.js'
 import { parseChromeBookmarksHtml } from './multab-import.js'
 import { fetchSiteMetadata, normalizeHttpUrl } from './multab-metadata.js'
+import {
+  createDefaultMultabSeed,
+  getRolePackDefinition,
+  getRolePackInfos,
+  normalizeUrlForDedup,
+} from './role-packs.js'
 
 export const MultabServiceToken = createServiceToken<MultabService>('MultabService')
 
@@ -67,6 +77,7 @@ const STARTER_ICON_URLS: Record<string, string> = {
   item_deepseek: 'https://cdn.deepseek.com/chat/icon.png',
   item_chatgpt: 'https://openai.com/favicon.ico',
   item_claude: 'https://claude.ai/favicon.ico',
+  item_ai_info: 'https://www.tianao1128.top/favicon.ico',
 }
 
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
@@ -134,103 +145,73 @@ export async function readBoundedJson<T = unknown>(res: Response, maxBytes: numb
   return JSON.parse(rawText || 'null') as T
 }
 
-const STARTER_PINNED_IDS = new Set([
-  'item_bing',
-  'item_feishu',
-  'item_notion',
-  'item_github',
-  'item_chatgpt',
-  'item_deepseek',
-])
+const VALID_ROLE_PACK_IDS = new Set<MultabRolePackId>(['general', 'trade', 'hotel', 'qa', 'product'])
+const CURRENT_BING_DEFAULT_VERSION = 1
 
-function createHotelModuleSeed(
-  now: number,
-  order: number,
-): { category: MultabCategory; items: MultabItem[] } {
-  const category: MultabCategory = {
-    id: 'cat_hotel',
-    name: '酒店',
-    icon: 'hotel',
-    order,
-    createdAt: now,
-    updatedAt: now,
+function ensureHomeCategory(
+  categories: MultabCategory[],
+  items: MultabItem[],
+  now = Date.now(),
+): boolean {
+  const activeHome = categories.find((c) => c.id === HOME_CATEGORY_ID && !c.deletedAt)
+  if (activeHome) {
+    return false
   }
-  const makeHotelItem = (
-    id: string,
-    title: string,
-    url: string,
-    iconBg: string,
-    itemOrder: number,
-  ): MultabItem => ({
-    id,
-    categoryId: 'cat_hotel',
-    title,
-    url,
-    iconUrl: STARTER_ICON_URLS[id],
-    iconBg,
-    pinned: false,
-    order: itemOrder,
+  const deletedHome = categories.find((c) => c.id === HOME_CATEGORY_ID)
+  if (deletedHome) {
+    deletedHome.deletedAt = undefined
+    deletedHome.name = deletedHome.name || '主页'
+    deletedHome.icon = 'home'
+    deletedHome.order = 0
+    deletedHome.updatedAt = now
+    return true
+  }
+
+  for (const cat of categories) {
+    cat.order += 1
+  }
+  categories.unshift({
+    id: HOME_CATEGORY_ID,
+    name: '主页',
+    icon: 'home',
+    order: 0,
     createdAt: now,
     updatedAt: now,
   })
 
-  return {
-    category,
-    items: [
-      makeHotelItem('item_hotel_douyin', '抖音来客', 'https://life.douyin.com/', '#BE3B62', 0),
-      makeHotelItem('item_hotel_meituan', '美团酒店后台', 'https://eb.meituan.com/', '#B45D12', 1),
-      makeHotelItem('item_hotel_fliggy', '飞猪酒店后台', 'https://ebooking.fliggy.com/', '#C76A15', 2),
-      makeHotelItem('item_hotel_ctrip', '携程酒店后台', 'https://ebooking.ctrip.com/', '#1F5AE0', 3),
-    ],
+  const existingHomeItems = items.filter((i) => !i.deletedAt && i.categoryId === HOME_CATEGORY_ID)
+  if (existingHomeItems.length === 0) {
+    const activeItems = items.filter((i) => !i.deletedAt)
+    const pinned = activeItems
+      .filter((i) => i.pinned)
+      .sort((a, b) => (a.pinnedOrder ?? 999) - (b.pinnedOrder ?? 999) || a.order - b.order)
+    const sourceItems = pinned.length > 0 ? pinned : activeItems.slice(0, 8)
+    const existingIds = new Set(items.map((i) => i.id))
+    sourceItems.forEach((src, idx) => {
+      let nextId = `home_${src.id}`
+      while (existingIds.has(nextId)) {
+        nextId = `home_${randomUUID().slice(0, 8)}`
+      }
+      existingIds.add(nextId)
+      items.push({
+        id: nextId,
+        categoryId: HOME_CATEGORY_ID,
+        title: src.title,
+        url: src.url,
+        iconUrl: src.iconUrl,
+        iconBg: src.iconBg,
+        pinned: false,
+        order: idx,
+        createdAt: now,
+        updatedAt: now,
+      })
+    })
   }
+  return true
 }
 
 function createInitialMultabState(now = Date.now()): MultabState {
-  const hotelSeed = createHotelModuleSeed(now, 0)
-  const categories: MultabCategory[] = [
-    hotelSeed.category,
-    { id: 'cat_common', name: '常用导航', icon: 'compass', order: 1, createdAt: now, updatedAt: now },
-    { id: 'cat_work', name: '工作效率', icon: 'briefcase', order: 2, createdAt: now, updatedAt: now },
-    { id: 'cat_dev', name: '开发与工具', icon: 'code', order: 3, createdAt: now, updatedAt: now },
-    { id: 'cat_ai', name: 'AI 工具', icon: 'bot', order: 4, createdAt: now, updatedAt: now },
-  ]
-
-  const seed = (
-    id: string,
-    categoryId: string,
-    title: string,
-    url: string,
-    iconBg: string,
-    order: number,
-  ): MultabItem => ({
-    id,
-    categoryId,
-    title,
-    url,
-    iconUrl: STARTER_ICON_URLS[id],
-    iconBg,
-    pinned: STARTER_PINNED_IDS.has(id),
-    order,
-    createdAt: now,
-    updatedAt: now,
-  })
-
-  const items: MultabItem[] = [
-    ...hotelSeed.items,
-    seed('item_bing', 'cat_common', 'Bing', 'https://www.bing.com/', '#1F5AE0', 0),
-    seed('item_bili', 'cat_common', 'Bilibili', 'https://www.bilibili.com/', '#BE3B62', 1),
-    seed('item_zhihu', 'cat_common', '知乎', 'https://www.zhihu.com/', '#1F5AE0', 2),
-    seed('item_x', 'cat_common', 'X', 'https://x.com/', '#3C6E8F', 3),
-    seed('item_feishu', 'cat_work', '飞书', 'https://www.feishu.cn/', '#147A6B', 0),
-    seed('item_notion', 'cat_work', 'Notion', 'https://www.notion.so/', '#3C6E8F', 1),
-    seed('item_gmail', 'cat_work', 'Gmail', 'https://mail.google.com/', '#BE3B62', 2),
-    seed('item_github', 'cat_dev', 'GitHub', 'https://github.com/', '#3C6E8F', 0),
-    seed('item_cf', 'cat_dev', 'Cloudflare', 'https://dash.cloudflare.com/', '#B45D12', 1),
-    seed('item_juejin', 'cat_dev', '稀土掘金', 'https://juejin.cn/', '#1F5AE0', 2),
-    seed('item_deepseek', 'cat_ai', 'DeepSeek', 'https://chat.deepseek.com/', '#1F5AE0', 0),
-    seed('item_chatgpt', 'cat_ai', 'ChatGPT', 'https://chatgpt.com/', '#147A6B', 1),
-    seed('item_claude', 'cat_ai', 'Claude', 'https://claude.ai/', '#B45D12', 2),
-  ]
+  const { categories, items } = createDefaultMultabSeed(now)
 
   return {
     schemaVersion: 1,
@@ -238,12 +219,15 @@ function createInitialMultabState(now = Date.now()): MultabState {
     viewMode: 'icons',
     widgetsHidden: false,
     wallpaperEnabled: true,
-    bingWallpaperEnabled: false,
-    wallpaperId: 'builtin:night-harbor',
+    bingWallpaperEnabled: true,
+    bingDefaultVersion: CURRENT_BING_DEFAULT_VERSION,
+    wallpaperId: 'bing:0',
     wallpaperAutoRotate: 'daily',
     wallpaperLastRotatedAt: now,
     wallpaperCustomFile: null,
     notes: '',
+    appliedRolePacks: [],
+    roleOnboardingDismissed: false,
     categories,
     items,
   }
@@ -323,38 +307,39 @@ export class MultabService implements IKernelModule {
           hydrated = true
         }
       }
-      const activeItems = items.filter((item) => !item.deletedAt)
-      if (activeItems.length > 0 && activeItems.every((item) => item.pinned === undefined)) {
-        let pinnedCount = 0
-        for (const item of activeItems) {
-          if (STARTER_PINNED_IDS.has(item.id)) {
-            item.pinned = true
-            pinnedCount++
-          }
-        }
-        if (pinnedCount === 0) {
-          for (const item of activeItems.slice(0, 6)) {
-            item.pinned = true
-          }
-        }
-        hydrated = true
-      }
       const categories = Array.isArray(persisted.multab.categories) ? persisted.multab.categories : []
-      if (!categories.some((c) => c.id === 'cat_hotel')) {
-        const now = Date.now()
-        const hotelSeed = createHotelModuleSeed(now, 0)
-        for (const cat of categories) {
-          cat.order += 1
-        }
-        categories.unshift(hotelSeed.category)
-        const existingItemIds = new Set(items.map((i) => i.id))
-        for (const hotelItem of hotelSeed.items) {
-          if (!existingItemIds.has(hotelItem.id)) {
-            items.push(hotelItem)
-          }
-        }
+      if (ensureHomeCategory(categories, items)) {
         hydrated = true
       }
+
+      let bingWallpaperEnabled = Boolean(persisted.multab.bingWallpaperEnabled)
+      let wallpaperId =
+        typeof persisted.multab.wallpaperId === 'string' && persisted.multab.wallpaperId.trim()
+          ? persisted.multab.wallpaperId.trim()
+          : 'builtin:night-harbor'
+      let bingDefaultVersion =
+        typeof persisted.multab.bingDefaultVersion === 'number'
+          ? persisted.multab.bingDefaultVersion
+          : 0
+      if (bingDefaultVersion < CURRENT_BING_DEFAULT_VERSION) {
+        if (!bingWallpaperEnabled && (wallpaperId === 'builtin:night-harbor' || !wallpaperId)) {
+          bingWallpaperEnabled = true
+          wallpaperId = 'bing:0'
+        }
+        bingDefaultVersion = CURRENT_BING_DEFAULT_VERSION
+        hydrated = true
+      }
+
+      const appliedRolePacks = Array.isArray(persisted.multab.appliedRolePacks)
+        ? Array.from(
+            new Set(
+              persisted.multab.appliedRolePacks.filter((id): id is MultabRolePackId =>
+                VALID_ROLE_PACK_IDS.has(id),
+              ),
+            ),
+          )
+        : []
+
       this.state = {
         schemaVersion: 1,
         searchEngine: isValidSearchEngineId(persisted.multab.searchEngine)
@@ -366,11 +351,9 @@ export class MultabService implements IKernelModule {
             : 'icons',
         widgetsHidden: Boolean(persisted.multab.widgetsHidden),
         wallpaperEnabled: persisted.multab.wallpaperEnabled ?? true,
-        bingWallpaperEnabled: Boolean(persisted.multab.bingWallpaperEnabled),
-        wallpaperId:
-          typeof persisted.multab.wallpaperId === 'string' && persisted.multab.wallpaperId.trim()
-            ? persisted.multab.wallpaperId.trim()
-            : 'builtin:night-harbor',
+        bingWallpaperEnabled,
+        bingDefaultVersion,
+        wallpaperId,
         wallpaperAutoRotate:
           persisted.multab.wallpaperAutoRotate &&
           VALID_WALLPAPER_ROTATE.has(persisted.multab.wallpaperAutoRotate)
@@ -385,6 +368,8 @@ export class MultabService implements IKernelModule {
             ? persisted.multab.wallpaperCustomFile
             : null,
         notes: typeof persisted.multab.notes === 'string' ? persisted.multab.notes : '',
+        appliedRolePacks,
+        roleOnboardingDismissed: Boolean(persisted.multab.roleOnboardingDismissed),
         syncRelayUrl: persisted.multab.syncRelayUrl,
         lastSyncedAt: persisted.multab.lastSyncedAt,
         syncVault:
@@ -431,11 +416,14 @@ export class MultabService implements IKernelModule {
       widgetsHidden: Boolean(this.state.widgetsHidden),
       wallpaperEnabled: this.state.wallpaperEnabled ?? true,
       bingWallpaperEnabled: Boolean(this.state.bingWallpaperEnabled),
-      wallpaperId: this.state.wallpaperId ?? 'builtin:night-harbor',
+      bingDefaultVersion: this.state.bingDefaultVersion ?? CURRENT_BING_DEFAULT_VERSION,
+      wallpaperId: this.state.wallpaperId ?? 'bing:0',
       wallpaperAutoRotate: this.state.wallpaperAutoRotate ?? 'daily',
       wallpaperLastRotatedAt: this.state.wallpaperLastRotatedAt,
       wallpaperCustomFile: this.state.wallpaperCustomFile ?? null,
       notes: this.state.notes ?? '',
+      appliedRolePacks: [...(this.state.appliedRolePacks ?? [])],
+      roleOnboardingDismissed: Boolean(this.state.roleOnboardingDismissed),
       lastSyncedAt: this.state.lastSyncedAt,
       syncPaired: Boolean(vault),
       syncPairedAt: vault?.pairedAt,
@@ -485,6 +473,9 @@ export class MultabService implements IKernelModule {
   }
 
   async deleteCategory(categoryId: string): Promise<MultabState> {
+    if (categoryId === HOME_CATEGORY_ID) {
+      throw new Error('主页分组不可删除')
+    }
     const activeCats = this.state.categories.filter((c) => !c.deletedAt)
     if (activeCats.length <= 1) {
       throw new Error('至少保留 1 个分组')
@@ -625,38 +616,9 @@ export class MultabService implements IKernelModule {
     const now = Date.now()
     let changed = false
 
-    if (categoryId === 'home') {
-      const homeItems = this.state.items
-        .filter((i) => !i.deletedAt && (i.pinned || rank.has(i.id)))
-        .sort((a, b) => {
-          const ra = rank.get(a.id) ?? Number.MAX_SAFE_INTEGER
-          const rb = rank.get(b.id) ?? Number.MAX_SAFE_INTEGER
-          const pa = a.pinnedOrder ?? Number.MAX_SAFE_INTEGER
-          const pb = b.pinnedOrder ?? Number.MAX_SAFE_INTEGER
-          return ra - rb || pa - pb || a.order - b.order
-        })
-
-      homeItems.forEach((item, idx) => {
-        if (rank.has(item.id) && !item.pinned) {
-          item.pinned = true
-          item.updatedAt = now
-          changed = true
-        }
-        if (item.pinnedOrder !== idx) {
-          item.pinnedOrder = idx
-          item.updatedAt = now
-          changed = true
-        }
-      })
-
-      if (changed) {
-        await this.persistAndEmit()
-      }
-      return this.getState()
-    }
-
+    const targetCategoryId = categoryId === 'home' ? HOME_CATEGORY_ID : categoryId
     const catItems = this.state.items
-      .filter((i) => i.categoryId === categoryId && !i.deletedAt)
+      .filter((i) => i.categoryId === targetCategoryId && !i.deletedAt)
       .sort((a, b) => {
         const ra = rank.get(a.id) ?? Number.MAX_SAFE_INTEGER
         const rb = rank.get(b.id) ?? Number.MAX_SAFE_INTEGER
@@ -733,6 +695,13 @@ export class MultabService implements IKernelModule {
       this.state.notes = patch.notes
       changed = true
     }
+    if (
+      patch.roleOnboardingDismissed !== undefined &&
+      Boolean(patch.roleOnboardingDismissed) !== Boolean(this.state.roleOnboardingDismissed)
+    ) {
+      this.state.roleOnboardingDismissed = Boolean(patch.roleOnboardingDismissed)
+      changed = true
+    }
     if (patch.syncRelayUrl !== undefined) {
       const cleaned = patch.syncRelayUrl.trim().replace(/\/+$/, '') || undefined
       if (cleaned !== this.state.syncRelayUrl) {
@@ -744,6 +713,110 @@ export class MultabService implements IKernelModule {
       await this.persistAndEmit()
     }
     return this.getState()
+  }
+
+  listRolePacks(): MultabRolePackInfo[] {
+    return getRolePackInfos()
+  }
+
+  async applyRolePacks(packIds: MultabRolePackId[]): Promise<ApplyMultabRolePacksResult> {
+    const uniquePacks = Array.from(
+      new Set(packIds.filter((id): id is MultabRolePackId => VALID_ROLE_PACK_IDS.has(id))),
+    )
+    if (uniquePacks.length === 0) {
+      throw new Error('请至少选择一个行业场景包')
+    }
+
+    const now = Date.now()
+    let addedCategories = 0
+    let addedItems = 0
+    let skippedDuplicates = 0
+    let stateChanged = false
+
+    const activeCats = () => this.state.categories.filter((c) => !c.deletedAt)
+    const activeItemsInCat = (catId: string) =>
+      this.state.items.filter((i) => !i.deletedAt && i.categoryId === catId)
+
+    for (const packId of uniquePacks) {
+      const pack = getRolePackDefinition(packId)
+      if (!pack) continue
+
+      for (const seedCat of pack.categories) {
+        let targetCat = activeCats().find(
+          (c) =>
+            c.id === seedCat.id ||
+            c.name.trim().toLowerCase() === seedCat.name.trim().toLowerCase(),
+        )
+        if (!targetCat) {
+          const existingSameId = this.state.categories.find((c) => c.id === seedCat.id)
+          const nextOrder =
+            activeCats().length > 0 ? Math.max(...activeCats().map((c) => c.order)) + 1 : 0
+          targetCat = {
+            id: existingSameId ? `cat_${randomUUID().slice(0, 8)}` : seedCat.id,
+            name: seedCat.name,
+            icon: seedCat.icon,
+            order: nextOrder,
+            createdAt: now,
+            updatedAt: now,
+          }
+          this.state.categories.push(targetCat)
+          addedCategories++
+          stateChanged = true
+        }
+
+        const catItems = activeItemsInCat(targetCat.id)
+        const existingNormUrls = new Set(catItems.map((i) => normalizeUrlForDedup(i.url)))
+        let nextItemOrder =
+          catItems.length > 0 ? Math.max(...catItems.map((i) => i.order)) + 1 : 0
+
+        for (const seedItem of seedCat.items) {
+          const url = normalizeHttpUrl(seedItem.url)
+          const normKey = normalizeUrlForDedup(url)
+          if (existingNormUrls.has(normKey)) {
+            skippedDuplicates++
+            continue
+          }
+          existingNormUrls.add(normKey)
+          const origin = new URL(url).origin
+          this.state.items.push({
+            id: `item_${randomUUID().slice(0, 8)}`,
+            categoryId: targetCat.id,
+            title: seedItem.title,
+            url,
+            iconUrl: seedItem.iconUrl ?? `${origin}/favicon.ico`,
+            iconBg: seedItem.iconBg,
+            pinned: false,
+            order: nextItemOrder++,
+            createdAt: now,
+            updatedAt: now,
+          })
+          addedItems++
+          stateChanged = true
+        }
+      }
+    }
+
+    const prevApplied = this.state.appliedRolePacks ?? []
+    const nextApplied = Array.from(new Set([...prevApplied, ...uniquePacks]))
+    if (nextApplied.length !== prevApplied.length) {
+      this.state.appliedRolePacks = nextApplied
+      stateChanged = true
+    }
+    if (!this.state.roleOnboardingDismissed) {
+      this.state.roleOnboardingDismissed = true
+      stateChanged = true
+    }
+
+    if (stateChanged) {
+      await this.persistAndEmit()
+    }
+
+    return {
+      state: this.getState(),
+      addedCategories,
+      addedItems,
+      skippedDuplicates,
+    }
   }
 
   fetchSiteMeta(rawUrl: string, fetchFnOverride?: typeof fetch): Promise<MultabSiteMetadata> {

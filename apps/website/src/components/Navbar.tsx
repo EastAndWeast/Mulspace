@@ -3,13 +3,16 @@ import { Menu, X } from 'lucide-react'
 import brandIcon from '../assets/icon.svg'
 import { LINKS } from '../data/content'
 import type { PrimaryDownloadState } from '../hooks/useReleaseDownload'
+import type { VisitorOs } from '../lib/downloads'
 
 interface NavbarProps {
+  detectedOs: VisitorOs
   primaryDownload: PrimaryDownloadState
 }
 
-export function Navbar({ primaryDownload }: NavbarProps) {
+export function Navbar({ detectedOs, primaryDownload }: NavbarProps) {
   const [menuOpen, setMenuOpen] = useState(false)
+  const useDirectNavDownload = detectedOs === 'windows' && primaryDownload.isDirect
 
   return (
     <header className="site-header" id="top">
@@ -39,10 +42,8 @@ export function Navbar({ primaryDownload }: NavbarProps) {
             </div>
 
             <a
-              href={primaryDownload.href}
-              download={primaryDownload.isDirect ? primaryDownload.filename : undefined}
-              target={primaryDownload.isDirect ? undefined : '_blank'}
-              rel={primaryDownload.isDirect ? undefined : 'noopener noreferrer'}
+              href={useDirectNavDownload ? primaryDownload.href : '#product'}
+              download={useDirectNavDownload ? primaryDownload.filename : undefined}
               className="btn-dark btn-dark--nav"
             >
               下载浏览器

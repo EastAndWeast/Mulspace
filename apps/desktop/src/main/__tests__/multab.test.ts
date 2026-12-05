@@ -40,17 +40,31 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     await kernel1.start()
 
     const initial = service1.getState()
-    expect(initial.categories.length).toBeGreaterThanOrEqual(5)
+    expect(initial.categories.length).toBeGreaterThanOrEqual(4)
     expect(initial.items.length).toBeGreaterThan(0)
-    const hotelCat = initial.categories.find((c) => c.id === 'cat_hotel')
-    expect(hotelCat?.name).toBe('酒店')
-    const hotelUrls = initial.items.filter((i) => i.categoryId === 'cat_hotel').map((i) => i.url)
-    expect(hotelUrls).toEqual([
-      'https://life.douyin.com/',
-      'https://eb.meituan.com/',
-      'https://ebooking.fliggy.com/',
-      'https://ebooking.ctrip.com/',
-    ])
+    expect(initial.bingWallpaperEnabled).toBe(true)
+    expect(initial.wallpaperId).toBe('bing:0')
+
+    const homeCat = initial.categories.find((c) => c.id === 'cat_home')
+    expect(homeCat?.name).toBe('主页')
+    const homeItemsInitial = initial.items.filter((i) => i.categoryId === 'cat_home')
+    expect(homeItemsInitial[0]?.title).toBe('AI 资讯')
+    expect(homeItemsInitial[0]?.url).toBe('https://www.tianao1128.top/')
+    await expect(service1.deleteCategory('cat_home')).rejects.toThrow(/主页分组不可删除/)
+
+    // Role packs append without duplicating or overwriting user bookmarks
+    const applied = await service1.applyRolePacks(['hotel', 'trade'])
+    expect(applied.addedCategories).toBe(4)
+    expect(applied.addedItems).toBeGreaterThanOrEqual(20)
+    expect(applied.state.appliedRolePacks).toEqual(['hotel', 'trade'])
+    expect(applied.state.roleOnboardingDismissed).toBe(true)
+    expect(applied.state.items.some((i) => i.url === 'https://life.douyin.com/')).toBe(true)
+    expect(applied.state.items.some((i) => i.url === 'https://www.alibaba.com/')).toBe(true)
+
+    const duplicateApply = await service1.applyRolePacks(['hotel'])
+    expect(duplicateApply.addedCategories).toBe(0)
+    expect(duplicateApply.addedItems).toBe(0)
+    expect(duplicateApply.skippedDuplicates).toBeGreaterThanOrEqual(12)
 
     const afterCat = await service1.saveCategory({ name: '客户工作台', icon: 'briefcase' })
     const customCat = afterCat.categories.find((c) => c.name === '客户工作台')!
@@ -69,7 +83,6 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
       categoryId: customCat.id,
       title: 'GitHub',
       url: 'https://github.com/EastAndWeast',
-      pinned: true,
     })
     const savedIcoDataUrl =
       'data:image/x-icon;base64,AAABAAEAEBAAAAEAIABoBAAAFgAAACgAAAAQAAAAIAAAAAEAIAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
@@ -87,7 +100,7 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     expect(reorderedIds).toEqual([twoItems[1]!.id, twoItems[0]!.id])
     expect(reordered.viewMode).toBe('icons')
 
-    await service1.updatePrefs({ viewMode: 'cards', widgetsHidden: true, notes: '北岸品牌周报跟进' })
+    await service1.updatePrefs({ viewMode: 'cards', widgetsHidden: true, notes: '- [ ] 北岸品牌周报跟进' })
 
     await storage1.flushNow()
     await kernel1.stop()
@@ -101,22 +114,67 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     const reloaded = service2.getState()
     expect(reloaded.viewMode).toBe('cards')
     expect(reloaded.widgetsHidden).toBe(true)
-    expect(reloaded.notes).toBe('北岸品牌周报跟进')
-    expect(reloaded.items.find((i) => i.id === twoItems[1]!.id)?.pinned).toBe(true)
+    expect(reloaded.notes).toBe('- [ ] 北岸品牌周报跟进')
     expect(reloaded.categories.some((c) => c.name === '客户工作台')).toBe(true)
     expect(reloaded.items.filter((i) => i.categoryId === customCat.id).map((i) => i.id)).toEqual(reorderedIds)
 
-    // Verify home pinned items reorder persists pinnedOrder independently of category order
-    const pinnedBefore = reloaded.items.filter((i) => i.pinned)
-    expect(pinnedBefore.length).toBeGreaterThanOrEqual(3)
-    const reversedHomeIds = [...pinnedBefore].reverse().map((i) => i.id)
+    // Verify standalone home category items reorder persists independently (including legacy 'home' alias)
+    const homeBefore = reloaded.items.filter((i) => i.categoryId === 'cat_home')
+    expect(homeBefore.length).toBeGreaterThanOrEqual(4)
+    const reversedHomeIds = [...homeBefore].reverse().map((i) => i.id)
     const afterHomeReorder = await service2.reorderItems('home', reversedHomeIds)
-    const pinnedAfter = afterHomeReorder.items
-      .filter((i) => i.pinned)
-      .sort((a, b) => (a.pinnedOrder ?? 999) - (b.pinnedOrder ?? 999))
+    const homeAfter = afterHomeReorder.items
+      .filter((i) => i.categoryId === 'cat_home')
       .map((i) => i.id)
-    expect(pinnedAfter).toEqual(reversedHomeIds)
+    expect(homeAfter).toEqual(reversedHomeIds)
     await kernel2.stop()
+  })
+
+  it('migrates legacy persisted state without cat_home and defaults Bing wallpaper safely', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-multab-migrate-'))
+    tempDirs.push(dir)
+
+    const storage = new JsonStorageRepository(dir)
+    const now = Date.now()
+    await storage.saveMultab({
+      schemaVersion: 1,
+      searchEngine: 'baidu',
+      viewMode: 'icons',
+      widgetsHidden: false,
+      wallpaperEnabled: true,
+      bingWallpaperEnabled: false,
+      wallpaperId: 'builtin:night-harbor',
+      categories: [
+        { id: 'cat_legacy', name: '常用', icon: 'compass', order: 0, createdAt: now, updatedAt: now },
+      ],
+      items: [
+        {
+          id: 'item_legacy_1',
+          categoryId: 'cat_legacy',
+          title: 'Legacy Pinned',
+          url: 'https://legacy.example.com/',
+          pinned: true,
+          order: 0,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    })
+    await storage.flushNow()
+
+    const kernel = new BrowserKernel()
+    const svc = new MultabService(new JsonStorageRepository(dir), { disableAutoSync: true })
+    kernel.use(svc)
+    await kernel.start()
+
+    const migrated = svc.getState()
+    expect(migrated.bingWallpaperEnabled).toBe(true)
+    expect(migrated.wallpaperId).toBe('bing:0')
+    expect(migrated.categories[0]?.id).toBe('cat_home')
+    expect(migrated.categories[1]?.id).toBe('cat_legacy')
+    expect(migrated.items.some((i) => i.categoryId === 'cat_home' && i.title === 'Legacy Pinned')).toBe(true)
+    expect(migrated.items.some((i) => i.categoryId === 'cat_legacy' && i.title === 'Legacy Pinned')).toBe(true)
+    await kernel.stop()
   })
 
   it('fetches website title and best favicon URL cleanly while blocking loopback/private SSRF targets', async () => {

@@ -1,7 +1,11 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { McpHostConfig, McpHostStatus, Workspace, WorkspaceId } from '@wb/contracts'
-import { detectHumanTakeoverNeeded, type ICdpAutomationBridge } from './cdp-automation.js'
+import {
+  detectHumanTakeoverNeeded,
+  type ICdpAutomationBridge,
+  type PageSnapshotResult,
+} from './cdp-automation.js'
 import { WorkspaceBoundaryGuard } from './security-guard.js'
 
 class McpRpcError extends Error {
@@ -374,15 +378,62 @@ export class BrowserMcpServer {
       return { tools: MCP_TOOLS }
     }
     if (rpc.method === 'tools/call') {
-      const name = String(rpc.params?.name ?? '')
-      const args = (rpc.params?.arguments ?? {}) as Record<string, unknown>
-      const text = await this.executeTool(name, args)
+      const name = typeof rpc.params?.name === 'string' ? rpc.params.name : ''
+      if (!name) {
+        throw new McpRpcError(-32602, 'Invalid params: tool name must be a non-empty string')
+      }
+      const text = await this.executeTool(name, rpc.params?.arguments)
       return { content: [{ type: 'text', text }] }
     }
     throw new McpRpcError(-32601, `Method not found: ${rpc.method}`)
   }
 
-  private async executeTool(name: string, args: Record<string, unknown>): Promise<string> {
+  private validateToolArguments(name: string, rawArgs: unknown): Record<string, unknown> {
+    const tool = MCP_TOOLS.find((t) => t.name === name)
+    if (!tool) {
+      throw new McpRpcError(-32601, `Unknown tool: ${name}`)
+    }
+    if (
+      rawArgs !== undefined &&
+      (typeof rawArgs !== 'object' || rawArgs === null || Array.isArray(rawArgs))
+    ) {
+      throw new McpRpcError(-32602, 'Invalid params: arguments must be an object')
+    }
+    const args = (rawArgs ?? {}) as Record<string, unknown>
+    const schema = tool.inputSchema as unknown as {
+      properties?: Record<string, { type?: string }>
+      required?: string[]
+    }
+    const properties = schema.properties ?? {}
+    for (const reqKey of schema.required ?? []) {
+      if (!(reqKey in args) || args[reqKey] === undefined || args[reqKey] === null) {
+        throw new McpRpcError(-32602, `Invalid params: missing required argument "${reqKey}"`)
+      }
+    }
+    for (const [key, val] of Object.entries(args)) {
+      if (val === undefined) continue
+      const prop = properties[key]
+      if (!prop) {
+        throw new McpRpcError(-32602, `Invalid params: unknown argument "${key}" for tool "${name}"`)
+      }
+      if (prop.type === 'string') {
+        if (typeof val !== 'string') {
+          throw new McpRpcError(-32602, `Invalid params: "${key}" must be a string`)
+        }
+        if (key !== 'text' && !val.trim()) {
+          throw new McpRpcError(-32602, `Invalid params: "${key}" must be a non-empty string`)
+        }
+      } else if (prop.type === 'boolean') {
+        if (typeof val !== 'boolean') {
+          throw new McpRpcError(-32602, `Invalid params: "${key}" must be a boolean`)
+        }
+      }
+    }
+    return args
+  }
+
+  private async executeTool(name: string, rawArgs: unknown): Promise<string> {
+    const args = this.validateToolArguments(name, rawArgs)
     if (name === 'list_workspaces') {
       const cfg = this.deps.getConfig()
       const list = this.deps
@@ -392,8 +443,7 @@ export class BrowserMcpServer {
       return JSON.stringify(list, null, 2)
     }
 
-    const workspaceId = String(args.workspaceId ?? '')
-    if (!workspaceId) throw new Error('workspaceId is required')
+    const workspaceId = args.workspaceId as string
     this.assertWorkspaceAllowed(workspaceId)
 
     if (name === 'list_tabs') {
@@ -406,21 +456,23 @@ export class BrowserMcpServer {
       return JSON.stringify(tabs, null, 2)
     }
 
-    const tabId = this.resolveTargetTabId(workspaceId, args.tabId ? String(args.tabId) : undefined)
+    const tabId = this.resolveTargetTabId(
+      workspaceId,
+      typeof args.tabId === 'string' ? args.tabId : undefined,
+    )
     if (name === 'get_page_snapshot') {
       const snap = await this.deps.bridge.getAccessibilitySnapshot(tabId)
       return JSON.stringify(snap, null, 2)
     }
 
     if (name === 'navigate' || name === 'click_element' || name === 'type_text') {
-      let snapText = ''
+      let snap: PageSnapshotResult | null = null
       try {
-        const snap = await this.deps.bridge.getAccessibilitySnapshot(tabId)
-        snapText = `${snap.title}\n${snap.url}\n${snap.textExcerpt}`
+        snap = await this.deps.bridge.getAccessibilitySnapshot(tabId)
       } catch (err) {
         if (name !== 'navigate') throw err
       }
-      if (snapText && detectHumanTakeoverNeeded(snapText)) {
+      if (snap && detectHumanTakeoverNeeded(snap)) {
         throw new Error(
           '安全护栏拦截：检测到当前页面存在验证码、人机校验或二次验证（2FA），已暂停执行，请人工完成验证后继续。',
         )
@@ -428,21 +480,25 @@ export class BrowserMcpServer {
     }
 
     if (name === 'navigate') {
-      const safeUrl = this.deps.guard.assertSafeNavigationUrl(String(args.url ?? ''))
+      const ws = this.deps.listWorkspaces().find((w) => w.id === workspaceId)
+      const allowUnresolvedWhenProxied = ws?.proxy.mode === 'custom'
+      const safeUrl = await this.deps.guard.assertSafeNavigationUrlAsync(args.url as string, {
+        allowUnresolvedWhenProxied,
+      })
       return this.deps.bridge.navigate(tabId, safeUrl)
     }
     if (name === 'click_element') {
-      return this.deps.bridge.clickRef(tabId, String(args.ref ?? ''))
+      return this.deps.bridge.clickRef(tabId, args.ref as string)
     }
     if (name === 'type_text') {
       return this.deps.bridge.typeRef(
         tabId,
-        String(args.ref ?? ''),
-        String(args.text ?? ''),
-        Boolean(args.submit),
+        args.ref as string,
+        args.text as string,
+        args.submit === true,
       )
     }
 
-    throw new Error(`Unknown tool: ${name}`)
+    throw new McpRpcError(-32601, `Unknown tool: ${name}`)
   }
 }

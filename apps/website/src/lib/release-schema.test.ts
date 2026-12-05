@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import { detectVisitorPlatformSync, PLATFORM_LABELS } from './downloads'
 import {
   buildManifestFromGitHubRelease,
   GITHUB_RELEASES_URL,
@@ -69,5 +70,20 @@ describe('release-schema', () => {
     expect(isSafeReleaseFilename('nested/Mulspace.dmg')).toBe(false)
     expect(isSafeReleaseFilename('evil.sh')).toBe(false)
     expect(isSafeReleaseFilename('')).toBe(false)
+  })
+
+  it('always labels macOS arm64 and x64 explicitly and avoids guessing Intel from macOS Safari/Chrome UA', () => {
+    expect(PLATFORM_LABELS['mac-arm64'].button).toContain('arm64')
+    expect(PLATFORM_LABELS['mac-x64'].button).toContain('x64')
+    expect(PLATFORM_LABELS['mac-arm64'].short).toContain('arm64')
+    expect(PLATFORM_LABELS['mac-x64'].short).toContain('x64')
+
+    vi.stubGlobal('navigator', {
+      platform: 'MacIntel',
+      userAgent:
+        'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15',
+    })
+    expect(detectVisitorPlatformSync()).toBe('mac-arm64')
+    vi.unstubAllGlobals()
   })
 })

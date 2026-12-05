@@ -22,37 +22,50 @@ describe('permission-policy', () => {
     expect(isSecureNotificationOrigin('http://example.com')).toBe(false)
   })
 
-  it('defaults notifications to granted on secure origins and honors explicit deny/grant across workspaces', () => {
+  it('keeps notifications fail-closed by default and scopes temporary once grants to the initiating tab', () => {
     const store = new WorkspacePermissionStore()
 
-    // Secure HTTPS & loopback HTTP origins do not report 'denied' before requesting
+    // Never-visited secure HTTPS & loopback origins must NOT auto-grant notifications
     expect(
-      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/'),
-    ).toBe(true)
-    expect(
-      store.checkPermission('ws_1', 'notifications', 'http://localhost:5173/'),
-    ).toBe(true)
-    // Insecure HTTP remains blocked by default
-    expect(
-      store.checkPermission('ws_1', 'notifications', 'http://example.com/'),
-    ).toBe(false)
-
-    // Explicit denial in ws_1 flips notifications to denied for ws_1 only
-    store.deny('ws_1', 'https://eb.meituan.com/orders', 'notifications')
-    expect(store.getDecision('ws_1', 'https://eb.meituan.com/', 'notifications')).toBe('denied')
-    expect(
-      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/'),
+      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/', undefined, undefined, 101),
     ).toBe(false)
     expect(
-      store.checkPermission('ws_2', 'notifications', 'https://eb.meituan.com/'),
-    ).toBe(true)
+      store.checkPermission('ws_1', 'notifications', 'http://localhost:5173/', undefined, undefined, 101),
+    ).toBe(false)
+    expect(
+      store.checkPermission('ws_1', 'notifications', 'http://example.com/', undefined, undefined, 101),
+    ).toBe(false)
 
-    // Granting overrides denial and matches checkPermission trailing-slash origin
+    // Temporary "allow this time" grant only applies to tabKey 101, not tabKey 102 or other workspaces
+    store.grantOnce('ws_1', 101, 'https://eb.meituan.com/orders', 'notifications')
+    expect(
+      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/', undefined, undefined, 101),
+    ).toBe(true)
+    expect(
+      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/', undefined, undefined, 102),
+    ).toBe(false)
+    expect(
+      store.checkPermission('ws_2', 'notifications', 'https://eb.meituan.com/', undefined, undefined, 101),
+    ).toBe(false)
+
+    // Closing the tab clears temporary grants
+    store.clearTabTemporaryGrants(101)
+    expect(
+      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/', undefined, undefined, 101),
+    ).toBe(false)
+
+    // Explicit workspace grant applies across tabs in ws_1 only, and explicit denial blocks
     store.grant('ws_1', 'https://eb.meituan.com/orders', 'notifications')
-    expect(store.getDecision('ws_1', 'https://eb.meituan.com/', 'notifications')).toBe('granted')
+    expect(store.getDecision('ws_1', 'https://eb.meituan.com/', 'notifications', 102)).toBe('granted')
     expect(
-      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/'),
+      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/', undefined, undefined, 102),
     ).toBe(true)
+
+    store.deny('ws_1', 'https://eb.meituan.com/orders', 'notifications')
+    expect(store.getDecision('ws_1', 'https://eb.meituan.com/', 'notifications', 102)).toBe('denied')
+    expect(
+      store.checkPermission('ws_1', 'notifications', 'https://eb.meituan.com/', undefined, undefined, 102),
+    ).toBe(false)
   })
 
   it('keeps sensitive permissions fail-closed until granted and isolates grants per workspace', () => {

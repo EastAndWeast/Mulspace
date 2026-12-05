@@ -130,6 +130,8 @@ export function SecurityGuardDialog({
   const hasCustomAdvanced = Boolean(
     selectedWs.isolation.userAgent?.trim() || selectedWs.isolation.acceptLanguage?.trim(),
   )
+  const isWindowsHost =
+    typeof navigator !== 'undefined' && /win/i.test(navigator.platform || navigator.userAgent)
 
   return (
     <Dialog
@@ -208,6 +210,20 @@ export function SecurityGuardDialog({
             <Trash2 size={13} />
             清除数据
           </Button>
+        </div>
+
+        <div className="wb-setting-row" style={{ alignItems: 'flex-start', gap: 10 }}>
+          <div className="wb-setting-row__main" style={{ flex: 1 }}>
+            <span className="wb-setting-row__title">通行密钥 / 安全密钥（WebAuthn）</span>
+            <span className="wb-setting-row__sub">
+              {isWindowsHost
+                ? '当前系统支持原生 Windows Hello 通行密钥与安全密钥验证。'
+                : '为避免 macOS / Linux 缺少原生 Passkey 弹窗导致微软 / Outlook 等登录挂起，已通过 Permissions-Policy 默认禁用 WebAuthn；请改用密码、动态口令（TOTP）或短信验证码登录。'}
+            </span>
+          </div>
+          <Badge tone={isWindowsHost ? 'primary' : 'neutral'}>
+            {isWindowsHost ? 'Windows Hello 可用' : '已禁用 (macOS / Linux)'}
+          </Badge>
         </div>
       </div>
 

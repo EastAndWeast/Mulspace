@@ -28,10 +28,17 @@ const DEFAULT_TTL_SECONDS = 300
 
 const PULL_RATE_WINDOW_MS = 60_000
 const PULL_RATE_MAX_PER_IP = 15
+const PULL_RATE_MAX_PER_SUBNET = 80
 const PUSH_RATE_WINDOW_MS = 60_000
 const PUSH_RATE_MAX_PER_IP = 10
+const PUSH_RATE_MAX_PER_SUBNET = 60
+const GLOBAL_PUSH_RATE_MAX = 600
+const SLOT_RATE_WINDOW_MS = 60_000
+const SLOT_RATE_MAX_PER_CODE = 15
 const VAULT_CREATE_WINDOW_MS = 60 * 60 * 1000
 const VAULT_CREATE_MAX_PER_IP = 5
+const VAULT_CREATE_MAX_PER_SUBNET = 50
+const GLOBAL_VAULT_CREATE_MAX = 250
 const VAULT_AUTH_FAIL_WINDOW_MS = 60_000
 const VAULT_AUTH_FAIL_MAX_PER_IP = 15
 const VAULT_IDLE_TTL_MS = 90 * 24 * 60 * 60 * 1000
@@ -77,9 +84,44 @@ function extractBearerToken(request: Request): string | null {
   return match?.[1] ?? null
 }
 
+/** Normalizes client IPs and aggregates IPv6 addresses to /64 prefixes to prevent address-rotation bypass. */
+export function normalizeClientIpKey(rawIp: string): string {
+  const cleaned = rawIp.trim().replace(/^\[|\]$/g, '').split('%')[0]?.toLowerCase() || ''
+  if (!cleaned) return 'unknown'
+  const v4Mapped = /^::ffff:(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/.exec(cleaned)
+  if (v4Mapped?.[1]) return v4Mapped[1]
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(cleaned)) return cleaned
+  if (!cleaned.includes(':')) return cleaned
+
+  const halves = cleaned.split('::')
+  if (halves.length > 2) return cleaned
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : []
+  const right = halves[1] ? halves[1].split(':').filter(Boolean) : []
+  const missing = 8 - (left.length + right.length)
+  if (missing < 0) return cleaned
+  const groups = [
+    ...left,
+    ...Array.from({ length: missing }, () => '0'),
+    ...right,
+  ].slice(0, 8)
+  const prefix = groups
+    .slice(0, 4)
+    .map((g) => g.padStart(4, '0'))
+    .join(':')
+  return `${prefix}::/64`
+}
+
+export function getClientSubnetKey(rawIp: string): string {
+  const norm = normalizeClientIpKey(rawIp)
+  const v4 = /^(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}$/.exec(norm)
+  if (v4?.[1]) return `${v4[1]}.0/24`
+  return norm
+}
+
 function getClientIp(request: Request): string {
   // Trust only Cloudflare's verified edge header; never read spoofable X-Forwarded-For / X-Real-IP.
-  return request.headers.get('CF-Connecting-IP')?.trim() || 'unknown'
+  const raw = request.headers.get('CF-Connecting-IP')?.trim() || 'unknown'
+  return normalizeClientIpKey(raw)
 }
 
 async function readBoundedText(
@@ -360,6 +402,13 @@ export class RateLimiterDO extends DurableObject<Env> {
     await this.ctx.storage.setAlarm(now + RATE_EVENT_RETENTION_MS)
   }
 
+  async releaseLatest(bucket: string): Promise<void> {
+    this.ctx.storage.sql.exec(
+      'DELETE FROM events WHERE id = (SELECT id FROM events WHERE bucket = ? ORDER BY id DESC LIMIT 1)',
+      bucket,
+    )
+  }
+
   async alarm(): Promise<void> {
     const cutoff = Date.now() - RATE_EVENT_RETENTION_MS
     this.ctx.storage.sql.exec('DELETE FROM events WHERE ts <= ?', cutoff)
@@ -379,15 +428,18 @@ export default {
     }
 
     const clientIp = getClientIp(request)
+    const subnetKey = getClientSubnetKey(clientIp)
     const limiter = env.RATE_LIMITER.getByName(clientIp)
+    const subnetLimiter = env.RATE_LIMITER.getByName(`subnet:${subnetKey}`)
+    const globalLimiter = env.RATE_LIMITER.getByName('__global__')
 
     if (request.method === 'POST' && url.pathname === '/v1/sync/push') {
-      const allowed = await limiter.checkAndRecord(
-        'push',
-        PUSH_RATE_MAX_PER_IP,
-        PUSH_RATE_WINDOW_MS,
-      )
-      if (!allowed) {
+      const [ipAllowed, subnetAllowed, globalAllowed] = await Promise.all([
+        limiter.checkAndRecord('push', PUSH_RATE_MAX_PER_IP, PUSH_RATE_WINDOW_MS),
+        subnetLimiter.checkAndRecord('push-subnet', PUSH_RATE_MAX_PER_SUBNET, PUSH_RATE_WINDOW_MS),
+        globalLimiter.checkAndRecord('push-global', GLOBAL_PUSH_RATE_MAX, PUSH_RATE_WINDOW_MS),
+      ])
+      if (!ipAllowed || !subnetAllowed || !globalAllowed) {
         return jsonResponse({ error: '推送配对码过于频繁，请 1 分钟后再试' }, 429)
       }
 
@@ -410,6 +462,12 @@ export default {
       if (typeof body.slotId !== 'string' || !SLOT_ID_RE.test(body.slotId)) {
         return jsonResponse({ error: '无效的 slotId' }, 400)
       }
+      const codeLimiter = env.RATE_LIMITER.getByName(`slot:${body.slotId}`)
+      if (
+        !(await codeLimiter.checkAndRecord('slot-op', SLOT_RATE_MAX_PER_CODE, SLOT_RATE_WINDOW_MS))
+      ) {
+        return jsonResponse({ error: '该配对口令操作过于频繁，请稍后再试' }, 429)
+      }
       if (!body.envelope || typeof body.envelope !== 'object') {
         return jsonResponse({ error: '缺少加密信封 envelope' }, 400)
       }
@@ -425,12 +483,11 @@ export default {
     }
 
     if (request.method === 'POST' && url.pathname === '/v1/sync/pull') {
-      const allowed = await limiter.checkAndRecord(
-        'pull',
-        PULL_RATE_MAX_PER_IP,
-        PULL_RATE_WINDOW_MS,
-      )
-      if (!allowed) {
+      const [ipAllowed, subnetAllowed] = await Promise.all([
+        limiter.checkAndRecord('pull', PULL_RATE_MAX_PER_IP, PULL_RATE_WINDOW_MS),
+        subnetLimiter.checkAndRecord('pull-subnet', PULL_RATE_MAX_PER_SUBNET, PULL_RATE_WINDOW_MS),
+      ])
+      if (!ipAllowed || !subnetAllowed) {
         return jsonResponse({ error: '尝试过于频繁，请 1 分钟后再试' }, 429)
       }
 
@@ -448,6 +505,12 @@ export default {
 
       if (typeof body.slotId !== 'string' || !SLOT_ID_RE.test(body.slotId)) {
         return jsonResponse({ error: '无效的 slotId' }, 400)
+      }
+      const codeLimiter = env.RATE_LIMITER.getByName(`slot:${body.slotId}`)
+      if (
+        !(await codeLimiter.checkAndRecord('slot-op', SLOT_RATE_MAX_PER_CODE, SLOT_RATE_WINDOW_MS))
+      ) {
+        return jsonResponse({ error: '该配对口令尝试过于频繁，请 1 分钟后再试' }, 429)
       }
 
       const slotStub = env.SYNC_SLOTS.getByName(body.slotId)
@@ -521,15 +584,40 @@ export default {
             : 1
         const force = body.force === true
 
+        let reservedCreateQuota = false
         if (expectedRevision === 0) {
-          const blockedCreate = await limiter.isBlocked(
+          // Atomically reserve creation quotas inside Durable Objects before calling SyncVaultDO
+          // so concurrent creates cannot race past isBlocked().
+          const ipAllowed = await limiter.checkAndRecord(
             'vault-create',
             VAULT_CREATE_MAX_PER_IP,
             VAULT_CREATE_WINDOW_MS,
           )
-          if (blockedCreate) {
+          if (!ipAllowed) {
             return jsonResponse({ error: '创建同步库过于频繁，请稍后再试' }, 429)
           }
+          const subnetAllowed = await subnetLimiter.checkAndRecord(
+            'vault-create-subnet',
+            VAULT_CREATE_MAX_PER_SUBNET,
+            VAULT_CREATE_WINDOW_MS,
+          )
+          if (!subnetAllowed) {
+            await limiter.releaseLatest('vault-create')
+            return jsonResponse({ error: '当前网段创建同步库过于频繁，请稍后再试' }, 429)
+          }
+          const globalAllowed = await globalLimiter.checkAndRecord(
+            'vault-create-global',
+            GLOBAL_VAULT_CREATE_MAX,
+            VAULT_CREATE_WINDOW_MS,
+          )
+          if (!globalAllowed) {
+            await Promise.all([
+              limiter.releaseLatest('vault-create'),
+              subnetLimiter.releaseLatest('vault-create-subnet'),
+            ])
+            return jsonResponse({ error: '全局新建同步库已达临时上限，请稍后再试' }, 429)
+          }
+          reservedCreateQuota = true
         }
 
         const res = await vaultStub.putVault(
@@ -539,10 +627,15 @@ export default {
           force,
           JSON.stringify(body.envelope),
         )
+        if (reservedCreateQuota && !res.created) {
+          await Promise.all([
+            limiter.releaseLatest('vault-create'),
+            subnetLimiter.releaseLatest('vault-create-subnet'),
+            globalLimiter.releaseLatest('vault-create-global'),
+          ])
+        }
         if (res.status === 403) {
           await limiter.record('vault-auth-fail', VAULT_AUTH_FAIL_WINDOW_MS)
-        } else if (res.created) {
-          await limiter.record('vault-create', VAULT_CREATE_WINDOW_MS)
         }
         return jsonResponse(res.payload, res.status)
       }

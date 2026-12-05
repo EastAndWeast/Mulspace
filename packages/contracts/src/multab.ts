@@ -4,6 +4,31 @@ export type MultabSearchEngineId = SearchEngineId
 export type MultabViewMode = 'icons' | 'cards'
 export type MultabWallpaperAutoRotate = 'off' | 'newtab' | 'hourly' | 'daily'
 
+export const HOME_CATEGORY_ID = 'cat_home'
+
+export type MultabRolePackId = 'general' | 'trade' | 'hotel' | 'qa' | 'product'
+
+export interface MultabRolePackInfo {
+  id: MultabRolePackId
+  name: string
+  subtitle: string
+  icon: string
+  badge: string
+  categories: Array<{
+    name: string
+    icon: string
+    sampleTitles: string[]
+    itemCount: number
+  }>
+}
+
+export interface ApplyMultabRolePacksResult {
+  state: MultabState
+  addedCategories: number
+  addedItems: number
+  skippedDuplicates: number
+}
+
 export interface WallpaperPresetInfo {
   id: string
   name: string
@@ -57,11 +82,14 @@ export interface MultabState {
   widgetsHidden?: boolean
   wallpaperEnabled?: boolean
   bingWallpaperEnabled?: boolean
+  bingDefaultVersion?: number
   wallpaperId?: string
   wallpaperAutoRotate?: MultabWallpaperAutoRotate
   wallpaperLastRotatedAt?: number
   wallpaperCustomFile?: string | null
   notes?: string
+  appliedRolePacks?: MultabRolePackId[]
+  roleOnboardingDismissed?: boolean
   syncRelayUrl?: string
   lastSyncedAt?: number
   syncVault?: MultabSyncVaultRecord | null
@@ -99,6 +127,7 @@ export interface MultabPrefsPatch {
   wallpaperLastRotatedAt?: number
   wallpaperCustomFile?: string | null
   notes?: string
+  roleOnboardingDismissed?: boolean
   syncRelayUrl?: string
 }
 

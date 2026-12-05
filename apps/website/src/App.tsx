@@ -6,17 +6,29 @@ import { FooterSection } from './components/FooterSection'
 import { useReleaseDownload } from './hooks/useReleaseDownload'
 
 export function App() {
-  const { primaryDownload, platformLinks } = useReleaseDownload()
+  const { detectedOs, primaryDownload, macDownloads, winDownload, platformLinks } =
+    useReleaseDownload()
 
   return (
     <>
-      <Navbar primaryDownload={primaryDownload} />
+      <Navbar detectedOs={detectedOs} primaryDownload={primaryDownload} />
       <main>
-        <HeroSection primaryDownload={primaryDownload} platformLinks={platformLinks} />
+        <HeroSection
+          detectedOs={detectedOs}
+          primaryDownload={primaryDownload}
+          macDownloads={macDownloads}
+          winDownload={winDownload}
+          platformLinks={platformLinks}
+        />
         <ScenariosSection />
         <AiSection />
       </main>
-      <FooterSection primaryDownload={primaryDownload} platformLinks={platformLinks} />
+      <FooterSection
+        detectedOs={detectedOs}
+        macDownloads={macDownloads}
+        winDownload={winDownload}
+        platformLinks={platformLinks}
+      />
     </>
   )
 }

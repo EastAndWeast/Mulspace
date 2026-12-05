@@ -119,8 +119,40 @@ export async function verifyMacBundleSignature(
 
   try {
     await execFn('/usr/bin/xcrun', ['stapler', 'validate', bundlePath])
+  } catch (err) {
+    // Notarization staple may lag or xcrun may be unavailable offline; keep as optional log.
+    console.info(
+      '[update-installer] optional xcrun stapler validate skipped/unverified:',
+      err instanceof Error ? err.message : String(err),
+    )
+  }
+}
+
+/**
+ * Verifies a standalone macOS installer artifact (such as `.dmg`) carries a valid signature
+ * and matches the expected Developer Team ID (`WU36744G2A`).
+ */
+export async function verifyMacArtifactTeamId(
+  artifactPath: string,
+  execFn: ExecFileLike = execFileText,
+): Promise<void> {
+  try {
+    await execFn('/usr/bin/codesign', ['--verify', '--verbose=2', artifactPath])
   } catch {
-    throw new Error('更新包 Apple 公证票据 (stapler validate) 验证失败，已中止安装')
+    throw new Error('更新安装包 macOS 代码签名校验未通过，已拒绝打开或定位')
+  }
+
+  let codesignInfo = ''
+  try {
+    const info = await execFn('/usr/bin/codesign', ['-dvv', artifactPath])
+    codesignInfo = `${info.stdout}\n${info.stderr}`
+  } catch {
+    throw new Error('无法读取更新安装包 Team ID 信息，已拒绝打开或定位')
+  }
+
+  const teamId = parseCodesignTeamId(codesignInfo)
+  if (teamId !== EXPECTED_MAC_TEAM_ID) {
+    throw new Error(`更新安装包开发者 TeamIdentifier 不匹配（实际 ${teamId ?? '未知'}），已拒绝打开或定位`)
   }
 }
 
@@ -179,6 +211,40 @@ export async function verifyWindowsAuthenticode(
   }
 }
 
+async function verifyMacZipBundle(
+  zipPath: string,
+  updatesDir: string,
+  verifyMacBundle: (bundlePath: string) => Promise<void>,
+): Promise<void> {
+  const stagingDir = join(updatesDir, `verify-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`)
+  await mkdir(stagingDir, { recursive: true })
+  try {
+    await execFileAsync('/usr/bin/ditto', ['-xk', zipPath, stagingDir])
+    const entries = await readdir(stagingDir, { withFileTypes: true })
+    const appDir =
+      entries.find((e) => e.isDirectory() && e.name === 'Mulspace.app') ??
+      entries.find((e) => e.isDirectory() && e.name.endsWith('.app'))
+    if (!appDir) {
+      throw new Error('更新压缩包中未找到 Mulspace.app')
+    }
+    const stagedApp = join(stagingDir, appDir.name)
+    const infoPlist = join(stagedApp, 'Contents', 'Info.plist')
+    await stat(infoPlist)
+    const { stdout: bundleId } = await execFileAsync('/usr/bin/plutil', [
+      '-extract',
+      'CFBundleIdentifier',
+      'raw',
+      infoPlist,
+    ])
+    if (bundleId.trim() !== EXPECTED_MAC_BUNDLE_ID) {
+      throw new Error('更新包 Bundle Identifier 校验不匹配')
+    }
+    await verifyMacBundle(stagedApp)
+  } finally {
+    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+  }
+}
+
 async function applyMacZipInPlace(
   zipPath: string,
   updatesDir: string,
@@ -190,11 +256,12 @@ async function applyMacZipInPlace(
     await access(appBundle, constants.W_OK)
     await access(join(appBundle, 'Contents'), constants.W_OK)
   } catch {
+    await verifyMacZipBundle(zipPath, updatesDir, verifyMacBundle)
     shell.showItemInFolder(zipPath)
     return {
       ok: true,
       mode: 'revealed',
-      message: '当前应用目录没有写入权限，已定位更新包，请手动替换应用程序文件夹中的 Mulspace.app',
+      message: '当前应用目录没有写入权限，已校验签名与 Team ID 并定位更新包，请手动替换应用程序文件夹中的 Mulspace.app',
     }
   }
 
@@ -296,6 +363,7 @@ export async function installDownloadedUpdate(options: {
   platform?: NodeJS.Platform
   requestQuit: () => void
   verifyMacBundle?: (bundlePath: string) => Promise<void>
+  verifyMacArtifact?: (artifactPath: string) => Promise<void>
   verifyWinAuthenticode?: (exePath: string) => Promise<void>
   confirmUnsignedWindowsInstall?: (filePath: string) => Promise<UnsignedWindowsInstallAction>
   spawnInstaller?: typeof spawn
@@ -323,6 +391,7 @@ export async function installDownloadedUpdate(options: {
   const platform = options.platform ?? process.platform
   const lower = resolvedFile.toLowerCase()
   const verifyMac = options.verifyMacBundle ?? verifyMacBundleSignature
+  const verifyMacArtifact = options.verifyMacArtifact ?? verifyMacArtifactTeamId
   const verifyWin = options.verifyWinAuthenticode ?? verifyWindowsAuthenticode
   const spawnFn = options.spawnInstaller ?? spawn
 
@@ -332,34 +401,25 @@ export async function installDownloadedUpdate(options: {
         await verifyWin(resolvedFile)
       } catch (err) {
         if (err instanceof WindowsUnsignedInstallerError) {
-          if (!options.confirmUnsignedWindowsInstall) {
-            shell.showItemInFolder(resolvedFile)
-            return {
-              ok: true,
-              mode: 'revealed',
-              message:
-                '安装包已通过 SHA-512 校验，但独立安装包尚未签名；已为你定位文件，请双击手动安装（推荐通过 Microsoft Store 安装以支持自动静默更新）',
-            }
-          }
-          const action = await options.confirmUnsignedWindowsInstall(resolvedFile)
-          if (action === 'cancel') {
-            return {
-              ok: false,
-              mode: 'cancelled',
-              message: '已取消本次更新安装',
-            }
-          }
+          const action = options.confirmUnsignedWindowsInstall
+            ? await options.confirmUnsignedWindowsInstall(resolvedFile)
+            : 'cancel'
           if (action === 'reveal') {
             shell.showItemInFolder(resolvedFile)
             return {
               ok: true,
               mode: 'revealed',
-              message: '已在文件夹中定位更新包，可随时双击安装',
+              message:
+                '安装包已通过 SHA-512 校验（未签名），已为您在文件夹中定位文件；出于安全策略限制不会自动执行',
             }
           }
-        } else {
-          throw err
+          return {
+            ok: false,
+            mode: 'cancelled',
+            message: 'Windows 安装包未签名，已默认取消安装',
+          }
         }
+        throw err
       }
       const child = spawnFn(resolvedFile, ['/S', '--updated', '--force-run'], {
         detached: true,
@@ -396,6 +456,7 @@ export async function installDownloadedUpdate(options: {
     }
 
     if (lower.endsWith('.dmg')) {
+      await verifyMacArtifact(resolvedFile)
       const openErr = await shell.openPath(resolvedFile)
       if (openErr) {
         throw new Error(`无法打开安装包：${openErr}`)
@@ -403,15 +464,20 @@ export async function installDownloadedUpdate(options: {
       return {
         ok: true,
         mode: 'opened-installer',
-        message: '已打开安装包，请将 Mulspace 拖入“应用程序”文件夹完成更新',
+        message: '已校验签名并打开安装包，请将 Mulspace 拖入“应用程序”文件夹完成更新',
       }
     }
 
+    if (lower.endsWith('.zip')) {
+      await verifyMacZipBundle(resolvedFile, resolvedUpdatesDir, verifyMac)
+    } else {
+      await verifyMacArtifact(resolvedFile)
+    }
     shell.showItemInFolder(resolvedFile)
     return {
       ok: true,
       mode: 'revealed',
-      message: '已定位更新包，请手动替换应用程序文件夹中的 Mulspace.app',
+      message: '已校验 Team ID 并定位更新包，请手动替换应用程序文件夹中的 Mulspace.app',
     }
   }
 

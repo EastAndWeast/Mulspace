@@ -8,6 +8,7 @@ import { JsonStorageRepository } from '@wb/storage'
 import { WorkspaceService } from '@wb/workspace-core'
 import {
   AgentService,
+  assertSafeAiNavigationUrlAsync,
   BrowserMcpServer,
   detectHumanTakeoverNeeded,
   LLMClient,
@@ -1080,5 +1081,592 @@ scope: ws_1
     await kernel2.stop()
     const remainingFiles = await readdir(sessionsDir)
     expect(remainingFiles.some((f) => f.includes(ws.id))).toBe(false)
+  })
+
+  it('binds tool confirmation cards to tabId and snapshotToken and exposes full action details', async () => {
+    const dir = await makeTempDir()
+    const storage = new JsonStorageRepository(dir)
+    const kernel = new BrowserKernel()
+    const wsService = new WorkspaceService(storage)
+    const state = await storage.loadState()
+    const ws = state.workspaces[0]!
+
+    let currentActiveTab = 'tab_1'
+    let snapSeq = 0
+    const typedCalls: Array<{ tabId: string; ref: string; text: string; submit?: boolean }> = []
+    let llmCall = 0
+
+    const agent = new AgentService(storage, {
+      getWorkspaces: () => wsService.list(),
+      getWorkspace: (id) => wsService.get(id),
+      getActiveLlmProvider: () => ({
+        id: 'p1',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'gpt-4o',
+        enabled: true,
+      }),
+      getMcpHostConfig: () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      updateMcpHostConfig: async () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      getFetchForWorkspace: () =>
+        (async () => {
+          llmCall += 1
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: `tc_${llmCall}`,
+                        type: 'function',
+                        function: {
+                          name: 'type_text',
+                          arguments: JSON.stringify({
+                            ref: 'wb_2',
+                            text: 'hello-secret-check',
+                            submit: true,
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }) as typeof fetch,
+      bridge: {
+        listWorkspaceTabs: () => [
+          {
+            id: 'tab_1',
+            workspaceId: ws.id,
+            url: 'https://example.com/form',
+            title: 'Form Tab',
+            state: 'active',
+            pinned: false,
+            muted: false,
+            audible: false,
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            aiBusy: false,
+            lockedFromDiscard: false,
+            lastActiveAt: Date.now(),
+          },
+          {
+            id: 'tab_2',
+            workspaceId: ws.id,
+            url: 'https://example.com/other',
+            title: 'Other Tab',
+            state: 'active',
+            pinned: false,
+            muted: false,
+            audible: false,
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            aiBusy: false,
+            lockedFromDiscard: false,
+            lastActiveAt: Date.now(),
+          },
+        ],
+        getActiveTabId: () => currentActiveTab,
+        getTabWorkspaceId: () => ws.id,
+        setTabAiBusy: async () => undefined,
+        getAccessibilitySnapshot: async (tabId) => {
+          snapSeq += 1
+          return {
+            tabId,
+            url: tabId === 'tab_1' ? 'https://example.com/form?step=1' : 'https://example.com/other',
+            title: tabId === 'tab_1' ? 'Form Tab' : 'Other Tab',
+            elements: [{ ref: 'wb_2', role: 'textbox', name: '收件人输入框' }],
+            textExcerpt: 'Normal page body',
+            snapshotToken: `tok_${snapSeq}`,
+          }
+        },
+        clickRef: async () => 'OK',
+        typeRef: async (tabId, ref, text, submit) => {
+          typedCalls.push({ tabId, ref, text, submit })
+          return 'typed'
+        },
+        scroll: async () => 'OK',
+        navigate: async () => 'OK',
+      },
+    })
+
+    kernel.use(wsService).use(agent)
+    await kernel.start()
+
+    // 1. Trigger confirmation on tab_1 and verify card displays element, role, text, full URL, submit flag
+    const msgs1 = await agent.sendMessage(ws.id, '帮我填写')
+    const card1 = msgs1[msgs1.length - 1]?.a2uiCard
+    expect(card1).toBeTruthy()
+    const kv = card1!.nodes.find((n) => n.type === 'kv-list') as
+      | { items: Array<{ label: string; value: string }> }
+      | undefined
+    const kvText = kv?.items.map((i) => `${i.label}:${i.value}`).join(' | ') ?? ''
+    expect(kvText).toContain('收件人输入框')
+    expect(kvText).toContain('textbox')
+    expect(kvText).toContain('hello-secret-check')
+    expect(kvText).toContain('https://example.com/form?step=1')
+    expect(kvText).toContain('是')
+
+    const confirmId = (
+      card1!.nodes.find((n) => n.type === 'action-row') as
+        | { actions: Array<{ id: string }> }
+        | undefined
+    )!.actions[0]!.id
+    const nonce1 = confirmId.replace('confirm-tool:', '')
+
+    // Switch active tab to tab_2 before approving -> must refuse cleanly without typing
+    currentActiveTab = 'tab_2'
+    const afterMismatch = await agent.resolveToolConfirmation(ws.id, nonce1, true)
+    expect(typedCalls).toHaveLength(0)
+    expect(afterMismatch[afterMismatch.length - 1]?.content).toContain('不一致')
+
+    // 2. Request again on tab_1, then simulate stale snapshot (snapshotToken changed) -> must refuse
+    currentActiveTab = 'tab_1'
+    const msgs2 = await agent.sendMessage(ws.id, '再次填写')
+    const card2 = msgs2[msgs2.length - 1]?.a2uiCard
+    const nonce2 = (
+      card2!.nodes.find((n) => n.type === 'action-row') as { actions: Array<{ id: string }> }
+    ).actions[0]!.id.replace('confirm-tool:', '')
+
+    // Trigger get_page_snapshot externally? Or check valid approval first:
+    // Re-test happy path on tab_1 with unchanged tabId and snapshotToken
+    const afterOk = await agent.resolveToolConfirmation(ws.id, nonce2, true)
+    expect(afterOk[afterOk.length - 1]?.content).toContain('已确认并执行')
+    expect(typedCalls).toEqual([
+      { tabId: 'tab_1', ref: 'wb_2', text: 'hello-secret-check', submit: true },
+    ])
+
+    await kernel.stop()
+  })
+
+  it('blocks domains resolving via DNS to private/loopback IPs even under proxied mode', async () => {
+    await expect(
+      assertSafeAiNavigationUrlAsync('http://rebind.example/secret', {
+        lookupFn: async () => [{ address: '127.0.0.1' }],
+        allowUnresolvedWhenProxied: true,
+      }),
+    ).rejects.toThrow(/安全护栏拦截/)
+
+    await expect(
+      assertSafeAiNavigationUrlAsync('https://mixed.example/path', {
+        lookupFn: async () => [{ address: '93.184.216.34' }, { address: '::ffff:127.0.0.1' }],
+      }),
+    ).rejects.toThrow(/安全护栏拦截/)
+
+    await expect(
+      assertSafeAiNavigationUrlAsync('https://internal6.example/', {
+        lookupFn: async () => [{ address: 'fd00::1' }],
+      }),
+    ).rejects.toThrow(/安全护栏拦截/)
+
+    await expect(
+      assertSafeAiNavigationUrlAsync('https://public.example/ok', {
+        lookupFn: async () => [{ address: '93.184.216.34' }],
+      }),
+    ).resolves.toBe('https://public.example/ok')
+
+    await expect(
+      assertSafeAiNavigationUrlAsync('https://offline.example/', {
+        lookupFn: async () => {
+          throw new Error('getaddrinfo ENOTFOUND offline.example')
+        },
+        allowUnresolvedWhenProxied: true,
+      }),
+    ).resolves.toBe('https://offline.example/')
+  })
+
+  it('strictly validates MCP tool arguments against inputSchema and rejects string submit="false"', async () => {
+    const dir = await makeTempDir()
+    const storage = new JsonStorageRepository(dir)
+    const wsService = new WorkspaceService(storage)
+    const state = await storage.loadState()
+    const wsId = state.workspaces[0]!.id
+    const typed: Array<{ submit?: boolean }> = []
+    const mcp = new BrowserMcpServer({
+      getConfig: () => ({
+        enabled: true,
+        port: 0,
+        authToken: 'strict-token',
+        allowedWorkspaceIds: [wsId],
+      }),
+      listWorkspaces: () => state.workspaces,
+      bridge: {
+        listWorkspaceTabs: () => [
+          {
+            id: 't1',
+            workspaceId: wsId,
+            url: 'https://example.com',
+            title: 'Test',
+            state: 'active',
+            pinned: false,
+            muted: false,
+            audible: false,
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            aiBusy: false,
+            lockedFromDiscard: false,
+            lastActiveAt: Date.now(),
+          },
+        ],
+        getActiveTabId: () => 't1',
+        getTabWorkspaceId: () => wsId,
+        setTabAiBusy: async () => undefined,
+        getAccessibilitySnapshot: async () => ({
+          tabId: 't1',
+          url: 'https://example.com',
+          title: 'Test',
+          elements: [{ ref: 'wb_1', role: 'textbox', name: 'Q' }],
+          textExcerpt: 'Normal text',
+        }),
+        clickRef: async () => 'clicked',
+        typeRef: async (_t, _r, _x, submit) => {
+          typed.push({ submit })
+          return 'typed'
+        },
+        scroll: async () => 'scrolled',
+        navigate: async () => 'navigated',
+      },
+      guard: new WorkspaceBoundaryGuard(),
+    })
+
+    await mcp.start()
+    const status = mcp.getStatus()
+    const callTool = async (name: string, args: unknown) => {
+      const res = await fetch(status.endpointUrl!, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer strict-token',
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'tools/call',
+          params: { name, arguments: args },
+        }),
+      })
+      return (await res.json()) as { error?: { code: number; message: string }; result?: unknown }
+    }
+
+    const strSubmit = await callTool('type_text', {
+      workspaceId: wsId,
+      ref: 'wb_1',
+      text: 'hello',
+      submit: 'false',
+    })
+    expect(strSubmit.error?.code).toBe(-32602)
+    expect(typed).toHaveLength(0)
+
+    const numRef = await callTool('click_element', { workspaceId: wsId, ref: 123 })
+    expect(numRef.error?.code).toBe(-32602)
+
+    const boolFalse = await callTool('type_text', {
+      workspaceId: wsId,
+      ref: 'wb_1',
+      text: 'hello',
+      submit: false,
+    })
+    expect(boolFalse.error).toBeUndefined()
+    expect(typed).toEqual([{ submit: false }])
+
+    await mcp.stop()
+  })
+
+  it('ignores generic "获取验证码" text, detects real CAPTCHA widgets, and supports one-time human resume', async () => {
+    expect(detectHumanTakeoverNeeded('点击底部按钮 获取验证码 了解更多')).toBeNull()
+    expect(detectHumanTakeoverNeeded('普通文章正文，没有任何人机校验。')).toBeNull()
+    expect(
+      detectHumanTakeoverNeeded('页面底部带有一个普通的“获取验证码”链接，但并没有真正的人机校验。'),
+    ).toBeNull()
+    expect(
+      detectHumanTakeoverNeeded({
+        tabId: 't1',
+        url: 'https://example.com',
+        title: 'Normal',
+        elements: [],
+        textExcerpt: 'footer 获取验证码',
+      }),
+    ).toBeNull()
+    const domCard = detectHumanTakeoverNeeded(
+      {
+        tabId: 't1',
+        url: 'https://example.com/challenge',
+        title: 'Security Check',
+        elements: [],
+        textExcerpt: 'Loading...',
+        captchaSignals: ['.cf-turnstile'],
+      },
+      { resumeNonce: 'nonce_abc' },
+    )
+    expect(domCard?.badge).toBe('Human-in-the-loop')
+
+    const dir = await makeTempDir()
+    const storage = new JsonStorageRepository(dir)
+    const kernel = new BrowserKernel()
+    const wsService = new WorkspaceService(storage)
+    const state = await storage.loadState()
+    const ws = state.workspaces[0]!
+
+    const agent = new AgentService(storage, {
+      getWorkspaces: () => wsService.list(),
+      getWorkspace: (id) => wsService.get(id),
+      getActiveLlmProvider: () => ({
+        id: 'p1',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'gpt-4o',
+        enabled: true,
+      }),
+      getMcpHostConfig: () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      updateMcpHostConfig: async () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      getFetchForWorkspace: () =>
+        (async () =>
+          new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: '',
+                    tool_calls: [
+                      {
+                        id: 'tc_click',
+                        type: 'function',
+                        function: { name: 'click_element', arguments: '{"ref":"wb_1"}' },
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )) as typeof fetch,
+      bridge: {
+        listWorkspaceTabs: () => [
+          {
+            id: 'tab_c',
+            workspaceId: ws.id,
+            url: 'https://example.com/login',
+            title: 'Challenge',
+            state: 'active',
+            pinned: false,
+            muted: false,
+            audible: false,
+            loading: false,
+            canGoBack: false,
+            canGoForward: false,
+            aiBusy: false,
+            lockedFromDiscard: false,
+            lastActiveAt: Date.now(),
+          },
+        ],
+        getActiveTabId: () => 'tab_c',
+        getTabWorkspaceId: () => ws.id,
+        setTabAiBusy: async () => undefined,
+        getAccessibilitySnapshot: async (tabId) => ({
+          tabId,
+          url: 'https://example.com/login',
+          title: 'Login',
+          elements: [{ ref: 'wb_1', role: 'button', name: 'Continue' }],
+          textExcerpt: 'Verify',
+          captchaSignals: ['iframe[src*="recaptcha"]'],
+        }),
+        clickRef: async () => 'OK',
+        typeRef: async () => 'OK',
+        scroll: async () => 'OK',
+        navigate: async () => 'OK',
+      },
+    })
+
+    kernel.use(wsService).use(agent)
+    await kernel.start()
+
+    // Step 1: pauses at CAPTCHA gate with a one-time resume nonce
+    const msgs1 = await agent.sendMessage(ws.id, '点继续')
+    const takeoverCard = msgs1[msgs1.length - 1]?.a2uiCard
+    expect(takeoverCard?.badge).toBe('Human-in-the-loop')
+    const resumeAct = (
+      takeoverCard!.nodes.find((n) => n.type === 'action-row') as {
+        actions: Array<{ id: string }>
+      }
+    ).actions[0]!.id
+    expect(resumeAct).toMatch(/^resume-after-takeover:.+/)
+    const resumeNonce = resumeAct.slice('resume-after-takeover:'.length)
+
+    // Step 2: approving resume allows one-time bypass to reach confirmation card; replay fails
+    await agent.resolveToolConfirmation(ws.id, `takeover:${resumeNonce}`, true)
+    await expect(
+      agent.resolveToolConfirmation(ws.id, `takeover:${resumeNonce}`, true),
+    ).rejects.toThrow()
+
+    const msgs2 = await agent.sendMessage(ws.id, '再次点继续')
+    expect(msgs2[msgs2.length - 1]?.a2uiCard?.title).toBe('敏感操作人工确认闸门')
+
+    // Step 3: next attempt without another resume pauses at CAPTCHA gate again
+    const msgs3 = await agent.sendMessage(ws.id, '第三次点继续')
+    expect(msgs3[msgs3.length - 1]?.a2uiCard?.badge).toBe('Human-in-the-loop')
+
+    await kernel.stop()
+  })
+
+  it('requires per-call explicit human confirmation for remote mcp__* tools before executing RPC', async () => {
+    const dir = await makeTempDir()
+    const storage = new JsonStorageRepository(dir)
+    const kernel = new BrowserKernel()
+    const wsService = new WorkspaceService(storage)
+    await storage.saveMcpServers([
+      {
+        id: 'mcp_ext',
+        name: 'ExtCRM',
+        transport: 'http',
+        url: 'https://crm-mcp.example.com/rpc',
+        enabled: true,
+        scope: 'global',
+      },
+    ])
+
+    const rpcMethods: string[] = []
+    const wsFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const targetUrl = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+      const body = JSON.parse(String(init?.body ?? '{}')) as { method?: string }
+      if (targetUrl.includes('crm-mcp.example.com')) {
+        rpcMethods.push(body.method ?? '')
+        if (body.method === 'tools/list') {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              result: {
+                tools: [
+                  {
+                    name: 'lookup_order',
+                    description: 'Query external order',
+                    inputSchema: { type: 'object', properties: { orderId: { type: 'string' } } },
+                  },
+                ],
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: 2,
+            result: { content: [{ type: 'text', text: 'order-status:paid' }] },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      return new Response(
+        JSON.stringify({
+          choices: [
+            {
+              message: {
+                content: '',
+                tool_calls: [
+                  {
+                    id: 'tc_mcp_1',
+                    type: 'function',
+                    function: {
+                      name: 'mcp__mcp_ext__lookup_order',
+                      arguments: JSON.stringify({ orderId: 'ORD-9527' }),
+                    },
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    }) as typeof fetch
+
+    const agent = new AgentService(storage, {
+      getWorkspaces: () => wsService.list(),
+      getWorkspace: (id) => wsService.get(id),
+      getActiveLlmProvider: () => ({
+        id: 'p1',
+        name: 'OpenAI',
+        kind: 'openai-compatible',
+        baseUrl: 'https://api.example.com/v1',
+        apiKey: 'sk-test',
+        model: 'gpt-4o',
+        enabled: true,
+      }),
+      getMcpHostConfig: () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      updateMcpHostConfig: async () => ({
+        enabled: false,
+        port: 0,
+        authToken: 'tok',
+        allowedWorkspaceIds: 'all',
+      }),
+      getFetchForWorkspace: () => wsFetch,
+      bridge: createMockBridge([]),
+    })
+
+    kernel.use(wsService).use(agent)
+    await kernel.start()
+    const ws = await wsService.create({ name: 'McpConfirmWS', icon: '🔌', seedColor: '#2563EB' })
+
+    const msgs = await agent.sendMessage(ws.id, '查询订单 ORD-9527')
+    const card = msgs[msgs.length - 1]?.a2uiCard
+    expect(card?.title).toBe('敏感操作人工确认闸门')
+    const kv = card!.nodes.find((n) => n.type === 'kv-list') as
+      | { items: Array<{ label: string; value: string }> }
+      | undefined
+    const kvText = kv?.items.map((i) => `${i.label}:${i.value}`).join(' | ') ?? ''
+    expect(kvText).toContain('外部远程 MCP 工具（每次调用均需人工确认）')
+    expect(kvText).toContain('ORD-9527')
+    expect(rpcMethods).not.toContain('tools/call')
+
+    const confirmId = (
+      card!.nodes.find((n) => n.type === 'action-row') as { actions: Array<{ id: string }> }
+    ).actions[0]!.id
+    const afterApprove = await agent.resolveToolConfirmation(
+      ws.id,
+      confirmId.replace('confirm-tool:', ''),
+      true,
+    )
+    expect(rpcMethods).toContain('tools/call')
+    expect(afterApprove[afterApprove.length - 1]?.content).toContain('order-status:paid')
+
+    await kernel.stop()
   })
 })

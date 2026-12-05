@@ -13,6 +13,8 @@ export interface PageSnapshotResult {
   title: string
   elements: AccessibilityElementRef[]
   textExcerpt: string
+  snapshotToken?: string
+  captchaSignals?: string[]
 }
 
 export interface ICdpAutomationBridge {
@@ -28,24 +30,41 @@ export interface ICdpAutomationBridge {
 }
 
 const TAKEOVER_PATTERNS = [
-  /recaptcha/i,
-  /hcaptcha/i,
-  /turnstile/i,
+  /\brecaptcha\b/i,
+  /g-recaptcha/i,
+  /h-?captcha/i,
+  /cf-turnstile/i,
+  /geetest/i,
+  /tcaptcha/i,
+  /challenge-platform/i,
   /verify you are human/i,
-  /captcha/i,
-  /人机验证/,
-  /安全验证/,
+  /attention required!?\s*\|\s*cloudflare/i,
+  /拖动滑块完成|点击完成拼图验证|请完成人机(?:验证|校验)|需要人机(?:验证|校验)|图形验证码/,
+  /two-factor authentication/i,
+  /\b2fa\b.*(?:code|verify|required)/i,
   /两步验证/,
-  /two-factor/i,
-  /\b2fa\b/i,
-  /one-time password/i,
-  /\botp\b/i,
-  /验证码/,
 ]
 
-export function detectHumanTakeoverNeeded(snapshotText: string): AgentA2UICard | null {
-  const matched = TAKEOVER_PATTERNS.find((rx) => rx.test(snapshotText))
-  if (!matched) return null
+export function detectHumanTakeoverNeeded(
+  input: string | PageSnapshotResult,
+  options?: { resumeNonce?: string },
+): AgentA2UICard | null {
+  let matchedSource: string | null = null
+  if (typeof input !== 'string' && Array.isArray(input.captchaSignals) && input.captchaSignals.length > 0) {
+    matchedSource = `DOM:${input.captchaSignals[0]}`
+  } else {
+    const text =
+      typeof input === 'string' ? input : `${input.title}\n${input.url}\n${input.textExcerpt}`
+    const matched = TAKEOVER_PATTERNS.find((rx) => rx.test(text))
+    if (matched) {
+      matchedSource = matched.source
+    }
+  }
+  if (!matchedSource) return null
+
+  const actionId = options?.resumeNonce
+    ? `resume-after-takeover:${options.resumeNonce}`
+    : 'resume-after-takeover'
 
   return {
     surfaceId: `takeover_${Date.now()}`,
@@ -56,17 +75,17 @@ export function detectHumanTakeoverNeeded(snapshotText: string): AgentA2UICard |
         type: 'text',
         id: 'reason',
         tone: 'body',
-        text: '检测到当前页面包含验证码、人机校验或二次验证（2FA）。遵循安全规则，AI 已自动暂停操作，请您在浏览器主窗口手动完成后点击继续。',
+        text: '检测到当前页面包含验证码组件、人机校验挑战或二次验证（2FA）。遵循安全规则，AI 已自动暂停操作，请您在浏览器主窗口手动完成后点击确认继续。',
       },
       {
         type: 'kv-list',
         id: 'meta',
-        items: [{ label: '触发规则', value: matched.source, badge: '安全暂停' }],
+        items: [{ label: '触发信号', value: matchedSource, badge: '安全暂停' }],
       },
       {
         type: 'action-row',
         id: 'actions',
-        actions: [{ id: 'resume-after-takeover', label: '我已完成验证，继续分析页面', variant: 'filled' }],
+        actions: [{ id: actionId, label: '我已完成验证，一次性继续操作', variant: 'filled' }],
       },
     ],
   }

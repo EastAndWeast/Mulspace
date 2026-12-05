@@ -1,6 +1,6 @@
 import type { HistoryEntry, WorkspaceId } from '@wb/contracts'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 interface PersistedWorkspaceHistory {
@@ -14,6 +14,8 @@ export interface RecordVisitInput {
   title?: string
   faviconUrl?: string
   visitedAt?: number
+  tabId?: string
+  inPage?: boolean
 }
 
 export interface UpdateHistoryMetadataInput {
@@ -21,6 +23,9 @@ export interface UpdateHistoryMetadataInput {
   faviconUrl?: string
 }
 
+export const MAX_HISTORY_URL_LENGTH = 2048
+export const MAX_HISTORY_TITLE_LENGTH = 512
+const MAX_HISTORY_FAVICON_LENGTH = 2048
 const VISIT_DEDUP_WINDOW_MS = 2_000
 const FLUSH_DEBOUNCE_MS = 400
 
@@ -51,9 +56,25 @@ export function normalizeHistoryUrl(rawUrl: string): string | null {
     if (!parsed.hash && normalized.endsWith('#')) {
       normalized = normalized.slice(0, -1)
     }
+    if (normalized.length > MAX_HISTORY_URL_LENGTH) {
+      normalized = normalized.slice(0, MAX_HISTORY_URL_LENGTH)
+    }
     return normalized
   } catch {
     return null
+  }
+}
+
+function sanitizeHistoryTitle(rawTitle: string | undefined, fallbackUrl: string): string {
+  const cleaned = rawTitle?.trim().slice(0, MAX_HISTORY_TITLE_LENGTH)
+  return cleaned || fallbackUrl.slice(0, MAX_HISTORY_TITLE_LENGTH)
+}
+
+function sameOriginUrl(a: string, b: string): boolean {
+  try {
+    return new URL(a).origin === new URL(b).origin
+  } catch {
+    return false
   }
 }
 
@@ -78,11 +99,20 @@ export class HistoryService {
   private readonly dirty = new Set<WorkspaceId>()
   private readonly flushTimers = new Map<WorkspaceId, ReturnType<typeof setTimeout>>()
   private readonly writeChains = new Map<WorkspaceId, Promise<void>>()
+  private readonly lastEntryIdByTab = new Map<string, string>()
 
   constructor(
     private readonly historyDir: string,
     private readonly maxEntriesPerWorkspace = 1500,
   ) {}
+
+  private getTabKey(workspaceId: WorkspaceId, tabId: string): string {
+    return `${workspaceId}|${tabId}`
+  }
+
+  clearTabState(workspaceId: WorkspaceId, tabId: string): void {
+    this.lastEntryIdByTab.delete(this.getTabKey(workspaceId, tabId))
+  }
 
   private getFilePath(workspaceId: WorkspaceId): string {
     const safeId = workspaceId.replace(/[^a-zA-Z0-9_-]/g, '_')
@@ -97,23 +127,42 @@ export class HistoryService {
     if (inflight) return inflight
 
     const loadPromise = (async (): Promise<HistoryEntry[]> => {
+      const filePath = this.getFilePath(workspaceId)
       try {
-        const raw = await readFile(this.getFilePath(workspaceId), 'utf8')
+        const raw = await readFile(filePath, 'utf8')
         const parsed = JSON.parse(raw) as Partial<PersistedWorkspaceHistory>
         const rawEntries = Array.isArray(parsed.entries) ? parsed.entries : []
         const sanitized: HistoryEntry[] = []
+        let needsRewrite = false
         for (const item of rawEntries) {
-          if (!item || typeof item.url !== 'string') continue
+          if (!item || typeof item.url !== 'string') {
+            needsRewrite = true
+            continue
+          }
           const normalized = normalizeHistoryUrl(item.url)
-          if (!normalized) continue
+          if (!normalized) {
+            needsRewrite = true
+            continue
+          }
+          if (normalized.length !== item.url.length) {
+            needsRewrite = true
+          }
+          const rawTitle = typeof item.title === 'string' ? item.title : ''
+          const cleanTitle = sanitizeHistoryTitle(rawTitle, normalized)
+          if (rawTitle.trim().length > MAX_HISTORY_TITLE_LENGTH) {
+            needsRewrite = true
+          }
+          const rawFav = typeof item.faviconUrl === 'string' ? item.faviconUrl.trim() : ''
+          const cleanFav = rawFav.slice(0, MAX_HISTORY_FAVICON_LENGTH)
+          if (rawFav.length > MAX_HISTORY_FAVICON_LENGTH) {
+            needsRewrite = true
+          }
           sanitized.push({
             id: typeof item.id === 'string' && item.id ? item.id : randomUUID(),
             workspaceId,
             url: normalized,
-            title: typeof item.title === 'string' && item.title.trim() ? item.title.trim() : normalized,
-            ...(typeof item.faviconUrl === 'string' && item.faviconUrl.trim()
-              ? { faviconUrl: item.faviconUrl.trim() }
-              : {}),
+            title: cleanTitle,
+            ...(cleanFav ? { faviconUrl: cleanFav } : {}),
             visitCount: typeof item.visitCount === 'number' && item.visitCount > 0 ? item.visitCount : 1,
             lastVisitedAt:
               typeof item.lastVisitedAt === 'number' && Number.isFinite(item.lastVisitedAt)
@@ -125,9 +174,21 @@ export class HistoryService {
                 : Date.now(),
           })
         }
+        if (sanitized.length > this.maxEntriesPerWorkspace) {
+          needsRewrite = true
+        }
         sanitized.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
         const capped = sanitized.slice(0, this.maxEntriesPerWorkspace)
         this.cache.set(workspaceId, capped)
+        if (needsRewrite) {
+          this.dirty.add(workspaceId)
+          void this.flushWorkspace(workspaceId)
+        } else {
+          const st = await stat(filePath).catch(() => null)
+          if (st && (st.mode & 0o777) !== 0o600) {
+            await chmod(filePath, 0o600).catch(() => undefined)
+          }
+        }
         return capped
       } catch {
         const empty: HistoryEntry[] = []
@@ -167,11 +228,13 @@ export class HistoryService {
     const nextChain = prevChain
       .catch(() => undefined)
       .then(async () => {
-        await mkdir(this.historyDir, { recursive: true })
+        await mkdir(this.historyDir, { recursive: true, mode: 0o700 })
         const filePath = this.getFilePath(workspaceId)
         const tmpPath = `${filePath}.${randomUUID()}.tmp`
-        await writeFile(tmpPath, JSON.stringify(payload), 'utf8')
+        await writeFile(tmpPath, JSON.stringify(payload), { encoding: 'utf8', mode: 0o600 })
+        await chmod(tmpPath, 0o600).catch(() => undefined)
         await rename(tmpPath, filePath)
+        await chmod(filePath, 0o600).catch(() => undefined)
       })
       .catch(() => undefined)
     this.writeChains.set(workspaceId, nextChain)
@@ -187,8 +250,32 @@ export class HistoryService {
     const now = typeof input.visitedAt === 'number' && Number.isFinite(input.visitedAt)
       ? input.visitedAt
       : Date.now()
-    const cleanTitle = input.title?.trim()
-    const cleanFavicon = input.faviconUrl?.trim()
+    const cleanTitle = input.title?.trim().slice(0, MAX_HISTORY_TITLE_LENGTH)
+    const cleanFavicon = input.faviconUrl?.trim().slice(0, MAX_HISTORY_FAVICON_LENGTH)
+
+    if (input.inPage && input.tabId) {
+      const tabKey = this.getTabKey(workspaceId, input.tabId)
+      const prevId = this.lastEntryIdByTab.get(tabKey)
+      const prevEntry = prevId ? entries.find((entry) => entry.id === prevId) : undefined
+      if (prevEntry && sameOriginUrl(prevEntry.url, normalized)) {
+        prevEntry.url = normalized
+        if (now > prevEntry.lastVisitedAt) {
+          prevEntry.lastVisitedAt = now
+        }
+        if (
+          cleanTitle &&
+          (!isUrlLikeTitle(cleanTitle, normalized) || !prevEntry.title || isUrlLikeTitle(prevEntry.title, prevEntry.url))
+        ) {
+          prevEntry.title = cleanTitle
+        }
+        if (cleanFavicon) {
+          prevEntry.faviconUrl = cleanFavicon
+        }
+        entries.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
+        this.scheduleFlush(workspaceId)
+        return { ...prevEntry }
+      }
+    }
 
     const existing = entries.find((entry) => entry.url === normalized)
     if (existing) {
@@ -204,6 +291,9 @@ export class HistoryService {
       if (cleanFavicon) {
         existing.faviconUrl = cleanFavicon
       }
+      if (input.tabId) {
+        this.lastEntryIdByTab.set(this.getTabKey(workspaceId, input.tabId), existing.id)
+      }
       entries.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
       this.scheduleFlush(workspaceId)
       return { ...existing }
@@ -213,13 +303,16 @@ export class HistoryService {
       id: randomUUID(),
       workspaceId,
       url: normalized,
-      title: cleanTitle || normalized,
+      title: sanitizeHistoryTitle(cleanTitle, normalized),
       ...(cleanFavicon ? { faviconUrl: cleanFavicon } : {}),
       visitCount: 1,
       lastVisitedAt: now,
       firstVisitedAt: now,
     }
     entries.unshift(created)
+    if (input.tabId) {
+      this.lastEntryIdByTab.set(this.getTabKey(workspaceId, input.tabId), created.id)
+    }
     if (entries.length > this.maxEntriesPerWorkspace) {
       entries.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
       entries.length = this.maxEntriesPerWorkspace
@@ -242,7 +335,7 @@ export class HistoryService {
     if (!existing) return
 
     let changed = false
-    const cleanTitle = input.title?.trim()
+    const cleanTitle = input.title?.trim().slice(0, MAX_HISTORY_TITLE_LENGTH)
     if (
       cleanTitle &&
       cleanTitle !== existing.title &&
@@ -251,7 +344,7 @@ export class HistoryService {
       existing.title = cleanTitle
       changed = true
     }
-    const cleanFavicon = input.faviconUrl?.trim()
+    const cleanFavicon = input.faviconUrl?.trim().slice(0, MAX_HISTORY_FAVICON_LENGTH)
     if (cleanFavicon && cleanFavicon !== existing.faviconUrl) {
       existing.faviconUrl = cleanFavicon
       changed = true
@@ -300,6 +393,12 @@ export class HistoryService {
     }
     this.dirty.delete(workspaceId)
     this.cache.set(workspaceId, [])
+    const prefix = `${workspaceId}|`
+    for (const k of this.lastEntryIdByTab.keys()) {
+      if (k.startsWith(prefix)) {
+        this.lastEntryIdByTab.delete(k)
+      }
+    }
     const prevChain = this.writeChains.get(workspaceId) ?? Promise.resolve()
     const nextChain = prevChain
       .catch(() => undefined)

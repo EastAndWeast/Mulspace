@@ -28,8 +28,11 @@ import type {
   SavePasswordCredentialInput,
 } from './password.js'
 import type {
+  ApplyMultabRolePacksResult,
   MultabImportResult,
   MultabPrefsPatch,
+  MultabRolePackId,
+  MultabRolePackInfo,
   MultabSiteMetadata,
   MultabState,
   MultabSyncPullResult,
@@ -233,6 +236,8 @@ export const IPC_CHANNELS = {
   MULTAB_LIST_WALLPAPERS: 'wb:multab:list-wallpapers',
   MULTAB_PICK_CUSTOM_WALLPAPER: 'wb:multab:pick-custom-wallpaper',
   MULTAB_RESOLVE_ICON: 'wb:multab:resolve-icon',
+  MULTAB_LIST_ROLE_PACKS: 'wb:multab:list-role-packs',
+  MULTAB_APPLY_ROLE_PACKS: 'wb:multab:apply-role-packs',
   // Downloads Manager
   DOWNLOAD_LIST: 'wb:download:list',
   DOWNLOAD_UPDATED: 'wb:download:updated',
@@ -400,6 +405,8 @@ export interface BrowserApi {
   listMultabWallpapers(forceRefresh?: boolean, workspaceId?: WorkspaceId): Promise<MultabWallpaperGallery>
   pickCustomWallpaper(): Promise<{ dataUrl: string; state: MultabState } | null>
   resolveWorkspaceIcon(workspaceId: WorkspaceId, iconUrl: string): Promise<string | null>
+  listMultabRolePacks(): Promise<MultabRolePackInfo[]>
+  applyMultabRolePacks(packIds: MultabRolePackId[]): Promise<ApplyMultabRolePacksResult>
   // Downloads Manager
   listDownloads(): Promise<DownloadRecord[]>
   onDownloadsUpdated(listener: (downloads: DownloadRecord[]) => void): () => void

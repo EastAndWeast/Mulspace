@@ -42,8 +42,8 @@ export function WallpaperDialog({
 }: WallpaperDialogProps) {
   const [refreshing, setRefreshing] = useState(false)
   const wallpaperEnabled = multabState.wallpaperEnabled ?? true
-  const bingWallpaperEnabled = Boolean(multabState.bingWallpaperEnabled)
-  const activeId = multabState.wallpaperId ?? 'builtin:night-harbor'
+  const bingWallpaperEnabled = multabState.bingWallpaperEnabled ?? true
+  const activeId = multabState.wallpaperId ?? 'bing:0'
   const rotateMode: MultabWallpaperAutoRotate = multabState.wallpaperAutoRotate ?? 'daily'
 
   const selectWallpaper = (id: string): void => {
@@ -102,7 +102,7 @@ export function WallpaperDialog({
               checked={bingWallpaperEnabled}
               onChange={(e) => handleToggleBing(e.target.checked)}
             />
-            <span>启用必应每日在线壁纸（默认关闭；开启后将通过当前工作区网络从 cn.bing.com 获取壁纸）</span>
+            <span>启用必应每日在线壁纸（默认开启；离线时自动回退至本地内置壁纸）</span>
           </label>
 
           <div className="wb-wallpaper-row">
@@ -180,10 +180,10 @@ export function WallpaperDialog({
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
           <div>
-            <div className="wb-dialog-card__title">每日高清风景（必应精选 · 可选联网）</div>
+            <div className="wb-dialog-card__title">每日高清风景（必应精选）</div>
             <div className="wb-dialog-card__sub">
               {!bingWallpaperEnabled
-                ? '已关闭在线壁纸（默认仅使用本地内置壁纸）。如需使用必应每日壁纸，请勾选上方“启用必应每日在线壁纸”。'
+                ? '已关闭必应在线壁纸，当前仅使用本地内置壁纸。勾选上方“启用必应每日在线壁纸”即可恢复每日精选。'
                 : gallery.bingWallpapers.length > 0
                   ? '近 8 期高清摄影作品（已通过工作区网络缓存），支持按天或按小时自动轮播'
                   : '当前离线或工作区代理未就绪，暂未获取到在线图库，已自动使用本地内置壁纸'}

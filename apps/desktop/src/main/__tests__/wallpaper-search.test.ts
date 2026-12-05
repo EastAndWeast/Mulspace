@@ -99,10 +99,13 @@ describe('search engine defaults and wallpaper service', () => {
     const initial = multab.getState()
     expect(initial.searchEngine).toBe('baidu')
     expect(initial.wallpaperAutoRotate).toBe('daily')
-    expect(initial.wallpaperId).toBe('builtin:night-harbor')
-    expect(initial.bingWallpaperEnabled).toBe(false)
+    expect(initial.wallpaperId).toBe('bing:0')
+    expect(initial.bingWallpaperEnabled).toBe(true)
 
-    // Enabling Bing and selecting bing:0 then disabling resets to built-in local wallpaper
+    // Disabling Bing resets to built-in local wallpaper and re-enabling + selecting bing:0 works
+    await multab.updatePrefs({ bingWallpaperEnabled: false })
+    expect(multab.getState().bingWallpaperEnabled).toBe(false)
+    expect(multab.getState().wallpaperId).toBe('builtin:night-harbor')
     await multab.updatePrefs({ bingWallpaperEnabled: true, wallpaperId: 'bing:0' })
     expect(multab.getState().bingWallpaperEnabled).toBe(true)
     expect(multab.getState().wallpaperId).toBe('bing:0')

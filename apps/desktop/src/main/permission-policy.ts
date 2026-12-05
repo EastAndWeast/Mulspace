@@ -79,17 +79,31 @@ export type PermissionDecision = 'granted' | 'denied' | 'prompt'
 export class WorkspacePermissionStore {
   private readonly granted = new Map<WorkspaceId, Set<string>>()
   private readonly denied = new Map<WorkspaceId, Set<string>>()
+  private readonly temporaryGrants = new Map<string, Set<string>>()
 
   private buildKey(origin: string, permission: string): string {
     return `${origin}|${permission}`
   }
 
-  getDecision(workspaceId: WorkspaceId, origin: string, permission: string): PermissionDecision {
+  private buildTempBucketKey(workspaceId: WorkspaceId, tabKey: number | string): string {
+    return `${workspaceId}|${String(tabKey)}`
+  }
+
+  getDecision(
+    workspaceId: WorkspaceId,
+    origin: string,
+    permission: string,
+    tabKey?: number | string,
+  ): PermissionDecision {
     const normalized = normalizePermissionOrigin(origin)
     if (!normalized) return 'prompt'
     const key = this.buildKey(normalized, permission)
     if (this.denied.get(workspaceId)?.has(key)) return 'denied'
     if (this.granted.get(workspaceId)?.has(key)) return 'granted'
+    if (tabKey !== undefined) {
+      const bucket = this.temporaryGrants.get(this.buildTempBucketKey(workspaceId, tabKey))
+      if (bucket?.has(key)) return 'granted'
+    }
     return 'prompt'
   }
 
@@ -106,6 +120,34 @@ export class WorkspacePermissionStore {
     this.denied.get(workspaceId)?.delete(key)
   }
 
+  grantOnce(
+    workspaceId: WorkspaceId,
+    tabKey: number | string,
+    origin: string,
+    permission: string,
+  ): void {
+    const normalized = normalizePermissionOrigin(origin)
+    if (!normalized) return
+    const key = this.buildKey(normalized, permission)
+    const bucketKey = this.buildTempBucketKey(workspaceId, tabKey)
+    let set = this.temporaryGrants.get(bucketKey)
+    if (!set) {
+      set = new Set<string>()
+      this.temporaryGrants.set(bucketKey, set)
+    }
+    set.add(key)
+    this.denied.get(workspaceId)?.delete(key)
+  }
+
+  clearTabTemporaryGrants(tabKey: number | string): void {
+    const suffix = `|${String(tabKey)}`
+    for (const bucketKey of this.temporaryGrants.keys()) {
+      if (bucketKey.endsWith(suffix)) {
+        this.temporaryGrants.delete(bucketKey)
+      }
+    }
+  }
+
   deny(workspaceId: WorkspaceId, origin: string, permission: string): void {
     const normalized = normalizePermissionOrigin(origin)
     if (!normalized) return
@@ -117,11 +159,23 @@ export class WorkspacePermissionStore {
     }
     set.add(key)
     this.granted.get(workspaceId)?.delete(key)
+    const prefix = `${workspaceId}|`
+    for (const [bucketKey, tempSet] of this.temporaryGrants.entries()) {
+      if (bucketKey.startsWith(prefix)) {
+        tempSet.delete(key)
+      }
+    }
   }
 
   clearWorkspace(workspaceId: WorkspaceId): void {
     this.granted.delete(workspaceId)
     this.denied.delete(workspaceId)
+    const prefix = `${workspaceId}|`
+    for (const bucketKey of this.temporaryGrants.keys()) {
+      if (bucketKey.startsWith(prefix)) {
+        this.temporaryGrants.delete(bucketKey)
+      }
+    }
   }
 
   checkPermission(
@@ -130,6 +184,7 @@ export class WorkspacePermissionStore {
     rawOrigin: string,
     details?: PermissionCheckDetailsLike,
     webContentsUrl?: string,
+    tabKey?: number | string,
   ): boolean {
     if (AUTO_ALLOWED_PERMISSIONS.has(permission)) return true
 
@@ -141,18 +196,12 @@ export class WorkspacePermissionStore {
       webContentsUrl,
     )
     if (!origin) return false
-
-    const decision = this.getDecision(workspaceId, origin, permission)
-    if (decision === 'denied') return false
-    if (decision === 'granted') return true
-
-    // Electron's PermissionCheckHandler returns only boolean (true=granted, false=denied;
-    // there is no 'default'/'prompt' enum). Returning false before a site calls
-    // Notification.requestPermission() causes web apps to see Notification.permission === 'denied'
-    // and silently disable desktop notifications.
-    if (permission === 'notifications' && isSecureNotificationOrigin(origin)) {
-      return true
+    if (permission === 'notifications' && !isSecureNotificationOrigin(origin)) {
+      return false
     }
+
+    const decision = this.getDecision(workspaceId, origin, permission, tabKey)
+    if (decision === 'granted') return true
 
     return false
   }

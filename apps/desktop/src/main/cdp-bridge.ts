@@ -1,5 +1,6 @@
+import { randomUUID } from 'node:crypto'
 import {
-  assertSafeAiNavigationUrl,
+  assertSafeAiNavigationUrlAsync,
   type AccessibilityElementRef,
   type ICdpAutomationBridge,
   type PageSnapshotResult,
@@ -26,22 +27,58 @@ export function buildSnapshotIsolatedScript(): string {
       const name = (el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') || el.getAttribute('name') || '').trim().slice(0, 80);
       const typeAttr = (el.getAttribute('type') || '').toLowerCase();
       const autoAttr = (el.getAttribute('autocomplete') || '').toLowerCase();
+      const inputModeAttr = (el.getAttribute('inputmode') || '').toLowerCase();
+      const metaText = [
+        el.getAttribute('name') || '',
+        el.getAttribute('id') || '',
+        el.getAttribute('aria-label') || '',
+        el.getAttribute('placeholder') || '',
+        autoAttr,
+      ].join(' ');
+      const maxLen = typeof el.maxLength === 'number' ? el.maxLength : -1;
+      const isShortCodeInput = el.tagName === 'INPUT' && maxLen > 0 && maxLen <= 8;
+      const isSensitiveMeta = /(?:password|passcode|otp|one[-_ ]?time|pin|cvv|cvc|csc|credit[-_ ]?card|card[-_ ]?num|api[-_ ]?key|secret|token|验证码|动态码|口令|密码|卡号|密钥)/i.test(metaText);
       const isSecret =
-        el.tagName === 'INPUT' &&
-        (typeAttr === 'password' ||
-          autoAttr.includes('current-password') ||
-          autoAttr.includes('new-password') ||
-          autoAttr.includes('one-time-code'));
+        typeAttr === 'password' ||
+        autoAttr.includes('current-password') ||
+        autoAttr.includes('new-password') ||
+        autoAttr.includes('one-time-code') ||
+        autoAttr.includes('cc-') ||
+        inputModeAttr === 'numeric' ||
+        isShortCodeInput ||
+        isSensitiveMeta;
+      const safeInputTypes = ['search', 'checkbox', 'radio', 'range', 'color', 'date', 'time', 'month', 'week'];
+      const isAllowlistedValue =
+        !isSecret &&
+        (el.tagName === 'SELECT' || (el.tagName === 'INPUT' && safeInputTypes.includes(typeAttr)));
       elements.push({
         ref,
         role,
         name,
-        value: !isSecret && 'value' in el ? String(el.value || '').slice(0, 60) : undefined,
+        value: isAllowlistedValue && 'value' in el ? String(el.value || '').slice(0, 60) : undefined,
       });
     });
     globalThis.__mulspaceAiRefMap = refMap;
     const textExcerpt = (document.body?.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 1800);
-    return { elements, textExcerpt };
+    const captchaSelectors = [
+      'iframe[src*="recaptcha"]',
+      '.g-recaptcha',
+      'iframe[src*="hcaptcha"]',
+      '.h-captcha',
+      'iframe[src*="turnstile"]',
+      '.cf-turnstile',
+      '.geetest_holder',
+      '.tcaptcha-transform',
+      '#challenge-form',
+      '#challenge-running',
+    ];
+    const captchaSignals = [];
+    for (const sel of captchaSelectors) {
+      if (document.querySelector(sel)) {
+        captchaSignals.push(sel);
+      }
+    }
+    return { elements, textExcerpt, captchaSignals };
   })();`
 }
 
@@ -84,7 +121,7 @@ export function buildTypeRefIsolatedScript(ref: string, text: string, submit: bo
     } else {
       el.textContent = ${escapedText};
     }
-    if (${submit ? 'true' : 'false'} && el.form) {
+    if (${submit === true ? 'true' : 'false'} && el.form) {
       el.form.requestSubmit ? el.form.requestSubmit() : el.form.submit();
     }
     return 'OK';
@@ -110,6 +147,7 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
   }
 
   async setTabAiBusy(workspaceId: WorkspaceId, tabId: TabId, busy: boolean): Promise<void> {
+    this.windowManager.setTabAiBusyState?.(tabId, busy)
     await this.tabLifecycle.updateTabMeta(workspaceId, tabId, { aiBusy: busy })
   }
 
@@ -120,7 +158,7 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
 
     const domResult = (await wc.executeJavaScriptInIsolatedWorld(AI_ISOLATED_WORLD_ID, [
       { code: buildSnapshotIsolatedScript() },
-    ])) as { elements: AccessibilityElementRef[]; textExcerpt: string }
+    ])) as { elements: AccessibilityElementRef[]; textExcerpt: string; captchaSignals?: string[] }
 
     return {
       tabId,
@@ -128,6 +166,8 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
       title,
       elements: domResult?.elements ?? [],
       textExcerpt: domResult?.textExcerpt ?? '',
+      snapshotToken: randomUUID(),
+      captchaSignals: Array.isArray(domResult?.captchaSignals) ? domResult.captchaSignals : [],
     }
   }
 
@@ -136,6 +176,7 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
       throw new Error('非法的元素引用 ID')
     }
     const wc = this.requireHttpWebContents(tabId)
+    this.windowManager.markTabAiNavigation?.(tabId)
     const ok = (await wc.executeJavaScriptInIsolatedWorld(AI_ISOLATED_WORLD_ID, [
       { code: buildClickRefIsolatedScript(ref) },
     ])) as boolean
@@ -143,12 +184,22 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
   }
 
   async typeRef(tabId: TabId, ref: string, text: string, submit = false): Promise<string> {
-    if (!/^wb_\d+$/.test(ref)) {
+    if (typeof ref !== 'string' || !/^wb_\d+$/.test(ref)) {
       throw new Error('非法的元素引用 ID')
     }
+    if (typeof text !== 'string') {
+      throw new Error('非法的输入文本参数：text 必须为字符串')
+    }
+    if (submit !== undefined && typeof submit !== 'boolean') {
+      throw new Error('非法的提交参数：submit 必须为布尔值 true 或 false')
+    }
+    const shouldSubmit = submit === true
     const wc = this.requireHttpWebContents(tabId)
+    if (shouldSubmit) {
+      this.windowManager.markTabAiNavigation?.(tabId)
+    }
     const outcome = (await wc.executeJavaScriptInIsolatedWorld(AI_ISOLATED_WORLD_ID, [
-      { code: buildTypeRefIsolatedScript(ref, text, submit) },
+      { code: buildTypeRefIsolatedScript(ref, text, shouldSubmit) },
     ])) as string
     if (outcome === 'BLOCKED_PASSWORD') {
       throw new Error('安全护栏拦截：禁止 AI 向密码框或敏感口令输入框输入文本，请由人工手动输入')
@@ -167,7 +218,11 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
   }
 
   async navigate(tabId: TabId, url: string): Promise<string> {
-    const safeUrl = assertSafeAiNavigationUrl(url)
+    const wsId = this.getTabWorkspaceId(tabId)
+    const allowUnresolvedWhenProxied =
+      wsId && this.windowManager.isWorkspaceProxied ? this.windowManager.isWorkspaceProxied(wsId) : false
+    const safeUrl = await assertSafeAiNavigationUrlAsync(url, { allowUnresolvedWhenProxied })
+    this.windowManager.markTabAiNavigation?.(tabId)
     this.windowManager.navigate(tabId, safeUrl)
     return `正在导航至 ${safeUrl}`
   }

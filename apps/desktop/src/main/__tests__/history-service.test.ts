@@ -133,6 +133,68 @@ describe('HistoryService persistence and isolation', () => {
       'https://example.com/3',
     ])
   })
+
+  it('caps URLs at 2048 chars and titles at 512 chars, coalesces same-tab in-page navs, and enforces 0600 mode', async () => {
+    const { stat, writeFile } = await import('node:fs/promises')
+    const dir = await mkdtemp(join(tmpdir(), 'wb-history-sec-'))
+    tempDirs.push(dir)
+
+    const service = new HistoryService(dir, 100)
+    const hugeQuery = 'a'.repeat(5000)
+    const hugeTitle = 'T'.repeat(900)
+    const recorded = await service.recordVisit('ws_sec', {
+      url: `https://example.com/start?q=${hugeQuery}`,
+      title: hugeTitle,
+      tabId: 'tab_1',
+      inPage: false,
+    })
+    expect(recorded).toBeTruthy()
+    expect(recorded!.url.length).toBe(2048)
+    expect(recorded!.title.length).toBe(512)
+
+    // Same-tab pushState / in-page updates coalesce into one entry rather than creating bloat
+    for (let i = 0; i < 10; i++) {
+      await service.recordVisit('ws_sec', {
+        url: `https://example.com/step-${i}?q=${'b'.repeat(4000)}`,
+        title: `Step ${i}`,
+        tabId: 'tab_1',
+        inPage: true,
+      })
+    }
+    const entries = await service.list('ws_sec')
+    expect(entries).toHaveLength(1)
+    expect(entries[0]!.url).toContain('https://example.com/step-9')
+    expect(entries[0]!.url.length).toBe(2048)
+
+    await service.flushAll()
+    const st = await stat(join(dir, 'history-ws_sec.json'))
+    expect(st.mode & 0o777).toBe(0o600)
+
+    // Legacy bloated files are truncated on load as well
+    const legacyService = new HistoryService(dir, 100)
+    await writeFile(
+      join(dir, 'history-ws_legacy.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        workspaceId: 'ws_legacy',
+        entries: [
+          {
+            id: 'old_1',
+            workspaceId: 'ws_legacy',
+            url: `https://legacy.example.com/?x=${'z'.repeat(10_000)}`,
+            title: 'L'.repeat(1000),
+            visitCount: 1,
+            lastVisitedAt: 1000,
+            firstVisitedAt: 1000,
+          },
+        ],
+      }),
+      'utf8',
+    )
+    const sanitized = await legacyService.list('ws_legacy')
+    expect(sanitized[0]!.url.length).toBe(2048)
+    expect(sanitized[0]!.title.length).toBe(512)
+  })
 })
 
 describe('omnibox-service recommendations & privacy guards', () => {

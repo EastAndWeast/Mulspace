@@ -27,7 +27,11 @@ import {
   type Workspace,
   type WorkspaceId,
 } from '@wb/contracts'
-import type { AgentService } from '@wb/ai-runtime'
+import {
+  assertSafeAiNavigationUrlAsync,
+  isBlockedPrivateOrLocalHost,
+  type AgentService,
+} from '@wb/ai-runtime'
 import type { ExtensionService, ISessionExtensionAdapter } from '@wb/extension-host'
 import type { BrowserKernel } from '@wb/kernel'
 import type { ISessionProxyApplier, ProxyService, SessionProxyConfig } from '@wb/proxy-engine'
@@ -150,7 +154,15 @@ export class BrowserWindowManager
     string,
     { username: string; password: string; host?: string; port?: number }
   >()
-  private readonly allowedInsecureCertByTab = new Map<TabId, { hostname: string; url: string }>()
+  private readonly allowedInsecureCertByTab = new Map<
+    TabId,
+    { hostname: string; url: string; partition: string; webContentsId: number }
+  >()
+  private readonly observedBadCertByPartitionHost = new Map<
+    string,
+    { error: string; subject?: string; issuer?: string }
+  >()
+  private readonly bypassedBadCertPartitionHosts = new Set<string>()
   private readonly configuredSessionPartitions = new Set<string>()
   private readonly pendingCertErrors = new Map<
     TabId,
@@ -165,6 +177,8 @@ export class BrowserWindowManager
   private readonly appliedProxySigByPartition = new Map<string, string>()
   private readonly blockedProxyReasonByPartition = new Map<string, string>()
   private readonly proxyBlockHookedPartitions = new Set<string>()
+  private readonly aiBusyTabIds = new Set<TabId>()
+  private readonly aiNavGuardUntilByTab = new Map<TabId, number>()
   private readonly pendingProxyActionTokens = new Map<TabId, string>()
   private readonly workspaceIconCache = new WorkspaceIconCache()
   private readonly appliedUaByPartition = new Map<string, string>()
@@ -476,6 +490,19 @@ export class BrowserWindowManager
           this.allowedInsecureCertByTab.delete(tId)
         }
       }
+      if (partition) {
+        for (const k of this.observedBadCertByPartitionHost.keys()) {
+          if (k.startsWith(`${partition}|`)) {
+            this.observedBadCertByPartitionHost.delete(k)
+          }
+        }
+        for (const k of this.bypassedBadCertPartitionHosts) {
+          if (k.startsWith(`${partition}|`)) {
+            this.bypassedBadCertPartitionHosts.delete(k)
+          }
+        }
+        this.closePartitionConnections(partition)
+      }
       this.permissionStore.clearWorkspace(workspaceId)
       this.lastAppliedIsolation.delete(workspaceId)
       this.restoredSessionWorkspaces.delete(workspaceId)
@@ -582,15 +609,84 @@ export class BrowserWindowManager
     return this.tabViews.get(tabId)?.webContents
   }
 
+  isWorkspaceProxied(workspaceId: WorkspaceId): boolean {
+    const ws = this.workspaceService.get(workspaceId)
+    return ws?.proxy.mode === 'custom'
+  }
+
+  setTabAiBusyState(tabId: TabId, busy: boolean): void {
+    if (busy) {
+      this.aiBusyTabIds.add(tabId)
+    } else {
+      this.aiBusyTabIds.delete(tabId)
+    }
+  }
+
+  markTabAiNavigation(tabId: TabId, durationMs = 15_000): void {
+    this.aiNavGuardUntilByTab.set(tabId, Date.now() + durationMs)
+  }
+
+  private isTabAiGuarded(tabId: TabId): boolean {
+    if (this.aiBusyTabIds.has(tabId)) return true
+    const until = this.aiNavGuardUntilByTab.get(tabId)
+    if (!until) return false
+    if (Date.now() <= until) return true
+    this.aiNavGuardUntilByTab.delete(tabId)
+    return false
+  }
+
+  private getAiGuardedTarget(webContentsId: number): { tabId: TabId; workspaceId?: WorkspaceId } | null {
+    const tabId = this.webContentsIdToTabId.get(webContentsId)
+    if (!tabId || !this.isTabAiGuarded(tabId)) return null
+    return { tabId, workspaceId: this.tabIdToWorkspaceId.get(tabId) }
+  }
+
+  private hasActiveCertBypassForPartitionHost(partition: string, hostname: string): boolean {
+    for (const entry of this.allowedInsecureCertByTab.values()) {
+      if (entry.partition === partition && entry.hostname === hostname) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private closePartitionConnections(partition: string): void {
+    try {
+      const ses = session.fromPartition(partition, { cache: true })
+      this.installCertificateVerifyProc(partition, ses)
+      void ses.closeAllConnections().catch(() => undefined)
+    } catch {
+      // Ignore invalid/closed session during teardown
+    }
+  }
+
+  private installCertificateVerifyProc(partition: string, ses: Electron.Session): void {
+    ses.setCertificateVerifyProc((request, callback) => {
+      try {
+        const host = request.hostname.toLowerCase()
+        if (host && request.verificationResult && request.verificationResult !== 'OK') {
+          this.observedBadCertByPartitionHost.set(`${partition}|${host}`, {
+            error: request.verificationResult,
+            subject: request.certificate?.subjectName,
+            issuer: request.certificate?.issuerName,
+          })
+        }
+        if (host && this.hasActiveCertBypassForPartitionHost(partition, host)) {
+          callback(0)
+          return
+        }
+        callback(-3)
+      } catch {
+        callback(-3)
+      }
+    })
+  }
+
   private ensurePartitionProxyBlockHook(partition: string, ses: Electron.Session): void {
     if (this.proxyBlockHookedPartitions.has(partition)) return
     this.proxyBlockHookedPartitions.add(partition)
     ses.webRequest.onBeforeRequest((details, callback) => {
       try {
-        if (!this.blockedProxyReasonByPartition.has(partition)) {
-          callback({})
-          return
-        }
         const u = details.url
         if (
           u.startsWith('data:') ||
@@ -602,7 +698,60 @@ export class BrowserWindowManager
           callback({})
           return
         }
-        callback({ cancel: true })
+        if (this.blockedProxyReasonByPartition.has(partition)) {
+          callback({ cancel: true })
+          return
+        }
+        if (/^https:\/\//i.test(u)) {
+          try {
+            const host = new URL(u).hostname.toLowerCase()
+            const partHostKey = `${partition}|${host}`
+            if (
+              host &&
+              (this.hasActiveCertBypassForPartitionHost(partition, host) ||
+                this.bypassedBadCertPartitionHosts.has(partHostKey))
+            ) {
+              const wcId = typeof details.webContentsId === 'number' ? details.webContentsId : -1
+              const reqTabId = wcId >= 0 ? this.webContentsIdToTabId.get(wcId) : undefined
+              const tabBypass = reqTabId ? this.allowedInsecureCertByTab.get(reqTabId) : undefined
+              const isApprovedWebContents =
+                Boolean(tabBypass) &&
+                tabBypass!.partition === partition &&
+                tabBypass!.hostname === host &&
+                tabBypass!.webContentsId === wcId
+              if (!isApprovedWebContents) {
+                if (details.resourceType === 'mainFrame' && reqTabId) {
+                  const observed = this.observedBadCertByPartitionHost.get(partHostKey)
+                  this.pendingCertErrors.set(reqTabId, {
+                    hostname: host,
+                    url: u,
+                    error: observed?.error ?? 'ERR_CERT_AUTHORITY_INVALID',
+                    subject: observed?.subject,
+                    issuer: observed?.issuer,
+                    token: randomUUID(),
+                  })
+                }
+                callback({ cancel: true })
+                return
+              }
+            }
+          } catch {
+            // Fall through to remaining checks
+          }
+        }
+        if (typeof details.webContentsId === 'number') {
+          const guarded = this.getAiGuardedTarget(details.webContentsId)
+          if (guarded && /^https?:\/\//i.test(u)) {
+            const allowUnresolvedWhenProxied = guarded.workspaceId
+              ? this.isWorkspaceProxied(guarded.workspaceId)
+              : false
+            void assertSafeAiNavigationUrlAsync(u, { allowUnresolvedWhenProxied })
+              .then(() => callback({}))
+              .catch(() => callback({ cancel: true }))
+            return
+          }
+        }
+        callback({})
       } catch {
         callback({})
       }
@@ -1466,6 +1615,11 @@ export class BrowserWindowManager
     this.detachView(tabId)
     const view = this.tabViews.get(tabId)
     if (view) {
+      const wsId = this.tabIdToWorkspaceId.get(tabId)
+      if (wsId) {
+        this.historyService?.clearTabState(wsId, tabId)
+      }
+      this.permissionStore.clearTabTemporaryGrants(view.webContents.id)
       this.webContentsIdToTabId.delete(view.webContents.id)
       if (!view.webContents.isDestroyed()) {
         view.webContents.close({ waitForBeforeUnload: false })
@@ -1474,21 +1628,28 @@ export class BrowserWindowManager
     this.tabViews.delete(tabId)
     this.deferredNewTabSpecs.delete(tabId)
     this.tabIdToWorkspaceId.delete(tabId)
+    const removedCert = this.allowedInsecureCertByTab.get(tabId)
     this.allowedInsecureCertByTab.delete(tabId)
+    if (removedCert) {
+      this.closePartitionConnections(removedCert.partition)
+    }
     this.pendingCertErrors.delete(tabId)
     this.pendingProxyActionTokens.delete(tabId)
     this.pendingLoadUrls.delete(tabId)
     this.failedTabUrls.delete(tabId)
     this.tabNavSeq.delete(tabId)
+    this.aiBusyTabIds.delete(tabId)
+    this.aiNavGuardUntilByTab.delete(tabId)
   }
 
   private async promptWorkspacePermission(
     workspaceId: WorkspaceId,
     rawOrigin: string,
     permission: string,
+    tabKey?: number,
   ): Promise<boolean> {
     const origin = normalizePermissionOrigin(rawOrigin) || rawOrigin
-    const cacheKey = `${workspaceId}|${origin}|${permission}`
+    const cacheKey = `${workspaceId}|${tabKey ?? 'global'}|${origin}|${permission}`
     const existing = this.pendingPermissionPrompts.get(cacheKey)
     if (existing) return existing
 
@@ -1507,7 +1668,7 @@ export class BrowserWindowManager
         type: 'question' as const,
         title: '网页权限请求',
         message: `工作区「${ws?.name ?? workspaceId}」中的网站 ${host} 请求「${label}」权限`,
-        detail: '权限策略按工作区独立隔离，不会影响其他工作区。',
+        detail: '权限策略按工作区独立隔离，「仅本次允许」仅对当前标签页本次会话有效。',
         buttons: ['拒绝', '仅本次允许', '在本工作区允许'],
         defaultId: 0,
         cancelId: 0,
@@ -1516,8 +1677,16 @@ export class BrowserWindowManager
         ? await dialog.showMessageBox(win, options)
         : await dialog.showMessageBox(options)
 
-      if (res.response === 2 || res.response === 1) {
+      if (res.response === 2) {
         this.permissionStore.grant(workspaceId, origin, permission)
+        return true
+      }
+      if (res.response === 1) {
+        if (tabKey !== undefined) {
+          this.permissionStore.grantOnce(workspaceId, tabKey, origin, permission)
+        } else {
+          this.permissionStore.grantOnce(workspaceId, 'session', origin, permission)
+        }
         return true
       }
       this.permissionStore.deny(workspaceId, origin, permission)
@@ -1535,6 +1704,7 @@ export class BrowserWindowManager
     partition: string,
     ses: Electron.Session,
   ): void {
+    this.ensurePartitionProxyBlockHook(partition, ses)
     if (this.configuredSessionPartitions.has(partition)) return
     this.configuredSessionPartitions.add(partition)
 
@@ -1577,20 +1747,18 @@ export class BrowserWindowManager
       })
     }
 
-    ses.setCertificateVerifyProc((_request, callback) => {
-      // Enforce default Chromium verification; any explicit temporary per-tab override
-      // is handled per-WebContents in the 'certificate-error' event handler.
-      callback(-3)
-    })
+    this.installCertificateVerifyProc(partition, ses)
 
     ses.setPermissionCheckHandler((webContents, permission, requestingOrigin, details) => {
       try {
+        const wcAlive = webContents && !webContents.isDestroyed()
         return this.permissionStore.checkPermission(
           workspaceId,
           permission,
           requestingOrigin,
           details,
-          webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined,
+          wcAlive ? webContents.getURL() : undefined,
+          wcAlive ? webContents.id : undefined,
         )
       } catch {
         return false
@@ -1607,13 +1775,15 @@ export class BrowserWindowManager
           callback(false)
           return
         }
-        const wcUrl = webContents && !webContents.isDestroyed() ? webContents.getURL() : undefined
+        const wcAlive = webContents && !webContents.isDestroyed()
+        const wcUrl = wcAlive ? webContents.getURL() : undefined
+        const wcId = wcAlive ? webContents.id : undefined
         const origin = normalizePermissionOrigin(details?.requestingUrl, wcUrl)
         if (!origin) {
           callback(false)
           return
         }
-        const decision = this.permissionStore.getDecision(workspaceId, origin, permission)
+        const decision = this.permissionStore.getDecision(workspaceId, origin, permission, wcId)
         if (decision === 'granted') {
           callback(true)
           return
@@ -1622,7 +1792,7 @@ export class BrowserWindowManager
           callback(false)
           return
         }
-        void this.promptWorkspacePermission(workspaceId, origin, permission).then(
+        void this.promptWorkspacePermission(workspaceId, origin, permission, wcId).then(
           (allowed) => callback(allowed),
           () => callback(false),
         )
@@ -1823,15 +1993,21 @@ export class BrowserWindowManager
   }
 
   revokeTabCertBypass(tabId: TabId): void {
+    const existing = this.allowedInsecureCertByTab.get(tabId)
     const removed = this.allowedInsecureCertByTab.delete(tabId)
     if (!removed) return
     for (const winId of this.windows.keys()) {
       this.pushSnapshotToWindow(winId, true)
     }
-    const wsId = this.tabIdToWorkspaceId.get(tabId)
-    const ws = wsId ? this.workspaceService.get(wsId) : undefined
-    if (ws) {
-      const ses = session.fromPartition(ws.partition, { cache: true })
+    const partition =
+      existing?.partition ??
+      (() => {
+        const wsId = this.tabIdToWorkspaceId.get(tabId)
+        return wsId ? this.workspaceService.get(wsId)?.partition : undefined
+      })()
+    if (partition) {
+      const ses = session.fromPartition(partition, { cache: true })
+      this.installCertificateVerifyProc(partition, ses)
       void ses.closeAllConnections().catch(() => undefined).finally(() => {
         this.reload(tabId, true)
       })
@@ -3339,7 +3515,7 @@ export class BrowserWindowManager
       this.handleWebContentsWindowOpen(workspaceId, tabId, details),
     )
 
-    const syncNav = (): void => {
+    const syncNav = (inPage = false): void => {
       if (wc.isDestroyed()) return
       const currentUrl = wc.getURL()
       if (currentUrl.startsWith('data:text/html')) return
@@ -3358,6 +3534,7 @@ export class BrowserWindowManager
         }
         if (!currentHost || currentHost !== certEntry.hostname) {
           this.allowedInsecureCertByTab.delete(tabId)
+          this.closePartitionConnections(certEntry.partition)
           for (const winId of this.windows.keys()) {
             this.pushSnapshotToWindow(winId, true)
           }
@@ -3373,6 +3550,8 @@ export class BrowserWindowManager
         void this.historyService?.recordVisit(workspaceId, {
           url: currentUrl,
           title: wc.getTitle(),
+          tabId,
+          inPage,
         })
       }
     }
@@ -3408,7 +3587,22 @@ export class BrowserWindowManager
         } catch {
           hostname = ''
         }
-        if (hostname && this.allowedInsecureCertByTab.get(tabId)?.hostname === hostname) {
+        const partition = this.workspaceService.get(workspaceId)?.partition
+        if (hostname && partition) {
+          this.observedBadCertByPartitionHost.set(`${partition}|${hostname}`, {
+            error,
+            subject: certificate?.subjectName,
+            issuer: certificate?.issuerName,
+          })
+        }
+        const activeBypass = this.allowedInsecureCertByTab.get(tabId)
+        if (
+          hostname &&
+          activeBypass &&
+          activeBypass.hostname === hostname &&
+          activeBypass.webContentsId === wc.id &&
+          (!partition || activeBypass.partition === partition)
+        ) {
           event.preventDefault()
           callback(true)
           return
@@ -3462,15 +3656,23 @@ export class BrowserWindowManager
         const pending = this.pendingCertErrors.get(tabId)
         if (!pending || !token || pending.token !== token) return
 
+        const partition = this.workspaceService.get(workspaceId)?.partition ?? `persist:ws_${workspaceId}`
+        this.bypassedBadCertPartitionHosts.add(`${partition}|${pending.hostname}`)
         this.allowedInsecureCertByTab.set(tabId, {
           hostname: pending.hostname,
           url: pending.url,
+          partition,
+          webContentsId: wc.id,
         })
         this.pendingCertErrors.delete(tabId)
         for (const winId of this.windows.keys()) {
           this.pushSnapshotToWindow(winId, true)
         }
-        this.scheduleTabLoadUrl(tabId, wc, pending.url)
+        const ses = session.fromPartition(partition, { cache: true })
+        this.installCertificateVerifyProc(partition, ses)
+        void ses.closeAllConnections().catch(() => undefined).finally(() => {
+          this.scheduleTabLoadUrl(tabId, wc, pending.url)
+        })
         return
       }
       if (navUrl.startsWith('data:text/html')) return
@@ -3479,6 +3681,17 @@ export class BrowserWindowManager
         return
       }
       if (/^https?:\/\//i.test(navUrl)) {
+        if (this.isTabAiGuarded(tabId)) {
+          try {
+            if (isBlockedPrivateOrLocalHost(new URL(navUrl).hostname)) {
+              event.preventDefault()
+              return
+            }
+          } catch {
+            event.preventDefault()
+            return
+          }
+        }
         const blockReason = this.getWorkspaceProxyBlockReason(workspaceId)
         if (blockReason) {
           event.preventDefault()
@@ -3487,8 +3700,27 @@ export class BrowserWindowManager
       }
     })
 
-    wc.on('did-navigate', syncNav)
-    wc.on('did-navigate-in-page', syncNav)
+    wc.on('will-redirect', (event, navUrl) => {
+      if (!this.isTabAiGuarded(tabId)) return
+      if (!/^https?:\/\//i.test(navUrl)) {
+        event.preventDefault()
+        return
+      }
+      try {
+        if (isBlockedPrivateOrLocalHost(new URL(navUrl).hostname)) {
+          event.preventDefault()
+        }
+      } catch {
+        event.preventDefault()
+      }
+    })
+
+    wc.on('did-navigate', () => syncNav(false))
+    wc.on('did-navigate-in-page', (_event, _url, isMainFrame) => {
+      if (isMainFrame !== false) {
+        syncNav(true)
+      }
+    })
     wc.on('page-title-updated', (_e, title) => {
       if (wc.isDestroyed()) return
       const currentUrl = wc.getURL()
@@ -3551,6 +3783,8 @@ export class BrowserWindowManager
         void this.historyService?.recordVisit(workspaceId, {
           url: currentUrl,
           title: wc.getTitle(),
+          tabId,
+          inPage: false,
         })
       }
     })
@@ -3583,8 +3817,8 @@ export class BrowserWindowManager
       this.failedTabUrls.set(tabId, validatedURL)
       const html = buildLoadErrorHtml({
         url: validatedURL,
-        errorCode,
-        errorDescription,
+        errorCode: pendingCert && errorCode === -20 ? -202 : errorCode,
+        errorDescription: pendingCert ? pendingCert.error : errorDescription,
         workspaceName: ws?.name ?? workspaceId,
         proxyMode: ws?.proxy.mode ?? 'system',
         proceedUnsafeUrl: pendingCert
@@ -3597,7 +3831,7 @@ export class BrowserWindowManager
       void this.tabLifecycle.updateTabMeta(workspaceId, tabId, {
         loading: false,
         url: validatedURL,
-        title: '无法访问此网站',
+        title: pendingCert ? '您的连接不是私密连接（网站安全证书无效）' : '无法访问此网站',
       })
       this.scheduleTabLoadUrl(
         tabId,

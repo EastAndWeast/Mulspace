@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
 import {
+  detectVisitorOsSync,
   detectVisitorPlatformAsync,
   detectVisitorPlatformSync,
   fetchLatestReleaseManifest,
   PLATFORM_LABELS,
+  type VisitorOs,
 } from '../lib/downloads'
 import {
   FALLBACK_MANIFEST,
@@ -24,6 +26,7 @@ export interface PrimaryDownloadState {
 export interface PlatformDownloadLink {
   id: DownloadPlatformId
   label: string
+  buttonLabel: string
   href: string
   filename?: string
   isDirect: boolean
@@ -31,8 +34,14 @@ export interface PlatformDownloadLink {
 
 export interface ReleaseDownloadState {
   manifest: LatestReleaseManifest
+  detectedOs: VisitorOs
   detectedPlatform: DownloadPlatformId | null
   primaryDownload: PrimaryDownloadState
+  macDownloads: {
+    arm64: PlatformDownloadLink
+    x64: PlatformDownloadLink
+  }
+  winDownload: PlatformDownloadLink
   platformLinks: PlatformDownloadLink[]
 }
 
@@ -42,6 +51,11 @@ export function useReleaseDownload(): ReleaseDownloadState {
   const [detectedPlatform, setDetectedPlatform] = useState<DownloadPlatformId | null>(() =>
     detectVisitorPlatformSync(),
   )
+  const detectedOs = useMemo<VisitorOs>(() => {
+    if (detectedPlatform === 'win-x64') return 'windows'
+    if (detectedPlatform === 'mac-arm64' || detectedPlatform === 'mac-x64') return 'macos'
+    return detectVisitorOsSync()
+  }, [detectedPlatform])
   const [manifest, setManifest] = useState<LatestReleaseManifest>(FALLBACK_MANIFEST)
 
   useEffect(() => {
@@ -87,22 +101,32 @@ export function useReleaseDownload(): ReleaseDownloadState {
             version: manifest.version,
           }
 
-    const platformLinks: PlatformDownloadLink[] = PLATFORM_ORDER.map((id) => {
+    const buildPlatformLink = (id: DownloadPlatformId): PlatformDownloadLink => {
       const asset = manifest.platforms[id]
       return {
         id,
         label: PLATFORM_LABELS[id].short,
+        buttonLabel: PLATFORM_LABELS[id].button,
         href: asset?.url ?? GITHUB_RELEASES_URL,
         filename: asset?.filename,
         isDirect: Boolean(asset?.url),
       }
-    })
+    }
+
+    const macArm64 = buildPlatformLink('mac-arm64')
+    const macX64 = buildPlatformLink('mac-x64')
+    const winX64 = buildPlatformLink('win-x64')
+
+    const platformLinks: PlatformDownloadLink[] = PLATFORM_ORDER.map((id) => buildPlatformLink(id))
 
     return {
       manifest,
+      detectedOs,
       detectedPlatform,
       primaryDownload,
+      macDownloads: { arm64: macArm64, x64: macX64 },
+      winDownload: winX64,
       platformLinks,
     }
-  }, [detectedPlatform, manifest])
+  }, [detectedOs, detectedPlatform, manifest])
 }

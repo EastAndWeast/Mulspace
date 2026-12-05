@@ -1,9 +1,11 @@
 import { Fragment, useState } from 'react'
-import { ArrowUpRight, Download, Folder, Layers, Sparkles } from 'lucide-react'
+import { Folder, Layers, Sparkles } from 'lucide-react'
 import productDark from '../assets/product-dark.png'
 import productLight from '../assets/product-light.png'
 import { LINKS, SCENARIOS, type ScenarioId } from '../data/content'
 import type { PlatformDownloadLink, PrimaryDownloadState } from '../hooks/useReleaseDownload'
+import type { VisitorOs } from '../lib/downloads'
+import { DownloadButtons } from './DownloadButtons'
 
 const SCENARIO_ICONS: Record<ScenarioId, typeof Sparkles> = {
   personal: Sparkles,
@@ -12,11 +14,23 @@ const SCENARIO_ICONS: Record<ScenarioId, typeof Sparkles> = {
 }
 
 interface HeroSectionProps {
+  detectedOs: VisitorOs
   primaryDownload: PrimaryDownloadState
+  macDownloads: {
+    arm64: PlatformDownloadLink
+    x64: PlatformDownloadLink
+  }
+  winDownload: PlatformDownloadLink
   platformLinks: PlatformDownloadLink[]
 }
 
-export function HeroSection({ primaryDownload, platformLinks }: HeroSectionProps) {
+export function HeroSection({
+  detectedOs,
+  primaryDownload,
+  macDownloads,
+  winDownload,
+  platformLinks,
+}: HeroSectionProps) {
   const [activeScenario, setActiveScenario] = useState<ScenarioId>('personal')
   const currentScenario = SCENARIOS.find((item) => item.id === activeScenario) ?? SCENARIOS[0]!
 
@@ -40,20 +54,11 @@ export function HeroSection({ primaryDownload, platformLinks }: HeroSectionProps
           </p>
 
           <div className="hero-actions">
-            <a
-              href={primaryDownload.href}
-              download={primaryDownload.isDirect ? primaryDownload.filename : undefined}
-              target={primaryDownload.isDirect ? undefined : '_blank'}
-              rel={primaryDownload.isDirect ? undefined : 'noopener noreferrer'}
-              className="btn-dark btn-dark--hero"
-            >
-              <span>{primaryDownload.label}</span>
-              {primaryDownload.isDirect ? (
-                <Download size={18} strokeWidth={2.2} aria-hidden="true" />
-              ) : (
-                <ArrowUpRight size={18} strokeWidth={2.2} aria-hidden="true" />
-              )}
-            </a>
+            <DownloadButtons
+              detectedOs={detectedOs}
+              macDownloads={macDownloads}
+              winDownload={winDownload}
+            />
 
             <span className="hero-actions__divider" aria-hidden="true" />
             <span className="hero-meta">

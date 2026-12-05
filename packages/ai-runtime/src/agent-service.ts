@@ -20,10 +20,15 @@ import {
   type McpServerConfig,
   type RunBatchJobInput,
   type SkillDefinition,
+  type TabId,
   type Workspace,
   type WorkspaceId,
 } from '@wb/contracts'
-import { detectHumanTakeoverNeeded, type ICdpAutomationBridge } from './cdp-automation.js'
+import {
+  detectHumanTakeoverNeeded,
+  type ICdpAutomationBridge,
+  type PageSnapshotResult,
+} from './cdp-automation.js'
 import {
   LLMClient,
   LLMProviderHttpError,
@@ -151,9 +156,26 @@ interface PendingToolConfirmation {
   nonce: string
   workspaceId: WorkspaceId
   sessionId: string
+  tabId: TabId | null
+  snapshotToken?: string
+  snapshotUrl?: string
   toolName: string
   args: Record<string, unknown>
   allowedToolSet?: Set<string>
+  expiresAt: number
+}
+
+interface PendingTakeoverResume {
+  nonce: string
+  workspaceId: WorkspaceId
+  sessionId: string
+  tabId: TabId | null
+  url?: string
+  expiresAt: number
+}
+
+interface ApprovedTakeoverOnce {
+  url?: string
   expiresAt: number
 }
 
@@ -227,6 +249,9 @@ export class AgentService implements IKernelModule, IAgentRuntime {
   private readonly mcpServer: BrowserMcpServer
   private readonly cancelledTasks = new Set<string>()
   private readonly pendingConfirmations = new Map<string, PendingToolConfirmation>()
+  private readonly pendingTakeoverResumes = new Map<string, PendingTakeoverResume>()
+  private readonly approvedTakeoverOnceByTab = new Map<TabId, ApprovedTakeoverOnce>()
+  private readonly latestSnapshotByTab = new Map<TabId, PageSnapshotResult>()
 
   constructor(
     private readonly storage: IStorageRepository,
@@ -622,26 +647,84 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         this.pendingConfirmations.delete(nonce)
       }
     }
+    for (const [nonce, entry] of this.pendingTakeoverResumes.entries()) {
+      if (entry.expiresAt <= now) {
+        this.pendingTakeoverResumes.delete(nonce)
+      }
+    }
+    for (const [tabId, entry] of this.approvedTakeoverOnceByTab.entries()) {
+      if (entry.expiresAt <= now) {
+        this.approvedTakeoverOnceByTab.delete(tabId)
+      }
+    }
   }
 
-  private async checkHumanTakeoverBeforeAction(
+  private consumeOrDetectTakeover(
     workspaceId: WorkspaceId,
+    sessionId: string,
+    tabId: TabId | null,
+    snap: PageSnapshotResult,
+  ): AgentA2UICard | null {
+    this.pruneExpiredConfirmations()
+    const rawCard = detectHumanTakeoverNeeded(snap)
+    if (!rawCard) return null
+
+    if (tabId) {
+      const approvedOnce = this.approvedTakeoverOnceByTab.get(tabId)
+      if (
+        approvedOnce &&
+        approvedOnce.expiresAt > Date.now() &&
+        (!approvedOnce.url || approvedOnce.url === snap.url)
+      ) {
+        this.approvedTakeoverOnceByTab.delete(tabId)
+        return null
+      }
+    }
+
+    const resumeNonce = randomBytes(16).toString('base64url')
+    this.pendingTakeoverResumes.set(resumeNonce, {
+      nonce: resumeNonce,
+      workspaceId,
+      sessionId,
+      tabId,
+      url: snap.url,
+      expiresAt: Date.now() + CONFIRMATION_TTL_MS,
+    })
+    return detectHumanTakeoverNeeded(snap, { resumeNonce })
+  }
+
+  private async captureTabSnapshot(tabId: TabId): Promise<PageSnapshotResult> {
+    const snap = await this.options.bridge.getAccessibilitySnapshot(tabId)
+    const normalized: PageSnapshotResult = snap.snapshotToken
+      ? snap
+      : { ...snap, snapshotToken: randomUUID() }
+    this.latestSnapshotByTab.set(tabId, normalized)
+    return normalized
+  }
+
+  private async inspectTabBeforeAction(
+    workspaceId: WorkspaceId,
+    tabId: TabId | null,
     toolName: string,
-  ): Promise<AgentA2UICard | null> {
-    if (toolName.startsWith('mcp__')) return null
-    const tabId = this.options.bridge.getActiveTabId(workspaceId)
-    if (!tabId) return null
+    sessionId?: string,
+  ): Promise<{ takeoverCard: AgentA2UICard | null; snapshot?: PageSnapshotResult }> {
+    if (toolName.startsWith('mcp__')) return { takeoverCard: null }
+    if (!tabId) return { takeoverCard: null }
     const ownerWs = this.options.bridge.getTabWorkspaceId(tabId)
     if (!ownerWs) {
       throw new Error('无法验证目标标签页所属工作区，已拒绝访问')
     }
     this.guard.assertSameWorkspace(workspaceId, ownerWs)
     try {
-      const snap = await this.options.bridge.getAccessibilitySnapshot(tabId)
-      return detectHumanTakeoverNeeded(`${snap.title}\n${snap.url}\n${snap.textExcerpt}`)
+      const snap = await this.captureTabSnapshot(tabId)
+      const activeSessionId = sessionId ?? this.getActiveSession(workspaceId).id
+      return {
+        takeoverCard: this.consumeOrDetectTakeover(workspaceId, activeSessionId, tabId, snap),
+        snapshot: snap,
+      }
     } catch (err) {
       // Allow `navigate` when the tab is currently on an internal/newtab page
-      if (toolName === 'navigate') return null
+      if (toolName === 'navigate') return { takeoverCard: null }
       throw err
     }
   }
@@ -651,15 +734,60 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     nonce: string,
     toolName: string,
     args: Record<string, unknown>,
+    tabId: TabId | null,
+    snapshot?: PageSnapshotResult,
   ): AgentA2UICard {
+    const ref = typeof args.ref === 'string' ? args.ref : String(args.ref ?? '')
+    const matchedElement = ref ? snapshot?.elements.find((el) => el.ref === ref) : undefined
+    const elementLabel = matchedElement
+      ? `${matchedElement.name || '(未命名)'} (${matchedElement.role}, ${ref})`
+      : ref || '(未指定)'
+    const textValue = typeof args.text === 'string' ? args.text : String(args.text ?? '')
+    const willSubmit = args.submit === true
+    const fullUrl = toolName === 'navigate' ? String(args.url ?? '') : (snapshot?.url ?? '')
+
     const targetSummary =
       toolName === 'navigate'
-        ? String(args.url ?? '')
+        ? fullUrl
         : toolName === 'click_element'
-          ? `元素 ${String(args.ref ?? '')}`
+          ? `点击 ${elementLabel}`
           : toolName === 'type_text'
-            ? `向 ${String(args.ref ?? '')} 输入（长度 ${String(args.text ?? '').length}）`
-            : JSON.stringify(args).slice(0, 140)
+            ? `向 ${elementLabel} 输入「${textValue}」${willSubmit ? '（并提交表单）' : ''}`
+            : JSON.stringify(args).slice(0, toolName.startsWith('mcp__') ? 240 : 140)
+
+    const items: Array<{ label: string; value: string; badge?: string }> = [
+      { label: '工作区', value: ws.name, badge: ws.id },
+      { label: '待执行工具', value: toolName },
+    ]
+    if (toolName.startsWith('mcp__')) {
+      items.push({
+        label: '工具来源',
+        value: '外部远程 MCP 工具（每次调用均需人工确认）',
+        badge: '远程 MCP',
+      })
+    }
+    if (tabId) {
+      items.push({ label: '目标标签页', value: tabId })
+    }
+    if (fullUrl) {
+      items.push({ label: '完整 URL', value: fullUrl })
+    }
+    if (toolName === 'click_element' || toolName === 'type_text') {
+      items.push({
+        label: '目标元素',
+        value: matchedElement ? `${matchedElement.name || '(未命名)'} [${matchedElement.role}]` : elementLabel,
+        badge: ref || undefined,
+      })
+      if (matchedElement?.role) {
+        items.push({ label: '元素角色', value: matchedElement.role })
+      }
+    }
+    if (toolName === 'type_text') {
+      items.push({ label: '要输入的文字', value: textValue || '(空)' })
+      items.push({ label: '是否提交表单', value: willSubmit ? '是' : '否' })
+    }
+    items.push({ label: '参数摘要', value: targetSummary || '(空)' })
+
     return {
       surfaceId: `confirm_${nonce.slice(0, 12)}`,
       title: '敏感操作人工确认闸门',
@@ -674,11 +802,7 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         {
           type: 'kv-list',
           id: 'details',
-          items: [
-            { label: '工作区', value: ws.name, badge: ws.id },
-            { label: '待执行工具', value: toolName },
-            { label: '参数摘要', value: targetSummary || '(空)' },
-          ],
+          items,
         },
         {
           type: 'action-row',
@@ -702,6 +826,50 @@ export class AgentService implements IKernelModule, IAgentRuntime {
       throw new Error(`Workspace not found: ${workspaceId}`)
     }
     this.pruneExpiredConfirmations()
+
+    if (nonce.startsWith('takeover:')) {
+      const resumeNonce = nonce.slice('takeover:'.length)
+      const resumeEntry = this.pendingTakeoverResumes.get(resumeNonce)
+      if (!resumeEntry) {
+        throw new Error('一次性人工验证继续令牌不存在、已使用或已过期，请重新检查页面状态。')
+      }
+      if (resumeEntry.workspaceId !== workspaceId) {
+        throw new WorkspaceBoundaryViolationError(workspaceId, resumeEntry.workspaceId)
+      }
+      this.pendingTakeoverResumes.delete(resumeNonce)
+
+      const store = this.getOrCreateWorkspaceStore(workspaceId)
+      const session =
+        store.sessions.find((s) => s.id === resumeEntry.sessionId) ?? this.getActiveSession(workspaceId)
+      const activeTabId = this.options.bridge.getActiveTabId(workspaceId)
+      if (resumeEntry.tabId && activeTabId !== resumeEntry.tabId) {
+        throw new Error('当前激活标签页与触发验证时不一致，已拒绝继续放行。')
+      }
+      if (approved && resumeEntry.tabId) {
+        this.approvedTakeoverOnceByTab.set(resumeEntry.tabId, {
+          url: resumeEntry.url,
+          expiresAt: Date.now() + CONFIRMATION_TTL_MS,
+        })
+      }
+      const msg: AgentMessage = {
+        id: `msg_${randomUUID().slice(0, 8)}`,
+        workspaceId,
+        sessionId: session.id,
+        role: 'assistant',
+        content: approved
+          ? '已记录一次性人工验证确认（仅对当前标签页下一次操作有效），您可以继续下一步操作。'
+          : '已取消继续，AI 将保持暂停状态。',
+        createdAt: Date.now(),
+      }
+      session.messages.push(msg)
+      if (session.messages.length > MAX_MESSAGES_PER_SESSION) {
+        session.messages.splice(0, session.messages.length - MAX_MESSAGES_PER_SESSION)
+      }
+      session.updatedAt = msg.createdAt
+      await this.persistWorkspaceSessions(workspaceId)
+      this.ctx.events.emit('ai:message', { workspaceId })
+      return session.messages.map((m) => structuredClone(m))
+    }
 
     const pending = this.pendingConfirmations.get(nonce)
     if (!pending) {
@@ -742,11 +910,46 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     }
 
     const activeTabId = this.options.bridge.getActiveTabId(workspaceId)
+    if (!pending.toolName.startsWith('mcp__')) {
+      if (pending.tabId && activeTabId !== pending.tabId) {
+        await appendAndEmit({
+          id: `msg_${randomUUID().slice(0, 8)}`,
+          workspaceId,
+          sessionId: session.id,
+          role: 'assistant',
+          isError: true,
+          content: `安全护栏拦截：当前激活标签页（${activeTabId ?? '无'}）与发起确认时的标签页（${pending.tabId}）不一致，已拒绝执行「${pending.toolName}」，请切换回原标签页后重新发起。`,
+          createdAt: Date.now(),
+        })
+        return session.messages.map((m) => structuredClone(m))
+      }
+      if (pending.snapshotToken && activeTabId) {
+        const cachedSnap = this.latestSnapshotByTab.get(activeTabId)
+        if (cachedSnap?.snapshotToken && cachedSnap.snapshotToken !== pending.snapshotToken) {
+          await appendAndEmit({
+            id: `msg_${randomUUID().slice(0, 8)}`,
+            workspaceId,
+            sessionId: session.id,
+            role: 'assistant',
+            isError: true,
+            content: `安全护栏拦截：页面快照已更新（令牌失效），请重新获取快照后再确认执行「${pending.toolName}」。`,
+            createdAt: Date.now(),
+          })
+          return session.messages.map((m) => structuredClone(m))
+        }
+      }
+    }
+
     if (activeTabId) {
       await this.options.bridge.setTabAiBusy(workspaceId, activeTabId, true)
     }
     try {
-      const takeoverCard = await this.checkHumanTakeoverBeforeAction(workspaceId, pending.toolName)
+      const { takeoverCard, snapshot: verifiedSnap } = await this.inspectTabBeforeAction(
+        workspaceId,
+        pending.tabId ?? activeTabId,
+        pending.toolName,
+        session.id,
+      )
       if (takeoverCard) {
         await appendAndEmit({
           id: `msg_${randomUUID().slice(0, 8)}`,
@@ -759,8 +962,27 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         })
         return session.messages.map((m) => structuredClone(m))
       }
+      if (
+        pending.snapshotUrl &&
+        pending.toolName !== 'navigate' &&
+        verifiedSnap &&
+        verifiedSnap.url !== pending.snapshotUrl
+      ) {
+        throw new Error('安全护栏拦截：确认期间标签页 URL 已发生变化，已拒绝执行，请重新确认当前页面。')
+      }
+      if (!pending.toolName.startsWith('mcp__') && pending.tabId) {
+        const currentTabId = this.options.bridge.getActiveTabId(workspaceId)
+        if (currentTabId !== pending.tabId) {
+          throw new Error('安全护栏拦截：执行前检测到激活标签页已切换，已拒绝执行。')
+        }
+      }
 
-      const result = await this.executeAgentTool(workspaceId, pending.toolName, pending.args)
+      const result = await this.executeAgentTool(
+        workspaceId,
+        pending.toolName,
+        pending.args,
+        pending.tabId ?? undefined,
+      )
       await appendAndEmit({
         id: `msg_${randomUUID().slice(0, 8)}`,
         workspaceId,
@@ -961,8 +1183,13 @@ export class AgentService implements IKernelModule, IAgentRuntime {
 
       let finalReply = ''
       let detectedCard: AgentA2UICard | undefined
+      const loopTabId = this.options.bridge.getActiveTabId(workspaceId)
+      if (loopTabId) {
+        await this.options.bridge.setTabAiBusy(workspaceId, loopTabId, true)
+      }
 
-      for (let step = 0; step < 5; step++) {
+      try {
+        for (let step = 0; step < 5; step++) {
         if (taskId && this.cancelledTasks.has(taskId)) {
           finalReply = '任务已被用户取消。'
           break
@@ -991,25 +1218,50 @@ export class AgentService implements IKernelModule, IAgentRuntime {
           }
 
           if (isSideEffectTool(call.name)) {
+            this.validateBuiltinToolArgs(call.name, call.arguments ?? {})
             if (call.name === 'navigate') {
-              this.guard.assertSafeNavigationUrl(String(call.arguments.url ?? ''))
+              const allowUnresolvedWhenProxied = ws.proxy.mode === 'custom'
+              await this.guard.assertSafeNavigationUrlAsync(String(call.arguments.url ?? ''), {
+                allowUnresolvedWhenProxied,
+              })
             }
-            const takeover = await this.checkHumanTakeoverBeforeAction(workspaceId, call.name)
+            const originTabId = call.name.startsWith('mcp__')
+              ? null
+              : this.options.bridge.getActiveTabId(workspaceId)
+            const { takeoverCard: takeover, snapshot: actionSnap } = await this.inspectTabBeforeAction(
+              workspaceId,
+              originTabId,
+              call.name,
+              session.id,
+            )
             if (takeover) {
               detectedCard = takeover
               break
             }
+            const contextSnap =
+              actionSnap ?? (originTabId ? this.latestSnapshotByTab.get(originTabId) : undefined)
             const nonce = randomBytes(24).toString('base64url')
+            const argsClone = structuredClone(call.arguments ?? {})
             this.pendingConfirmations.set(nonce, {
               nonce,
               workspaceId,
               sessionId: session.id,
+              tabId: originTabId,
+              snapshotToken: contextSnap?.snapshotToken,
+              snapshotUrl: contextSnap?.url,
               toolName: call.name,
-              args: structuredClone(call.arguments ?? {}),
+              args: argsClone,
               allowedToolSet: allowedToolSet ? new Set(allowedToolSet) : undefined,
               expiresAt: Date.now() + CONFIRMATION_TTL_MS,
             })
-            detectedCard = this.createConfirmationCard(ws, nonce, call.name, call.arguments ?? {})
+            detectedCard = this.createConfirmationCard(
+              ws,
+              nonce,
+              call.name,
+              argsClone,
+              originTabId,
+              contextSnap,
+            )
             finalReply = `工具「${call.name}」涉及页面或外部副作用，已暂停执行并等待您的确认。`
             waitingForConfirmation = true
             break
@@ -1017,7 +1269,10 @@ export class AgentService implements IKernelModule, IAgentRuntime {
 
           const rawToolResult = await this.executeAgentTool(workspaceId, call.name, call.arguments)
           if (call.name === 'get_page_snapshot') {
-            const card = detectHumanTakeoverNeeded(rawToolResult)
+            const snapObj = loopTabId ? this.latestSnapshotByTab.get(loopTabId) : undefined
+            const card = snapObj
+              ? this.consumeOrDetectTakeover(workspaceId, session.id, loopTabId, snapObj)
+              : detectHumanTakeoverNeeded(rawToolResult)
             if (card) detectedCard = card
           }
           const wrappedResult =
@@ -1038,6 +1293,11 @@ export class AgentService implements IKernelModule, IAgentRuntime {
         if (detectedCard) {
           finalReply = '检测到页面需要人工完成安全验证，已暂停自动操作。'
           break
+        }
+      }
+      } finally {
+        if (loopTabId) {
+          await this.options.bridge.setTabAiBusy(workspaceId, loopTabId, false)
         }
       }
 
@@ -1141,6 +1401,7 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     agentWorkspaceId: WorkspaceId,
     name: string,
     args: Record<string, unknown>,
+    expectedTabId?: TabId,
   ): Promise<string> {
     if (name === 'get_workspace_env') {
       const ws = this.options.getWorkspace(agentWorkspaceId)
@@ -1161,7 +1422,11 @@ export class AgentService implements IKernelModule, IAgentRuntime {
       return this.mcpClient.callRemoteTool(agentWorkspaceId, name, args, wsFetch)
     }
 
-    const tabId = this.options.bridge.getActiveTabId(agentWorkspaceId)
+    const activeTabId = this.options.bridge.getActiveTabId(agentWorkspaceId)
+    if (expectedTabId && activeTabId !== expectedTabId) {
+      throw new Error('安全护栏拦截：目标标签页不再处于激活状态，已拒绝执行。')
+    }
+    const tabId = expectedTabId ?? activeTabId
     if (!tabId) {
       return '当前工作区暂无活动标签页'
     }
@@ -1172,25 +1437,58 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     this.guard.assertSameWorkspace(agentWorkspaceId, ownerWs)
 
     if (name === 'get_page_snapshot') {
-      const snap = await this.options.bridge.getAccessibilitySnapshot(tabId)
+      const snap = await this.captureTabSnapshot(tabId)
       return JSON.stringify(snap)
     }
     if (name === 'navigate') {
-      const safeUrl = this.guard.assertSafeNavigationUrl(String(args.url ?? ''))
+      this.validateBuiltinToolArgs(name, args)
+      const ws = this.options.getWorkspace(agentWorkspaceId)
+      const allowUnresolvedWhenProxied = ws?.proxy.mode === 'custom'
+      const safeUrl = await this.guard.assertSafeNavigationUrlAsync(args.url as string, {
+        allowUnresolvedWhenProxied,
+      })
       return this.options.bridge.navigate(tabId, safeUrl)
     }
     if (name === 'click_element') {
-      return this.options.bridge.clickRef(tabId, String(args.ref ?? ''))
+      this.validateBuiltinToolArgs(name, args)
+      return this.options.bridge.clickRef(tabId, args.ref as string)
     }
     if (name === 'type_text') {
+      this.validateBuiltinToolArgs(name, args)
       return this.options.bridge.typeRef(
         tabId,
-        String(args.ref ?? ''),
-        String(args.text ?? ''),
-        Boolean(args.submit),
+        args.ref as string,
+        args.text as string,
+        args.submit === true,
       )
     }
 
     return `未知工具: ${name}`
+  }
+
+  private validateBuiltinToolArgs(name: string, args: Record<string, unknown>): void {
+    if (name === 'navigate') {
+      if (typeof args.url !== 'string' || !args.url.trim()) {
+        throw new Error('参数校验失败：navigate 的 url 必须为非空字符串')
+      }
+      return
+    }
+    if (name === 'click_element') {
+      if (typeof args.ref !== 'string' || !args.ref.trim()) {
+        throw new Error('参数校验失败：click_element 的 ref 必须为非空字符串')
+      }
+      return
+    }
+    if (name === 'type_text') {
+      if (typeof args.ref !== 'string' || !args.ref.trim()) {
+        throw new Error('参数校验失败：type_text 的 ref 必须为非空字符串')
+      }
+      if (typeof args.text !== 'string') {
+        throw new Error('参数校验失败：type_text 的 text 必须为字符串')
+      }
+      if (args.submit !== undefined && typeof args.submit !== 'boolean') {
+        throw new Error('参数校验失败：type_text 的 submit 必须为布尔值（仅 true 才会提交表单）')
+      }
+    }
   }
 }

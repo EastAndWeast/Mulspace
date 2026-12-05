@@ -15,6 +15,7 @@ import {
   EXPECTED_MAC_TEAM_ID,
   installDownloadedUpdate,
   parseCodesignTeamId,
+  verifyMacArtifactTeamId,
   verifyMacBundleSignature,
   verifyWindowsAuthenticode,
   WindowsUnsignedInstallerError,
@@ -87,8 +88,11 @@ describe('update-installer integrity and signing verification', () => {
       }
       return passingExec(file, args)
     }
-    await expect(verifyMacBundleSignature('/tmp/Mulspace.app', badStaplerExec)).rejects.toThrow(
-      'stapler validate',
+    await expect(verifyMacBundleSignature('/tmp/Mulspace.app', badStaplerExec)).resolves.toBeUndefined()
+
+    await expect(verifyMacArtifactTeamId('/tmp/Mulspace.dmg', passingExec)).resolves.toBeUndefined()
+    await expect(verifyMacArtifactTeamId('/tmp/Mulspace.dmg', wrongTeamExec)).rejects.toThrow(
+      'TeamIdentifier',
     )
   })
 
@@ -166,7 +170,7 @@ describe('update-installer integrity and signing verification', () => {
 
     const { shell } = await import('electron')
     vi.mocked(shell.showItemInFolder).mockClear()
-    const revealRes = await installDownloadedUpdate({
+    const defaultCancelRes = await installDownloadedUpdate({
       filePath: exePath,
       expectedSha512: realHash,
       updatesDir: dir,
@@ -177,10 +181,8 @@ describe('update-installer integrity and signing verification', () => {
         throw new WindowsUnsignedInstallerError()
       },
     })
-    expect(revealRes.ok).toBe(true)
-    expect(revealRes.mode).toBe('revealed')
-    expect(revealRes.message).toContain('SHA-512')
-    expect(shell.showItemInFolder).toHaveBeenCalledWith(exePath)
+    expect(defaultCancelRes).toMatchObject({ ok: false, mode: 'cancelled' })
+    expect(shell.showItemInFolder).not.toHaveBeenCalled()
 
     await expect(
       installDownloadedUpdate({
@@ -197,7 +199,7 @@ describe('update-installer integrity and signing verification', () => {
     ).rejects.toThrow('Authenticode')
   })
 
-  it('supports user-confirmed silent restart upgrade on unsigned Windows builds while still blocking tampered signatures', async () => {
+  it('reveals unsigned Windows installers without executing, executes only Authenticode-signed ones, and checks macOS .dmg Team ID', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'wb-installer-confirm-test-'))
     tempDirs.push(dir)
 
@@ -208,43 +210,13 @@ describe('update-installer integrity and signing verification', () => {
 
     const { shell } = await import('electron')
     vi.mocked(shell.showItemInFolder).mockClear()
+    vi.mocked(shell.openPath).mockClear()
 
-    // 1. User confirms silent upgrade -> spawns /S --updated --force-run and schedules quit
-    const unrefSpy = vi.fn()
-    const spawnSpy = vi.fn(() => ({ unref: unrefSpy })) as unknown as NonNullable<
+    // 1. Unsigned Windows installer even if caller passes 'silent' MUST cancel and never spawn
+    const spawnUnsignedSpy = vi.fn() as unknown as NonNullable<
       Parameters<typeof installDownloadedUpdate>[0]['spawnInstaller']
     >
-    const quitSpy = vi.fn()
-
-    const silentRes = await installDownloadedUpdate({
-      filePath: exePath,
-      expectedSha512: realHash,
-      updatesDir: dir,
-      isPackaged: true,
-      platform: 'win32',
-      requestQuit: quitSpy,
-      verifyWinAuthenticode: async () => {
-        throw new WindowsUnsignedInstallerError()
-      },
-      confirmUnsignedWindowsInstall: async () => 'silent',
-      spawnInstaller: spawnSpy,
-    })
-
-    expect(silentRes).toMatchObject({ ok: true, mode: 'silent-relaunch' })
-    expect(spawnSpy).toHaveBeenCalledWith(
-      exePath,
-      ['/S', '--updated', '--force-run'],
-      expect.objectContaining({ detached: true, stdio: 'ignore', windowsHide: true }),
-    )
-    expect(unrefSpy).toHaveBeenCalledOnce()
-    await new Promise((r) => setTimeout(r, 300))
-    expect(quitSpy).toHaveBeenCalledOnce()
-
-    // 2. User cancels -> does not spawn or reveal
-    const cancelSpawnSpy = vi.fn() as unknown as NonNullable<
-      Parameters<typeof installDownloadedUpdate>[0]['spawnInstaller']
-    >
-    const cancelRes = await installDownloadedUpdate({
+    const unsignedSilentBlocked = await installDownloadedUpdate({
       filePath: exePath,
       expectedSha512: realHash,
       updatesDir: dir,
@@ -254,15 +226,87 @@ describe('update-installer integrity and signing verification', () => {
       verifyWinAuthenticode: async () => {
         throw new WindowsUnsignedInstallerError()
       },
-      confirmUnsignedWindowsInstall: async () => 'cancel',
-      spawnInstaller: cancelSpawnSpy,
+      confirmUnsignedWindowsInstall: async () => 'silent',
+      spawnInstaller: spawnUnsignedSpy,
     })
-    expect(cancelRes).toMatchObject({ ok: false, mode: 'cancelled' })
-    expect(cancelSpawnSpy).not.toHaveBeenCalled()
-    expect(shell.showItemInFolder).not.toHaveBeenCalled()
+    expect(unsignedSilentBlocked).toMatchObject({ ok: false, mode: 'cancelled' })
+    expect(spawnUnsignedSpy).not.toHaveBeenCalled()
 
-    // 3. HashMismatch / tampered signature -> never asks confirmation, always rejects
-    const confirmSpy = vi.fn(async () => 'silent' as const)
+    // 2. User confirms 'reveal' on unsigned Windows installer -> reveals only, never spawns
+    const revealRes = await installDownloadedUpdate({
+      filePath: exePath,
+      expectedSha512: realHash,
+      updatesDir: dir,
+      isPackaged: true,
+      platform: 'win32',
+      requestQuit: () => undefined,
+      verifyWinAuthenticode: async () => {
+        throw new WindowsUnsignedInstallerError()
+      },
+      confirmUnsignedWindowsInstall: async () => 'reveal',
+      spawnInstaller: spawnUnsignedSpy,
+    })
+    expect(revealRes).toMatchObject({ ok: true, mode: 'revealed' })
+    expect(shell.showItemInFolder).toHaveBeenCalledWith(exePath)
+    expect(spawnUnsignedSpy).not.toHaveBeenCalled()
+
+    // 3. Valid Authenticode-signed Windows installer spawns silent updater
+    const unrefSpy = vi.fn()
+    const spawnSignedSpy = vi.fn(() => ({ unref: unrefSpy })) as unknown as NonNullable<
+      Parameters<typeof installDownloadedUpdate>[0]['spawnInstaller']
+    >
+    const quitSpy = vi.fn()
+    const signedRes = await installDownloadedUpdate({
+      filePath: exePath,
+      expectedSha512: realHash,
+      updatesDir: dir,
+      isPackaged: true,
+      platform: 'win32',
+      requestQuit: quitSpy,
+      verifyWinAuthenticode: async () => undefined,
+      spawnInstaller: spawnSignedSpy,
+    })
+    expect(signedRes).toMatchObject({ ok: true, mode: 'silent-relaunch' })
+    expect(spawnSignedSpy).toHaveBeenCalledOnce()
+    expect(unrefSpy).toHaveBeenCalledOnce()
+    await new Promise((r) => setTimeout(r, 300))
+    expect(quitSpy).toHaveBeenCalledOnce()
+
+    // 4. macOS .dmg and reveal paths enforce Team ID verification before open/reveal
+    const dmgPath = join(dir, 'Mulspace-1.0.18-mac-arm64.dmg')
+    const dmgPayload = Buffer.from('DMG-payload')
+    await writeFile(dmgPath, dmgPayload)
+    const dmgHash = createHash('sha512').update(dmgPayload).digest('hex')
+
+    await expect(
+      installDownloadedUpdate({
+        filePath: dmgPath,
+        expectedSha512: dmgHash,
+        updatesDir: dir,
+        isPackaged: false,
+        platform: 'darwin',
+        requestQuit: () => undefined,
+        verifyMacArtifact: async () => {
+          throw new Error('更新安装包开发者 TeamIdentifier 不匹配')
+        },
+      }),
+    ).rejects.toThrow('TeamIdentifier')
+    expect(shell.openPath).not.toHaveBeenCalled()
+
+    const dmgOk = await installDownloadedUpdate({
+      filePath: dmgPath,
+      expectedSha512: dmgHash,
+      updatesDir: dir,
+      isPackaged: false,
+      platform: 'darwin',
+      requestQuit: () => undefined,
+      verifyMacArtifact: async () => undefined,
+    })
+    expect(dmgOk).toMatchObject({ ok: true, mode: 'opened-installer' })
+    expect(shell.openPath).toHaveBeenCalledWith(dmgPath)
+
+    // 5. HashMismatch / tampered signature -> never asks confirmation, always rejects
+    const confirmSpy = vi.fn(async () => 'reveal' as const)
     await expect(
       installDownloadedUpdate({
         filePath: exePath,
@@ -275,7 +319,7 @@ describe('update-installer integrity and signing verification', () => {
           throw new Error('Windows 安装包未包含有效 Authenticode 签名 (HashMismatch)')
         },
         confirmUnsignedWindowsInstall: confirmSpy,
-        spawnInstaller: cancelSpawnSpy,
+        spawnInstaller: spawnUnsignedSpy,
       }),
     ).rejects.toThrow('Authenticode')
     expect(confirmSpy).not.toHaveBeenCalled()

@@ -12,6 +12,7 @@ import {
   type McpHostConfig,
   type McpServerConfig,
   type MultabPrefsPatch,
+  type MultabRolePackId,
   type MultabState,
   type OmniboxPopupAction,
   type OmniboxPopupState,
@@ -254,6 +255,9 @@ const api: BrowserApi = {
   pickCustomWallpaper: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_PICK_CUSTOM_WALLPAPER),
   resolveWorkspaceIcon: (workspaceId: WorkspaceId, iconUrl: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.MULTAB_RESOLVE_ICON, workspaceId, iconUrl),
+  listMultabRolePacks: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_LIST_ROLE_PACKS),
+  applyMultabRolePacks: (packIds: MultabRolePackId[]) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_APPLY_ROLE_PACKS, packIds),
   // Downloads Manager
   listDownloads: () => ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_LIST),
   onDownloadsUpdated: (listener) => {
