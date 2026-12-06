@@ -1,7 +1,22 @@
-import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs'
+import {
+  appendFileSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { dirname } from 'node:path'
 
 export const MAX_CRASH_LOG_BYTES = 256 * 1024
+export const STARTUP_CRASH_LOOP_WINDOW_MS = 5 * 60 * 1000
+export const STARTUP_CRASH_LOOP_THRESHOLD = 2
+
+export interface StartupGuardResult {
+  safeMode: boolean
+  consecutiveUnfinishedBoots: number
+}
 
 export interface CrashGuardOptions {
   logFilePath: string
@@ -111,4 +126,66 @@ export function installProcessErrorGuards(
     record('unhandledRejection', reason)
     console.error('[CrashGuard][unhandledRejection]', reason)
   })
+}
+
+/**
+ * Tracks unfinished app boots within `STARTUP_CRASH_LOOP_WINDOW_MS` so repeated
+ * startup crashes automatically enter safe recovery mode without manual JSON edits.
+ */
+export function recordStartupAttempt(
+  markerPath: string,
+  now = Date.now(),
+): StartupGuardResult {
+  let nextCount = 1
+  try {
+    const raw = readFileSync(markerPath, 'utf8')
+    const parsed = JSON.parse(raw) as {
+      consecutiveUnfinishedBoots?: unknown
+      lastBootAt?: unknown
+    }
+    const prevCount =
+      typeof parsed.consecutiveUnfinishedBoots === 'number' &&
+      Number.isFinite(parsed.consecutiveUnfinishedBoots)
+        ? Math.max(0, Math.floor(parsed.consecutiveUnfinishedBoots))
+        : 0
+    const lastBootAt =
+      typeof parsed.lastBootAt === 'number' && Number.isFinite(parsed.lastBootAt)
+        ? parsed.lastBootAt
+        : 0
+    if (
+      prevCount > 0 &&
+      lastBootAt > 0 &&
+      now - lastBootAt >= 0 &&
+      now - lastBootAt < STARTUP_CRASH_LOOP_WINDOW_MS
+    ) {
+      nextCount = prevCount + 1
+    }
+  } catch {
+    nextCount = 1
+  }
+
+  try {
+    mkdirSync(dirname(markerPath), { recursive: true })
+    writeFileSync(
+      markerPath,
+      JSON.stringify({ consecutiveUnfinishedBoots: nextCount, lastBootAt: now }),
+      { encoding: 'utf8', mode: 0o600 },
+    )
+  } catch {
+    return { safeMode: false, consecutiveUnfinishedBoots: 1 }
+  }
+
+  return {
+    safeMode: nextCount >= STARTUP_CRASH_LOOP_THRESHOLD,
+    consecutiveUnfinishedBoots: nextCount,
+  }
+}
+
+/** Clears the startup attempt marker once the app finishes booting stably or exits cleanly. */
+export function clearStartupAttempt(markerPath: string): void {
+  try {
+    rmSync(markerPath, { force: true })
+  } catch {
+    // Never throw from crash guard cleanup
+  }
 }

@@ -93,9 +93,13 @@ import {
   type PrecomputedClientHints,
 } from './user-agent.js'
 import {
+  formatExternalAppDisplayName,
+  isAllowedExternalProtocolUrl,
   isSafeExtensionRelativePath,
   isSafeWebNavigationUrl,
+  normalizeCertHost,
   normalizeNavigationInput,
+  parseExternalProtocolUrl,
   sanitizeFaviconUrl,
   sanitizeTabTitle,
 } from './url-security.js'
@@ -173,6 +177,8 @@ export class BrowserWindowManager
   private readonly tabNavSeq = new Map<TabId, number>()
   private readonly permissionStore = new WorkspacePermissionStore()
   private readonly pendingPermissionPrompts = new Map<string, Promise<boolean>>()
+  private readonly pendingExternalProtocolPrompts = new Map<string, Promise<boolean>>()
+  private readonly recentExternalProtocolRequests = new Map<string, number>()
   private readonly lastAppliedIsolation = new Map<WorkspaceId, string>()
   private readonly appliedProxySigByPartition = new Map<string, string>()
   private readonly blockedProxyReasonByPartition = new Map<string, string>()
@@ -663,7 +669,7 @@ export class BrowserWindowManager
   private installCertificateVerifyProc(partition: string, ses: Electron.Session): void {
     ses.setCertificateVerifyProc((request, callback) => {
       try {
-        const host = request.hostname.toLowerCase()
+        const host = normalizeCertHost(request.hostname)
         if (host && request.verificationResult && request.verificationResult !== 'OK') {
           this.observedBadCertByPartitionHost.set(`${partition}|${host}`, {
             error: request.verificationResult,
@@ -704,7 +710,7 @@ export class BrowserWindowManager
         }
         if (/^https:\/\//i.test(u)) {
           try {
-            const host = new URL(u).hostname.toLowerCase()
+            const host = normalizeCertHost(u)
             const partHostKey = `${partition}|${host}`
             if (
               host &&
@@ -913,6 +919,7 @@ export class BrowserWindowManager
   async createBrowserWindow(
     targetWorkspaceId?: WorkspaceId,
     waitBeforeAttachTab?: Promise<void>,
+    options?: { safeRecoveryMode?: boolean },
   ): Promise<WindowId> {
     this.ensureChromeCspInstalled()
     const windowId = `win_${++this.windowSeq}`
@@ -1160,7 +1167,11 @@ export class BrowserWindowManager
 
     // Show BaseWindow before creating/attaching workspace WebContentsView so macOS attaches an active, unthrottled surface
     baseWindow.show()
-    await this.ensureActiveTabForWorkspace(workspaceId, windowId)
+    await this.ensureActiveTabForWorkspace(
+      workspaceId,
+      windowId,
+      Boolean(options?.safeRecoveryMode),
+    )
 
     this.pushSnapshotToWindow(windowId, true)
     setTimeout(() => {
@@ -1275,6 +1286,7 @@ export class BrowserWindowManager
       if (changed) {
         view.webContents.invalidate()
       }
+      void this.flushPendingTabLoad(win.attachedTabId, view)
     }
   }
 
@@ -1520,6 +1532,35 @@ export class BrowserWindowManager
     view.setVisible(this.shouldShowTabView(tabId, view))
   }
 
+  private isViewMountedInAnyWindow(tabId: TabId): boolean {
+    for (const win of this.windows.values()) {
+      if (!win.baseWindow.isDestroyed() && win.mountedTabIds.has(tabId)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  private async flushPendingTabLoad(tabId: TabId, view: WebContentsView): Promise<void> {
+    const pendingUrl = this.pendingLoadUrls.get(tabId)
+    if (!pendingUrl || !this.isViewMountedInAnyWindow(tabId) || view.webContents.isDestroyed()) {
+      return
+    }
+    this.pendingLoadUrls.delete(tabId)
+    const wsId = this.tabIdToWorkspaceId.get(tabId)
+    const ws = wsId ? this.workspaceService.get(wsId) : undefined
+    if (ws && !this.restoredSessionWorkspaces.has(ws.id)) {
+      await this.ensureSessionCookiesRestored(ws)
+    }
+    if (view.webContents.isDestroyed()) return
+    const blockReason = ws ? this.getWorkspaceProxyBlockReason(ws.id) : null
+    if (blockReason && wsId && /^https?:\/\//i.test(pendingUrl)) {
+      this.renderProxyBlockedErrorPage(wsId, tabId, view.webContents, pendingUrl, blockReason)
+      return
+    }
+    this.scheduleTabLoadUrl(tabId, view.webContents, pendingUrl)
+  }
+
   async attachView(tabId: TabId, windowId: WindowId): Promise<void> {
     const win = this.windows.get(windowId)
     if (!win) return
@@ -1557,26 +1598,7 @@ export class BrowserWindowManager
       if (changed) {
         view.webContents.invalidate()
       }
-    }
-
-    const pendingUrl = this.pendingLoadUrls.get(tabId)
-    if (pendingUrl) {
-      this.pendingLoadUrls.delete(tabId)
-      const wsId = this.tabIdToWorkspaceId.get(tabId)
-      const ws = wsId ? this.workspaceService.get(wsId) : undefined
-      if (ws && !this.restoredSessionWorkspaces.has(ws.id)) {
-        await this.ensureSessionCookiesRestored(ws)
-      }
-      if (!view.webContents.isDestroyed()) {
-        const blockReason = ws ? this.getWorkspaceProxyBlockReason(ws.id) : null
-        if (blockReason && wsId && /^https?:\/\//i.test(pendingUrl)) {
-          this.renderProxyBlockedErrorPage(wsId, tabId, view.webContents, pendingUrl, blockReason)
-        } else {
-          void view.webContents.loadURL(pendingUrl).catch(() => {
-            // Ignore ERR_ABORTED during rapid redirects/closes
-          })
-        }
-      }
+      await this.flushPendingTabLoad(tabId, view)
     }
   }
 
@@ -1699,6 +1721,164 @@ export class BrowserWindowManager
     return task
   }
 
+  private getRegisteredExternalAppName(url: string): string {
+    try {
+      return app.getApplicationNameForProtocol(url).trim()
+    } catch {
+      return ''
+    }
+  }
+
+  private async confirmExternalProtocolLaunch(
+    workspaceId: WorkspaceId,
+    rawUrl: string,
+    sourceUrl: string,
+    options: { fromOmnibox: boolean; sourceKey: string },
+  ): Promise<boolean> {
+    const parsed = parseExternalProtocolUrl(rawUrl)
+    if (!parsed) return false
+
+    const rawAppName = this.getRegisteredExternalAppName(parsed.url)
+    if (!rawAppName) {
+      if (options.fromOmnibox) {
+        const win = this.getFocusedManagedWindow()?.baseWindow ?? this.getPrimaryBaseWindow()
+        const msgOptions = {
+          type: 'info' as const,
+          title: '无法打开外部应用',
+          message: `未找到可处理「${parsed.scheme}://」协议的本地应用`,
+          detail: '请确认相关软件已安装并已在系统中注册该 URL Scheme。',
+          buttons: ['确定'],
+          defaultId: 0,
+          cancelId: 0,
+        }
+        if (win && !win.isDestroyed()) {
+          await dialog.showMessageBox(win, msgOptions)
+        } else {
+          await dialog.showMessageBox(msgOptions)
+        }
+        return false
+      }
+      if (process.platform !== 'linux') {
+        return false
+      }
+    }
+
+    let sourceOrigin = ''
+    if (!options.fromOmnibox && sourceUrl) {
+      try {
+        const parsedSource = new URL(sourceUrl)
+        if (parsedSource.protocol === 'http:' || parsedSource.protocol === 'https:') {
+          sourceOrigin = normalizePermissionOrigin(sourceUrl)
+        }
+      } catch {
+        sourceOrigin = ''
+      }
+    }
+
+    const permKey = `external-protocol:${parsed.scheme}`
+    if (
+      sourceOrigin &&
+      this.permissionStore.getDecision(workspaceId, sourceOrigin, permKey) === 'granted'
+    ) {
+      return true
+    }
+
+    const dedupeKey = `${workspaceId}|${options.sourceKey}|${parsed.url}`
+    const existing = this.pendingExternalProtocolPrompts.get(dedupeKey)
+    if (existing) return existing
+
+    const now = Date.now()
+    const recentAt = this.recentExternalProtocolRequests.get(dedupeKey)
+    if (recentAt !== undefined && now - recentAt < 1200) {
+      return false
+    }
+    this.recentExternalProtocolRequests.set(dedupeKey, now)
+
+    const task = (async () => {
+      const displayAppName = formatExternalAppDisplayName(rawAppName, parsed.scheme)
+      const previewUrl = parsed.url.length > 240 ? `${parsed.url.slice(0, 240)}…` : parsed.url
+      const sourceHost = (() => {
+        if (options.fromOmnibox) return '地址栏'
+        if (!sourceOrigin) return '当前页面'
+        try {
+          return new URL(sourceOrigin).host || sourceOrigin
+        } catch {
+          return sourceOrigin
+        }
+      })()
+
+      const win = this.getFocusedManagedWindow()?.baseWindow ?? this.getPrimaryBaseWindow()
+      const msgOptions = {
+        type: 'question' as const,
+        title: '打开外部应用',
+        message: `要打开「${displayAppName}」吗？`,
+        detail: `${
+          options.fromOmnibox
+            ? '你正在通过地址栏打开外部应用。'
+            : `网站 ${sourceHost} 想要打开此应用。`
+        }\n\n目标链接：${previewUrl}`,
+        buttons: sourceOrigin
+          ? ['取消', '打开', '在本工作区始终允许此协议']
+          : ['取消', '打开'],
+        defaultId: 0,
+        cancelId: 0,
+      }
+      const res =
+        win && !win.isDestroyed()
+          ? await dialog.showMessageBox(win, msgOptions)
+          : await dialog.showMessageBox(msgOptions)
+
+      if (res.response === 2 && sourceOrigin) {
+        this.permissionStore.grant(workspaceId, sourceOrigin, permKey)
+        return true
+      }
+      return res.response === 1
+    })().finally(() => {
+      this.pendingExternalProtocolPrompts.delete(dedupeKey)
+      this.recentExternalProtocolRequests.set(dedupeKey, Date.now())
+      if (this.recentExternalProtocolRequests.size > 64) {
+        const cutoff = Date.now() - 5000
+        for (const [k, ts] of this.recentExternalProtocolRequests) {
+          if (ts < cutoff) this.recentExternalProtocolRequests.delete(k)
+        }
+      }
+    })
+
+    this.pendingExternalProtocolPrompts.set(dedupeKey, task)
+    return task
+  }
+
+  private async handleExternalProtocolRequest(
+    workspaceId: WorkspaceId,
+    tabId: TabId | undefined,
+    rawUrl: string,
+    sourceUrl: string,
+    options?: { fromOmnibox?: boolean },
+  ): Promise<boolean> {
+    if (tabId && this.isTabAiGuarded(tabId)) {
+      return false
+    }
+    const allowed = await this.confirmExternalProtocolLaunch(workspaceId, rawUrl, sourceUrl, {
+      fromOmnibox: Boolean(options?.fromOmnibox),
+      sourceKey: tabId ?? 'global',
+    })
+    if (!allowed) return false
+    try {
+      await shell.openExternal(rawUrl.trim())
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async openExternalProtocolFromOmnibox(
+    workspaceId: WorkspaceId,
+    tabId: TabId,
+    rawUrl: string,
+  ): Promise<boolean> {
+    return this.handleExternalProtocolRequest(workspaceId, tabId, rawUrl, '', { fromOmnibox: true })
+  }
+
   private ensureSessionPolicies(
     workspaceId: WorkspaceId,
     partition: string,
@@ -1767,6 +1947,29 @@ export class BrowserWindowManager
 
     ses.setPermissionRequestHandler((webContents, permission, callback, details) => {
       try {
+        if (permission === 'openExternal') {
+          const externalUrl =
+            (details as Electron.OpenExternalPermissionRequest)?.externalURL ?? ''
+          if (!isAllowedExternalProtocolUrl(externalUrl)) {
+            callback(false)
+            return
+          }
+          const wcAlive = Boolean(webContents && !webContents.isDestroyed())
+          if (wcAlive && this.getAiGuardedTarget(webContents.id)) {
+            callback(false)
+            return
+          }
+          const sourceUrl = details?.requestingUrl || (wcAlive ? webContents.getURL() : '')
+          const tabId = wcAlive ? this.webContentsIdToTabId.get(webContents.id) : undefined
+          void this.confirmExternalProtocolLaunch(workspaceId, externalUrl, sourceUrl, {
+            fromOmnibox: false,
+            sourceKey: tabId ?? (wcAlive ? String(webContents.id) : 'session'),
+          }).then(
+            (allowed) => callback(allowed),
+            () => callback(false),
+          )
+          return
+        }
         if (AUTO_ALLOWED_PERMISSIONS.has(permission)) {
           callback(true)
           return
@@ -3179,10 +3382,28 @@ export class BrowserWindowManager
     return false
   }
 
-  private async ensureActiveTabForWorkspace(workspaceId: WorkspaceId, windowId: WindowId): Promise<void> {
+  private async ensureActiveTabForWorkspace(
+    workspaceId: WorkspaceId,
+    windowId: WindowId,
+    safeRecoveryMode = false,
+  ): Promise<void> {
     const tabs = this.tabLifecycle.getTabs(workspaceId)
     if (tabs.length === 0) {
       await this.tabLifecycle.createTab({ workspaceId, activate: true }, windowId)
+      return
+    }
+    if (safeRecoveryMode) {
+      const safeTab = tabs.find(
+        (t) =>
+          t.url === NEW_TAB_URL &&
+          (!t.snapshot?.url || t.snapshot.url === NEW_TAB_URL) &&
+          !this.isTabAttachedElsewhere(t.id, windowId),
+      )
+      if (safeTab) {
+        await this.tabLifecycle.activateTab(workspaceId, safeTab.id, windowId)
+        return
+      }
+      await this.tabLifecycle.createTab({ workspaceId, url: NEW_TAB_URL, activate: true }, windowId)
       return
     }
     const activeId = this.tabLifecycle.getActiveTabId(workspaceId) ?? tabs[0]!.id
@@ -3282,6 +3503,7 @@ export class BrowserWindowManager
     workspaceId: WorkspaceId,
     sourceTabId: TabId,
     details: Electron.HandlerDetails,
+    sourceWc?: WebContents,
   ): Electron.WindowOpenHandlerResponse {
     const decision = resolveWindowOpenDecision({
       url: details.url,
@@ -3290,6 +3512,16 @@ export class BrowserWindowManager
       frameName: details.frameName,
       hasPostBody: Boolean(details.postBody),
     })
+    if (decision.action === 'external') {
+      if (!this.isTabAiGuarded(sourceTabId)) {
+        const sourceUrl =
+          (sourceWc && !sourceWc.isDestroyed() ? sourceWc.getURL() : '') ||
+          details.referrer?.url ||
+          ''
+        void this.handleExternalProtocolRequest(workspaceId, sourceTabId, decision.url, sourceUrl)
+      }
+      return { action: 'deny' }
+    }
     if (decision.action === 'deny') {
       return { action: 'deny' }
     }
@@ -3422,6 +3654,14 @@ export class BrowserWindowManager
         if (navUrl.startsWith('data:text/html')) return
         if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true, allowBlob: true })) {
           event.preventDefault()
+          if (isAllowedExternalProtocolUrl(navUrl)) {
+            void this.handleExternalProtocolRequest(
+              workspaceId,
+              sourceTabId,
+              navUrl,
+              childWc.getURL(),
+            )
+          }
           return
         }
         if (/^https?:\/\//i.test(navUrl)) {
@@ -3441,6 +3681,28 @@ export class BrowserWindowManager
           }
         }
         updateOriginBar(navUrl)
+      })
+      childWc.on('will-frame-navigate', (details) => {
+        if (!details.isMainFrame && isAllowedExternalProtocolUrl(details.url)) {
+          details.preventDefault()
+          void this.handleExternalProtocolRequest(
+            workspaceId,
+            sourceTabId,
+            details.url,
+            childWc.getURL(),
+          )
+        }
+      })
+      childWc.on('will-redirect', (event, navUrl) => {
+        if (isAllowedExternalProtocolUrl(navUrl)) {
+          event.preventDefault()
+          void this.handleExternalProtocolRequest(
+            workspaceId,
+            sourceTabId,
+            navUrl,
+            childWc.getURL(),
+          )
+        }
       })
       childWc.on('did-navigate', (_e, navUrl) => updateOriginBar(navUrl))
       childWc.on('did-navigate-in-page', (_e, navUrl) => updateOriginBar(navUrl))
@@ -3491,7 +3753,7 @@ export class BrowserWindowManager
         if (!popupWin.isDestroyed()) popupWin.close()
       })
       childWc.setWindowOpenHandler((nestedDetails) =>
-        this.handleWebContentsWindowOpen(workspaceId, sourceTabId, nestedDetails),
+        this.handleWebContentsWindowOpen(workspaceId, sourceTabId, nestedDetails, childWc),
       )
     }
 
@@ -3512,7 +3774,7 @@ export class BrowserWindowManager
     const wc = view.webContents
 
     wc.setWindowOpenHandler((details) =>
-      this.handleWebContentsWindowOpen(workspaceId, tabId, details),
+      this.handleWebContentsWindowOpen(workspaceId, tabId, details, wc),
     )
 
     const syncNav = (inPage = false): void => {
@@ -3526,12 +3788,7 @@ export class BrowserWindowManager
       this.failedTabUrls.delete(tabId)
       const certEntry = this.allowedInsecureCertByTab.get(tabId)
       if (certEntry) {
-        let currentHost = ''
-        try {
-          currentHost = new URL(currentUrl).hostname.toLowerCase()
-        } catch {
-          currentHost = ''
-        }
+        const currentHost = normalizeCertHost(currentUrl)
         if (!currentHost || currentHost !== certEntry.hostname) {
           this.allowedInsecureCertByTab.delete(tabId)
           this.closePartitionConnections(certEntry.partition)
@@ -3575,18 +3832,13 @@ export class BrowserWindowManager
       }
     })
 
-    wc.on('certificate-error', (event, url, error, certificate, callback) => {
+    wc.on('certificate-error', (event, url, error, certificate, callback, isMainFrame) => {
       if (wc.isDestroyed()) {
-        callback(false)
+        // Do not call callback(false) synchronously here; let Electron deny safely on unwind.
         return
       }
       try {
-        let hostname = ''
-        try {
-          hostname = new URL(url).hostname.toLowerCase()
-        } catch {
-          hostname = ''
-        }
+        const hostname = normalizeCertHost(url)
         const partition = this.workspaceService.get(workspaceId)?.partition
         if (hostname && partition) {
           this.observedBadCertByPartitionHost.set(`${partition}|${hostname}`, {
@@ -3604,12 +3856,18 @@ export class BrowserWindowManager
           (!partition || activeBypass.partition === partition)
         ) {
           event.preventDefault()
-          callback(true)
+          // Defer callback(true) to the next tick to prevent Electron 45 UAF SIGSEGV
+          // when AllowCertificateError unwinds after synchronous subframe callback execution.
+          setImmediate(() => {
+            try {
+              callback(true)
+            } catch {
+              // Ignore if navigation/WebContents already closed
+            }
+          })
           return
         }
-        const currentWcUrl = wc.getURL()
-        const isMainNavigation = wc.isLoadingMainFrame() || !currentWcUrl || url === currentWcUrl
-        if (hostname && isMainNavigation) {
+        if (hostname && isMainFrame === true) {
           this.pendingCertErrors.set(tabId, {
             hostname,
             url,
@@ -3619,9 +3877,11 @@ export class BrowserWindowManager
             token: randomUUID(),
           })
         }
-        callback(false)
+        // Do NOT call event.preventDefault() or callback(false) synchronously here:
+        // Electron denies the certificate cleanly on unwind, avoiding the Electron 45
+        // subframe certificate-error UAF SIGSEGV.
       } catch {
-        callback(false)
+        // Leave default Electron deny behavior intact
       }
     })
 
@@ -3678,6 +3938,9 @@ export class BrowserWindowManager
       if (navUrl.startsWith('data:text/html')) return
       if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true, allowViewSource: true, allowBlob: true })) {
         event.preventDefault()
+        if (isAllowedExternalProtocolUrl(navUrl)) {
+          void this.handleExternalProtocolRequest(workspaceId, tabId, navUrl, wc.getURL())
+        }
         return
       }
       if (/^https?:\/\//i.test(navUrl)) {
@@ -3700,7 +3963,21 @@ export class BrowserWindowManager
       }
     })
 
+    wc.on('will-frame-navigate', (details) => {
+      if (!details.isMainFrame && isAllowedExternalProtocolUrl(details.url)) {
+        details.preventDefault()
+        void this.handleExternalProtocolRequest(workspaceId, tabId, details.url, wc.getURL())
+      }
+    })
+
     wc.on('will-redirect', (event, navUrl) => {
+      if (isAllowedExternalProtocolUrl(navUrl)) {
+        event.preventDefault()
+        if (!this.isTabAiGuarded(tabId)) {
+          void this.handleExternalProtocolRequest(workspaceId, tabId, navUrl, wc.getURL())
+        }
+        return
+      }
       if (!this.isTabAiGuarded(tabId)) return
       if (!/^https?:\/\//i.test(navUrl)) {
         event.preventDefault()
@@ -3800,8 +4077,8 @@ export class BrowserWindowManager
 
       let pendingCert = this.pendingCertErrors.get(tabId)
       if (!pendingCert && errorCode <= -200 && errorCode >= -217) {
-        try {
-          const hostname = new URL(validatedURL).hostname.toLowerCase()
+        const hostname = normalizeCertHost(validatedURL)
+        if (hostname) {
           pendingCert = {
             hostname,
             url: validatedURL,
@@ -3809,8 +4086,6 @@ export class BrowserWindowManager
             token: randomUUID(),
           }
           this.pendingCertErrors.set(tabId, pendingCert)
-        } catch {
-          // Ignore malformed URL
         }
       }
 

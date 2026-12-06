@@ -5,8 +5,11 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   appendCrashLog,
+  clearStartupAttempt,
   formatCrashLogEntry,
   installProcessErrorGuards,
+  recordStartupAttempt,
+  STARTUP_CRASH_LOOP_WINDOW_MS,
 } from '../crash-guard.js'
 
 const tempDirs: string[] = []
@@ -85,5 +88,34 @@ describe('crash-guard', () => {
     } finally {
       errSpy.mockRestore()
     }
+  })
+
+  it('triggers safe mode after consecutive unfinished boots within the window and clears cleanly', async () => {
+    const dir = await makeTempDir()
+    const markerPath = join(dir, 'startup-guard.json')
+    const t0 = 1_700_000_000_000
+
+    expect(recordStartupAttempt(markerPath, t0)).toEqual({
+      safeMode: false,
+      consecutiveUnfinishedBoots: 1,
+    })
+
+    expect(recordStartupAttempt(markerPath, t0 + 10_000)).toEqual({
+      safeMode: true,
+      consecutiveUnfinishedBoots: 2,
+    })
+
+    clearStartupAttempt(markerPath)
+    expect(recordStartupAttempt(markerPath, t0 + 20_000)).toEqual({
+      safeMode: false,
+      consecutiveUnfinishedBoots: 1,
+    })
+
+    expect(
+      recordStartupAttempt(markerPath, t0 + 20_000 + STARTUP_CRASH_LOOP_WINDOW_MS + 1_000),
+    ).toEqual({
+      safeMode: false,
+      consecutiveUnfinishedBoots: 1,
+    })
   })
 })

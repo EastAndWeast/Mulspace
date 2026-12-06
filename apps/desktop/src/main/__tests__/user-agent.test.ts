@@ -246,5 +246,22 @@ describe('resolveWindowOpenDecision', () => {
     expect(resolveWindowOpenDecision({ url: 'blob:null/1234' })).toEqual({
       action: 'deny',
     })
+    expect(resolveWindowOpenDecision({ url: 'intent://scan/#Intent;scheme=zxing;end' })).toEqual({
+      action: 'deny',
+    })
+    expect(resolveWindowOpenDecision({ url: 'ms-msdt:/id PCWDiagnostic' })).toEqual({
+      action: 'deny',
+    })
+    expect(resolveWindowOpenDecision({ url: 'smb://fileserver/share' })).toEqual({
+      action: 'deny',
+    })
+    expect(resolveWindowOpenDecision({ url: 'weixin://dl/chat' })).toEqual({
+      action: 'external',
+      url: 'weixin://dl/chat',
+    })
+    expect(resolveWindowOpenDecision({ url: 'mailto:support@example.com' })).toEqual({
+      action: 'external',
+      url: 'mailto:support@example.com',
+    })
   })
 })

@@ -1,10 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import { NEW_TAB_URL } from '@wb/contracts'
 import {
+  formatExternalAppDisplayName,
+  isAllowedExternalProtocolUrl,
+  isAllowedOmniboxExternalProtocolUrl,
   isSafeExtensionRelativePath,
   isSafeExternalReleaseUrl,
   isSafeWebNavigationUrl,
+  normalizeCertHost,
   normalizeNavigationInput,
+  parseExternalProtocolUrl,
   sanitizeFaviconUrl,
   sanitizeTabTitle,
 } from '../url-security.js'
@@ -79,5 +84,63 @@ describe('url-security', () => {
     expect(sanitizeTabTitle('T'.repeat(2000)).length).toBe(512)
     expect(sanitizeFaviconUrl(`data:image/png;base64,${'A'.repeat(40_000)}`)).toBeUndefined()
     expect(sanitizeFaviconUrl('data:image/png;base64,iVBORw0KGgo=')).toBe('data:image/png;base64,iVBORw0KGgo=')
+  })
+
+  it('validates external URL schemes and blocks internal or dangerous OS schemes', () => {
+    expect(parseExternalProtocolUrl('  weixin://dl/chat?id=123  ')).toEqual({
+      url: 'weixin://dl/chat?id=123',
+      protocol: 'weixin:',
+      scheme: 'weixin',
+    })
+    expect(isAllowedExternalProtocolUrl('dingtalk://dingtalkclient/action/openapp')).toBe(true)
+    expect(isAllowedExternalProtocolUrl('vscode://file/Users/dev/project')).toBe(true)
+    expect(isAllowedExternalProtocolUrl('mailto:user@example.com')).toBe(true)
+    expect(isAllowedExternalProtocolUrl('tel:+8613800138000')).toBe(true)
+    expect(isAllowedExternalProtocolUrl('magnet:?xt=urn:btih:123456')).toBe(true)
+
+    expect(isAllowedExternalProtocolUrl('intent://scan/#Intent;scheme=zxing;end')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('file:///etc/passwd')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('javascript:alert(1)')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('ms-msdt:/id PCWDiagnostic')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('smb://fileserver/share')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('applescript://com.apple.scripteditor')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('c:/Windows/System32/cmd.exe')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('weixin://dl/chat\n')).toBe(true)
+    expect(isAllowedExternalProtocolUrl('weixin://dl/\u0007bell')).toBe(false)
+    expect(isAllowedExternalProtocolUrl('weixin://dl/\u202espoof')).toBe(false)
+    expect(isAllowedExternalProtocolUrl(`weixin://open/${'a'.repeat(8200)}`)).toBe(false)
+  })
+
+  it('distinguishes omnibox external schemes from search operators and formats app names', () => {
+    expect(isAllowedOmniboxExternalProtocolUrl('weixin://dl/chat')).toBe(true)
+    expect(isAllowedOmniboxExternalProtocolUrl('vscode://file/tmp/a.ts')).toBe(true)
+    expect(isAllowedOmniboxExternalProtocolUrl('mailto:dev@example.com')).toBe(true)
+    expect(isAllowedOmniboxExternalProtocolUrl('tel:10086')).toBe(true)
+    expect(isAllowedOmniboxExternalProtocolUrl('magnet:?xt=urn:btih:abcdef')).toBe(true)
+
+    expect(isAllowedOmniboxExternalProtocolUrl('site:github.com')).toBe(false)
+    expect(isAllowedOmniboxExternalProtocolUrl('TODO:fix')).toBe(false)
+    expect(isAllowedOmniboxExternalProtocolUrl('weixin://dl/chat extra')).toBe(false)
+    expect(isAllowedOmniboxExternalProtocolUrl('intent://scan/#Intent;scheme=zxing;end')).toBe(false)
+    expect(isAllowedOmniboxExternalProtocolUrl('file:///etc/passwd')).toBe(false)
+
+    expect(formatExternalAppDisplayName('WeChat.app', 'weixin')).toBe('WeChat')
+    expect(formatExternalAppDisplayName('Visual Studio Code.exe', 'vscode')).toBe('Visual Studio Code')
+    expect(formatExternalAppDisplayName('slack.desktop', 'slack')).toBe('slack')
+    expect(formatExternalAppDisplayName('', 'weixin')).toBe('weixin://')
+    expect(formatExternalAppDisplayName(null, 'dingtalk')).toBe('dingtalk://')
+  })
+
+  it('normalizes domain, IPv4, and IPv6 certificate hostnames consistently', () => {
+    expect(normalizeCertHost('EXAMPLE.COM')).toBe('example.com')
+    expect(normalizeCertHost('127.0.0.1:8443')).toBe('127.0.0.1')
+    expect(normalizeCertHost('[::1]')).toBe('::1')
+    expect(normalizeCertHost('::1')).toBe('::1')
+    expect(normalizeCertHost('[2001:db8::1]:443')).toBe('2001:db8::1')
+    expect(normalizeCertHost('https://[::1]:8443/iframe')).toBe('::1')
+    expect(normalizeCertHost('https://127.0.0.1:8443/path')).toBe('127.0.0.1')
+    expect(normalizeCertHost('https://SELF-SIGNED.BADSSL.COM/')).toBe('self-signed.badssl.com')
+    expect(normalizeCertHost('')).toBe('')
+    expect(normalizeCertHost('not://valid url')).toBe('')
   })
 })

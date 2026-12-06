@@ -11,6 +11,168 @@ const ALLOWED_EXTERNAL_RELEASE_HOSTS = new Set([
   'release-assets.githubusercontent.com',
 ])
 
+export const MAX_EXTERNAL_PROTOCOL_URL_CHARS = 8_192
+
+export const BLOCKED_EXTERNAL_PROTOCOL_SCHEMES: ReadonlySet<string> = new Set([
+  // Web / browser-internal schemes
+  'http',
+  'https',
+  'about',
+  'blob',
+  'data',
+  'javascript',
+  'vbscript',
+  'file',
+  'filesystem',
+  'view-source',
+  'chrome',
+  'chrome-extension',
+  'chrome-untrusted',
+  'devtools',
+  'edge',
+  'electron',
+  'mulspace',
+  'ws',
+  'wss',
+  'ftp',
+  'ftps',
+  // Known dangerous OS / script / remote / exploit schemes
+  'intent',
+  'android-app',
+  'smb',
+  'cifs',
+  'nfs',
+  'afp',
+  'dav',
+  'webdav',
+  'ldap',
+  'ldaps',
+  'rlogin',
+  'telnet',
+  'ssh',
+  'sftp',
+  'rdp',
+  'vnc',
+  'vncs',
+  'gopher',
+  'dict',
+  'jar',
+  'jnlp',
+  'jnlps',
+  'netdoc',
+  'mhtml',
+  'mk',
+  'res',
+  'its',
+  'ms-its',
+  'ms-help',
+  'hcp',
+  'ms-msdt',
+  'search-ms',
+  'search',
+  'ms-appinstaller',
+  'ms-officecmd',
+  'ms-cxh',
+  'ms-word',
+  'ms-excel',
+  'ms-powerpoint',
+  'ms-access',
+  'ms-publisher',
+  'ms-visio',
+  'ms-project',
+  'ms-infopath',
+  'shell',
+  'cmd',
+  'powershell',
+  'wscript',
+  'cscript',
+  'mshta',
+  'reg',
+  'applescript',
+  'osascript',
+  'x-apple-help',
+  'help',
+  'man',
+  'x-man-page',
+  'disk',
+  'disks',
+  'terminal',
+])
+
+const OPAQUE_OMNIBOX_EXTERNAL_SCHEMES = new Set([
+  'mailto',
+  'tel',
+  'sms',
+  'magnet',
+  'facetime',
+  'facetime-audio',
+])
+
+export interface ParsedExternalProtocolUrl {
+  url: string
+  protocol: string
+  scheme: string
+}
+
+const VALID_EXTERNAL_SCHEME_RE = /^[a-z][a-z0-9+.-]{1,31}$/
+const DISALLOWED_EXTERNAL_CHARS_RE = /[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/
+const OMNIBOX_EXTERNAL_SLASHES_RE = /^[a-z][a-z0-9+.-]{1,31}:\/\//i
+
+/** Parses and validates an external application URL scheme against internal and dangerous scheme blocklists. */
+export function parseExternalProtocolUrl(rawUrl: string): ParsedExternalProtocolUrl | null {
+  if (typeof rawUrl !== 'string') return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed || trimmed.length > MAX_EXTERNAL_PROTOCOL_URL_CHARS) return null
+  if (DISALLOWED_EXTERNAL_CHARS_RE.test(trimmed)) return null
+
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+
+  const protocol = parsed.protocol.toLowerCase()
+  if (!protocol.endsWith(':')) return null
+  const scheme = protocol.slice(0, -1)
+  if (!VALID_EXTERNAL_SCHEME_RE.test(scheme)) return null
+  if (BLOCKED_EXTERNAL_PROTOCOL_SCHEMES.has(scheme)) return null
+
+  return {
+    url: trimmed,
+    protocol,
+    scheme,
+  }
+}
+
+/** Returns true if `rawUrl` uses an external protocol scheme permitted for OS app handoff. */
+export function isAllowedExternalProtocolUrl(rawUrl: string): boolean {
+  return parseExternalProtocolUrl(rawUrl) !== null
+}
+
+/** Returns true if omnibox input represents a safe external app URL rather than a search operator or blocked scheme. */
+export function isAllowedOmniboxExternalProtocolUrl(rawUrl: string): boolean {
+  const parsed = parseExternalProtocolUrl(rawUrl)
+  if (!parsed) return false
+  if (/\s/.test(parsed.url)) return false
+  return (
+    OMNIBOX_EXTERNAL_SLASHES_RE.test(parsed.url) ||
+    OPAQUE_OMNIBOX_EXTERNAL_SCHEMES.has(parsed.scheme)
+  )
+}
+
+/** Formats an OS-registered handler name for display in external launch confirmation prompts. */
+export function formatExternalAppDisplayName(
+  rawAppName: string | undefined | null,
+  scheme: string,
+): string {
+  const cleaned = (rawAppName ?? '')
+    .trim()
+    .replace(/\.(?:app|exe|desktop)$/i, '')
+    .trim()
+  return cleaned || `${scheme}://`
+}
+
 export function isSafeWebNavigationUrl(
   rawUrl: string,
   options?: { allowAboutBlank?: boolean; allowViewSource?: boolean; allowBlob?: boolean },
@@ -127,4 +289,29 @@ export function normalizeNavigationInput(
     return `https://${trimmed}`
   }
   return buildSearchQueryUrl(trimmed, searchEngineId)
+}
+
+/** Normalizes a URL or host (domain, IPv4, or bracketed/unbracketed IPv6) for TLS cert tracking. */
+export function normalizeCertHost(rawHostOrUrl: string): string {
+  if (typeof rawHostOrUrl !== 'string') return ''
+  const trimmed = rawHostOrUrl.trim()
+  if (!trimmed) return ''
+
+  let host = trimmed
+  if (trimmed.includes('://')) {
+    try {
+      host = new URL(trimmed).hostname
+    } catch {
+      return ''
+    }
+  } else {
+    const colonCount = (host.match(/:/g) ?? []).length
+    if (host.startsWith('[') && host.includes(']')) {
+      host = host.slice(1, host.indexOf(']'))
+    } else if (colonCount === 1) {
+      host = host.split(':')[0] ?? host
+    }
+  }
+
+  return host.replace(/^\[|\]$/g, '').trim().toLowerCase()
 }

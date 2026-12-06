@@ -63,8 +63,10 @@ import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
 import { installApplicationMenu } from './app-menu.js'
 import {
   appendCrashLog,
+  clearStartupAttempt,
   formatCrashLogEntry,
   installProcessErrorGuards,
+  recordStartupAttempt,
 } from './crash-guard.js'
 import { HistoryService } from './history-service.js'
 import {
@@ -109,7 +111,7 @@ import { PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
 import { installDownloadedUpdate } from './update-installer.js'
-import { isSafeExternalReleaseUrl } from './url-security.js'
+import { isAllowedOmniboxExternalProtocolUrl, isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
 import { BrowserWindowManager, normalizeNavigationInput } from './window-manager.js'
 import { MAX_WALLPAPER_DATA_URL_BYTES } from './workspace-icon-fetcher.js'
@@ -388,15 +390,53 @@ async function bootstrap(): Promise<void> {
   })
 
   installApplicationMenu(windowManager)
-  await windowManager.createBrowserWindow(undefined, backgroundReady)
+
+  const isAutomatedRun =
+    isSmokeTest || process.argv.some((arg) => arg.startsWith('--remote-debugging-port'))
+  const startupGuardPath = join(dataDir, 'startup-guard.json')
+  const startupGuard = isAutomatedRun
+    ? { safeMode: false, consecutiveUnfinishedBoots: 0 }
+    : recordStartupAttempt(startupGuardPath)
+
+  if (startupGuard.safeMode) {
+    logCrashEvent('startup-crash-loop-recovery', startupGuard)
+  }
+
+  await windowManager.createBrowserWindow(undefined, backgroundReady, {
+    safeRecoveryMode: startupGuard.safeMode,
+  })
   isBootstrapped = true
+
+  let startupStableTimer: ReturnType<typeof setTimeout> | null = null
+  if (!isAutomatedRun) {
+    startupStableTimer = setTimeout(() => {
+      startupStableTimer = null
+      clearStartupAttempt(startupGuardPath)
+    }, 6_000)
+  }
+
+  if (startupGuard.safeMode && !isAutomatedRun) {
+    const win = windowManager.getPrimaryBaseWindow()
+    const safeModeMsg = {
+      type: 'info' as const,
+      title: '已启用安全恢复模式',
+      message: '检测到连续启动异常退出，已为您暂时改用空白新标签页启动。',
+      detail: '您原有的标签页均已保留在标签栏中，可按需手动切换打开。',
+      buttons: ['我知道了'],
+      defaultId: 0,
+      cancelId: 0,
+    }
+    if (win && !win.isDestroyed()) {
+      void dialog.showMessageBox(win, safeModeMsg)
+    } else {
+      void dialog.showMessageBox(safeModeMsg)
+    }
+  }
 
   const recoveryNotice = storage.getRecoveryNotice()
   if (recoveryNotice) {
     console.warn(`[StorageRecovery] ${recoveryNotice}`)
-    const isAutomated =
-      isSmokeTest || process.argv.some((arg) => arg.startsWith('--remote-debugging-port'))
-    if (!isAutomated) {
+    if (!isAutomatedRun) {
       const win = windowManager.getPrimaryBaseWindow()
       if (win) {
         void dialog.showMessageBox(win, {
@@ -427,6 +467,13 @@ async function bootstrap(): Promise<void> {
     if (quitFlushInProgress) return
     quitFlushInProgress = true
 
+    if (startupStableTimer) {
+      clearTimeout(startupStableTimer)
+      startupStableTimer = null
+    }
+    if (!isAutomatedRun) {
+      clearStartupAttempt(startupGuardPath)
+    }
     if (maintenanceTimer) {
       clearInterval(maintenanceTimer)
       maintenanceTimer = null
@@ -594,6 +641,10 @@ function registerIpcHandlers(deps: {
       const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
       const tab = tabLifecycle.getTab(validWs, validTab)
       if (!tab) return
+      if (isAllowedOmniboxExternalProtocolUrl(validQuery)) {
+        await windowManager.openExternalProtocolFromOmnibox(validWs, validTab, validQuery.trim())
+        return
+      }
       const normalized = normalizeNavigationInput(validQuery, currentSettings.defaultSearchEngine)
       if (tab.state === 'discarded') {
         await tabLifecycle.updateTabMeta(validWs, validTab, { url: normalized })

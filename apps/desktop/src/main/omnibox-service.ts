@@ -10,7 +10,11 @@ import {
   type TabId,
 } from '@wb/contracts'
 import { normalizeHistoryUrl } from './history-service.js'
-import { normalizeNavigationInput } from './url-security.js'
+import {
+  isAllowedOmniboxExternalProtocolUrl,
+  normalizeNavigationInput,
+  parseExternalProtocolUrl,
+} from './url-security.js'
 
 const SENSITIVE_QUERY_PATTERN = /\b(?:password|token|secret|key)\s*=/i
 
@@ -242,26 +246,41 @@ export function buildLocalOmniboxSuggestions(options: BuildLocalOmniboxOptions):
 
   // Row 0: Primary URL navigation or Search action
   if (looksLikeNavigationUrl(trimmed)) {
-    try {
-      const resolvedUrl = normalizeNavigationInput(trimmed, searchEngineId)
+    const externalParsed = isAllowedOmniboxExternalProtocolUrl(trimmed)
+      ? parseExternalProtocolUrl(trimmed)
+      : null
+    if (externalParsed) {
       results.push({
         id: 'primary:url',
         kind: 'url',
         title: trimmed,
-        subtitle: resolvedUrl,
-        url: resolvedUrl,
-        badge: '前往网址',
+        subtitle: `打开外部应用 (${externalParsed.scheme}://)`,
+        url: externalParsed.url,
+        badge: '外部应用',
       })
-      seenUrls.add(normalizeComparableUrl(resolvedUrl))
-    } catch {
-      results.push({
-        id: 'primary:search',
-        kind: 'search',
-        title: trimmed,
-        subtitle: `使用 ${getSearchEngineLabel(searchEngineId)} 搜索`,
-        query: trimmed,
-        badge: '搜索',
-      })
+      seenUrls.add(normalizeComparableUrl(externalParsed.url))
+    } else {
+      try {
+        const resolvedUrl = normalizeNavigationInput(trimmed, searchEngineId)
+        results.push({
+          id: 'primary:url',
+          kind: 'url',
+          title: trimmed,
+          subtitle: resolvedUrl,
+          url: resolvedUrl,
+          badge: '前往网址',
+        })
+        seenUrls.add(normalizeComparableUrl(resolvedUrl))
+      } catch {
+        results.push({
+          id: 'primary:search',
+          kind: 'search',
+          title: trimmed,
+          subtitle: `使用 ${getSearchEngineLabel(searchEngineId)} 搜索`,
+          query: trimmed,
+          badge: '搜索',
+        })
+      }
     }
   } else {
     results.push({

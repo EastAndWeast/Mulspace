@@ -1,4 +1,4 @@
-import { isSafeWebNavigationUrl } from './url-security.js'
+import { isAllowedExternalProtocolUrl, isSafeWebNavigationUrl } from './url-security.js'
 
 function escapeRegex(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -162,12 +162,14 @@ export interface WindowOpenRequestLike {
 
 export type WindowOpenDecision =
   | { action: 'deny' }
+  | { action: 'external'; url: string }
   | { action: 'tab'; url: string; activate: boolean }
   | { action: 'popup'; url: string; width: number; height: number; isOAuth: boolean }
 
 /**
  * Classifies `window.open` / `target="_blank"` requests into:
- * - `deny` for unsafe schemes (`javascript:`, `file:`, `data:`, non-HTTP `blob:`),
+ * - `external` for allowed custom OS URL schemes,
+ * - `deny` for unsafe schemes (`javascript:`, `file:`, `data:`, non-HTTP `blob:`, dangerous OS schemes),
  * - `popup` (hosted in a managed popup window with an unspoofable origin bar) when `window.opener`,
  *   popup sizing/features, `about:blank` / empty URL, `blob:` previews, POST forms, named frames,
  *   or OAuth flows need a real child WebContents,
@@ -178,6 +180,9 @@ export function resolveWindowOpenDecision(details: WindowOpenRequestLike): Windo
   const effectiveUrl = rawUrl === '' ? 'about:blank' : rawUrl
 
   if (!isSafeWebNavigationUrl(effectiveUrl, { allowAboutBlank: true, allowBlob: true })) {
+    if (isAllowedExternalProtocolUrl(effectiveUrl)) {
+      return { action: 'external', url: effectiveUrl }
+    }
     return { action: 'deny' }
   }
 
