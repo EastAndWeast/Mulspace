@@ -110,6 +110,7 @@ import {
 import { PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
+import { createElectronNetFetch } from './electron-net-fetch.js'
 import { installDownloadedUpdate } from './update-installer.js'
 import { isAllowedOmniboxExternalProtocolUrl, isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
@@ -254,6 +255,7 @@ async function bootstrap(): Promise<void> {
     getAutoCheckEnabled: () => currentSettings.autoCheckUpdates,
     getAutoDownloadEnabled: () => currentSettings.autoDownloadUpdates,
     disableScheduler: isSmokeTest,
+    fetchFn: createElectronNetFetch(),
     downloadDir: updateDownloadDir,
     isStoreManaged,
     isAllowedDownloadUrl: isSafeExternalReleaseUrl,

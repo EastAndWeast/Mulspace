@@ -133,6 +133,8 @@ export class UpdateService implements IKernelModule {
   private intervalTimer: ReturnType<typeof setInterval> | null = null
   private downloadPromise: Promise<UpdateState> | null = null
   private downloadAbortController: AbortController | null = null
+  private latestManifestUrl: string | null = null
+  private latestManifestError: string | null = null
   private state: UpdateState
 
   constructor(private readonly options: UpdateServiceOptions) {
@@ -216,7 +218,7 @@ export class UpdateService implements IKernelModule {
 
     const apiUrl = `https://api.github.com/repos/${this.repoSlug}/releases/latest`
     const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 12_000)
+    const timeout = setTimeout(() => controller.abort(), 15_000)
 
     try {
       const res = await this.fetchFn(apiUrl, {
@@ -228,6 +230,8 @@ export class UpdateService implements IKernelModule {
       })
 
       if (res.status === 404) {
+        this.latestManifestUrl = null
+        this.latestManifestError = null
         this.setState({
           status: 'up-to-date',
           currentVersion: this.options.currentVersion,
@@ -254,6 +258,8 @@ export class UpdateService implements IKernelModule {
           sizeBytes: a.size ?? 0,
         }))
 
+      this.latestManifestUrl = null
+      this.latestManifestError = null
       const hasUpdate = isNewerVersion(this.options.currentVersion, latestRaw)
       const matchedAsset = hasUpdate ? matchReleaseAsset(assets, this.platform, this.arch) : null
 
@@ -262,17 +268,23 @@ export class UpdateService implements IKernelModule {
           (a) => a.name === SHA512_MANIFEST_ASSET_NAME && a.browser_download_url,
         )
         if (manifestAsset?.browser_download_url && this.isAllowedUrl(manifestAsset.browser_download_url)) {
+          this.latestManifestUrl = manifestAsset.browser_download_url
+          const manifestController = new AbortController()
+          const manifestTimeout = setTimeout(() => manifestController.abort(), 15_000)
           try {
             const manifestMap = await this.fetchSha512Manifest(
-              manifestAsset.browser_download_url,
-              controller.signal,
+              this.latestManifestUrl,
+              manifestController.signal,
             )
             const expected = manifestMap.get(matchedAsset.name)
             if (expected) {
               matchedAsset.sha512 = expected
             }
-          } catch {
-            // Keep sha512 unset; download and cache reuse will refuse without a verified digest
+          } catch (manifestErr) {
+            this.latestManifestError =
+              manifestErr instanceof Error ? manifestErr.message : String(manifestErr)
+          } finally {
+            clearTimeout(manifestTimeout)
           }
         }
       }
@@ -574,8 +586,46 @@ export class UpdateService implements IKernelModule {
 
     let writer: ReturnType<typeof createWriteStream> | null = null
     try {
-      const expectedSha512 = normalizeSha512Hex(asset.sha512 ?? '')
+      let expectedSha512 = normalizeSha512Hex(asset.sha512 ?? '')
+      if (!expectedSha512 && this.latestManifestUrl && this.isAllowedUrl(this.latestManifestUrl)) {
+        const retryController = new AbortController()
+        const retryTimeout = setTimeout(() => retryController.abort(), 15_000)
+        const onParentAbort = (): void => {
+          retryController.abort()
+        }
+        abortController.signal.addEventListener('abort', onParentAbort, { once: true })
+        try {
+          const manifestMap = await this.fetchSha512Manifest(
+            this.latestManifestUrl,
+            retryController.signal,
+          )
+          const retried = manifestMap.get(asset.name)
+          const normalized = retried ? normalizeSha512Hex(retried) : null
+          if (normalized) {
+            asset.sha512 = normalized
+            if (this.state.matchedAsset && this.state.matchedAsset.name === asset.name) {
+              this.state.matchedAsset.sha512 = normalized
+            }
+            this.latestManifestError = null
+            expectedSha512 = normalized
+          }
+        } catch (retryErr) {
+          const msg = retryErr instanceof Error ? retryErr.message : String(retryErr)
+          this.latestManifestError = msg
+          if (!abortController.signal.aborted) {
+            throw new Error(`无法下载 SHA-512 校验清单（${msg}），请检查网络或系统代理后重试`)
+          }
+        } finally {
+          clearTimeout(retryTimeout)
+          abortController.signal.removeEventListener('abort', onParentAbort)
+        }
+      }
       if (!expectedSha512) {
+        if (this.latestManifestError && !abortController.signal.aborted) {
+          throw new Error(
+            `无法下载 SHA-512 校验清单（${this.latestManifestError}），请检查网络或系统代理后重试`,
+          )
+        }
         throw new Error('发布版本缺少 SHA-512 校验清单，已拒绝下载安装包')
       }
 

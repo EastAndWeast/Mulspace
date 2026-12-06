@@ -386,4 +386,80 @@ describe('updater', () => {
       await rm(dir, { recursive: true, force: true })
     }
   })
+
+  it('retries SHA-512 manifest fetch during downloadUpdate and reports network errors distinctly', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-update-retry-'))
+    try {
+      const payloadBytes = new Uint8Array([80, 75, 3, 4, 9, 8, 7, 6])
+      const payloadHash = sha512Hex(payloadBytes)
+      const manifestUrl = `https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.20/${SHA512_MANIFEST_ASSET_NAME}`
+      const assetUrl =
+        'https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.20/Mulspace-1.0.20-mac-arm64.zip'
+
+      let manifestMode: 'timeout' | 'ok' = 'timeout'
+      const service = new UpdateService({
+        currentVersion: '1.0.19',
+        disableScheduler: true,
+        downloadDir: dir,
+        getAutoDownloadEnabled: () => false,
+        platform: 'darwin',
+        arch: 'arm64',
+        fetchFn: (async (input: string | URL) => {
+          const url = String(input)
+          if (url.startsWith('https://api.github.com/')) {
+            return new Response(
+              JSON.stringify({
+                tag_name: 'v1.0.20',
+                assets: [
+                  {
+                    name: 'Mulspace-1.0.20-mac-arm64.zip',
+                    browser_download_url: assetUrl,
+                    size: payloadBytes.byteLength,
+                  },
+                  {
+                    name: SHA512_MANIFEST_ASSET_NAME,
+                    browser_download_url: manifestUrl,
+                    size: 160,
+                  },
+                ],
+              }),
+              { status: 200 },
+            )
+          }
+          if (url === manifestUrl) {
+            if (manifestMode === 'timeout') {
+              throw new Error('manifest timed out')
+            }
+            return new Response(`${payloadHash}  Mulspace-1.0.20-mac-arm64.zip\n`, { status: 200 })
+          }
+          if (url === assetUrl) {
+            return new Response(payloadBytes, {
+              status: 200,
+              headers: { 'content-length': String(payloadBytes.byteLength) },
+            })
+          }
+          throw new Error(`Unexpected URL: ${url}`)
+        }) as typeof fetch,
+      })
+
+      const checked = await service.checkForUpdates()
+      expect(checked.status).toBe('available')
+      expect(checked.matchedAsset?.sha512).toBeUndefined()
+
+      // While manifest still fails, downloadUpdate reports the manifest fetch error distinctly
+      const failedRetry = await service.downloadUpdate()
+      expect(failedRetry.status).toBe('error')
+      expect(failedRetry.error).toContain('无法下载 SHA-512 校验清单')
+      expect(failedRetry.error).toContain('manifest timed out')
+
+      // Once network/proxy recovers, retrying downloadUpdate fetches the manifest and downloads cleanly
+      manifestMode = 'ok'
+      const recoveredDownload = await service.downloadUpdate()
+      expect(recoveredDownload.status).toBe('downloaded')
+      expect(recoveredDownload.downloadedSha512).toBe(payloadHash)
+      expect(recoveredDownload.downloadedFilePath).toBe(join(dir, 'Mulspace-1.0.20-mac-arm64.zip'))
+    } finally {
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 })
