@@ -84,6 +84,17 @@ export interface CapturePageResult {
 
 export type { TranslatePageMode }
 
+export type TabZoomMode = 'in' | 'out' | 'reset'
+
+export type RailToolsMenuAction =
+  | 'security'
+  | 'extensions'
+  | 'ai-hub'
+  | 'proxy'
+  | 'open-new-window'
+  | 'edit-workspace'
+  | 'sweep-memory'
+
 export interface TranslatePageResult {
   translatedCount: number
   mode: TranslatePageMode
@@ -107,6 +118,7 @@ export interface BrowserWindowSnapshot {
   aiMessageSeq?: number
   storageRecoveryNotice?: string
   insecureCertByTab?: Record<TabId, string>
+  zoomPercentByTab?: Record<TabId, number>
 }
 
 export const IPC_CHANNELS = {
@@ -134,8 +146,10 @@ export const IPC_CHANNELS = {
   TAB_RESTORE: 'wb:tab:restore',
   TAB_OPEN_DEVTOOLS: 'wb:tab:open-devtools',
   TAB_REVOKE_CERT_BYPASS: 'wb:tab:revoke-cert-bypass',
+  TAB_SET_ZOOM: 'wb:tab:set-zoom',
   TAB_SHOW_CONTEXT_MENU: 'wb:tab:show-context-menu',
   TOOLBAR_SHOW_RELOAD_MENU: 'wb:toolbar:show-reload-menu',
+  CHROME_SHOW_RAIL_TOOLS_MENU: 'wb:chrome:show-rail-tools-menu',
   CHROME_FOCUS_OMNIBOX: 'wb:chrome:focus-omnibox',
   CHROME_TOGGLE_BOOKMARK: 'wb:chrome:toggle-bookmark',
   CHROME_OPEN_PROXY_DIALOG: 'wb:chrome:open-proxy-dialog',
@@ -306,6 +320,8 @@ export interface BrowserApi {
   restoreTab(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   openDevTools(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
   revokeTabCertBypass(workspaceId: WorkspaceId, tabId: TabId): Promise<void>
+  setTabZoom(workspaceId: WorkspaceId, tabId: TabId, mode: TabZoomMode): Promise<number>
+  showRailToolsMenu(anchor?: { x: number; y: number }): Promise<RailToolsMenuAction | null>
   sweepMemoryNow(): Promise<TabMemorySummary>
   setViewportBounds(bounds: ViewportBounds): Promise<void>
   setOverlayOpen(open: boolean): Promise<void>

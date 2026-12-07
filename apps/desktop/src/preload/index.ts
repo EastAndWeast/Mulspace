@@ -25,6 +25,7 @@ import {
   type SavePasswordCredentialInput,
   type SkillDefinition,
   type TabId,
+  type TabZoomMode,
   type TranslatePageMode,
   type UpdateWorkspaceInput,
   type ViewportBounds,
@@ -99,6 +100,10 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.TAB_OPEN_DEVTOOLS, workspaceId, tabId),
   revokeTabCertBypass: (workspaceId: WorkspaceId, tabId: TabId) =>
     ipcRenderer.invoke(IPC_CHANNELS.TAB_REVOKE_CERT_BYPASS, workspaceId, tabId),
+  setTabZoom: (workspaceId: WorkspaceId, tabId: TabId, mode: TabZoomMode) =>
+    ipcRenderer.invoke(IPC_CHANNELS.TAB_SET_ZOOM, workspaceId, tabId, mode),
+  showRailToolsMenu: (anchor?: { x: number; y: number }) =>
+    ipcRenderer.invoke(IPC_CHANNELS.CHROME_SHOW_RAIL_TOOLS_MENU, anchor),
   sweepMemoryNow: () => ipcRenderer.invoke(IPC_CHANNELS.TAB_SWEEP_MEMORY),
   setViewportBounds: (bounds: ViewportBounds) =>
     ipcRenderer.invoke(IPC_CHANNELS.VIEWPORT_SET_BOUNDS, bounds),

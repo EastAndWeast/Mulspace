@@ -47,13 +47,14 @@ import {
   Code2,
   Compass,
   Download,
-  ExternalLink,
   FileText,
   Globe,
   History,
   Home,
   KeyRound,
   Languages,
+  LayoutGrid,
+  Minus,
   Moon,
   Network,
   PanelRight,
@@ -68,7 +69,6 @@ import {
   SlidersHorizontal,
   Snowflake,
   Star,
-  TerminalSquare,
   Trash2,
   Volume2,
   VolumeX,
@@ -1765,28 +1765,43 @@ export function App() {
 
           <div className="wb-rail__tools">
             <IconButton
-              title="在新窗口打开当前工作区"
-              onClick={() => void window.browserApi.openWorkspaceInNewWindow(activeWorkspace.id)}
+              data-rail-more-tools="true"
+              title="更多工具（安全 / 扩展 / AI / 代理 / 工作区）"
+              onClick={async (e) => {
+                const rect = e.currentTarget.getBoundingClientRect()
+                const action = await window.browserApi.showRailToolsMenu({
+                  x: Math.round(rect.right + 4),
+                  y: Math.round(rect.top),
+                })
+                if (!action) return
+                switch (action) {
+                  case 'security':
+                    setSecurityDialogOpen(true)
+                    break
+                  case 'extensions':
+                    setExtDialogOpen(true)
+                    break
+                  case 'ai-hub':
+                    setAiHubOpen(true)
+                    break
+                  case 'proxy':
+                    setProxyDialogOpen(true)
+                    break
+                  case 'open-new-window':
+                    void window.browserApi.openWorkspaceInNewWindow(activeWorkspace.id)
+                    break
+                  case 'edit-workspace':
+                    openWorkspaceEditor(activeWorkspace)
+                    break
+                  case 'sweep-memory':
+                    void window.browserApi.sweepMemoryNow().then(() => {
+                      showChromeToast('已回收后台标签内存')
+                    })
+                    break
+                }
+              }}
             >
-              <ExternalLink size={16} />
-            </IconButton>
-            <IconButton title="网络代理配置" onClick={() => setProxyDialogOpen(true)}>
-              <Network size={16} />
-            </IconButton>
-            <IconButton title="安全防控中心（指纹与隐私隔离）" onClick={() => setSecurityDialogOpen(true)}>
-              <ShieldCheck size={16} />
-            </IconButton>
-            <IconButton title="扩展程序管理" onClick={() => setExtDialogOpen(true)}>
-              <Puzzle size={16} />
-            </IconButton>
-            <IconButton title="AI 与 MCP 中心" onClick={() => setAiHubOpen(true)}>
-              <TerminalSquare size={16} />
-            </IconButton>
-            <IconButton
-              title="编辑当前工作区"
-              onClick={() => openWorkspaceEditor(activeWorkspace)}
-            >
-              <SlidersHorizontal size={16} />
+              <LayoutGrid size={16} />
             </IconButton>
             <IconButton
               className="wb-rail__update-btn"
@@ -1935,33 +1950,6 @@ export function App() {
               >
                 <Star size={15} fill={currentTabBookmark ? 'currentColor' : 'none'} />
               </IconButton>
-              {recording ? (
-                <button
-                  type="button"
-                  className="wb-rec-pill"
-                  title="点击停止录屏并保存视频"
-                  onClick={() => void handleStopRecording()}
-                >
-                  <span className="wb-rec-pill__dot" aria-hidden="true" />
-                  <span>{formatRecDuration(recordingSeconds)} 停止</span>
-                </button>
-              ) : (
-                <IconButton
-                  title="截图 / 录屏"
-                  active={captureDialogOpen}
-                  onClick={() => setCaptureDialogOpen(true)}
-                >
-                  <Camera size={15} />
-                </IconButton>
-              )}
-
-              <IconButton
-                title={activeTab?.id && translatedTabIds[activeTab.id] ? '网页翻译（已开启）' : '网页翻译'}
-                active={translateDialogOpen || Boolean(activeTab?.id && translatedTabIds[activeTab.id])}
-                onClick={() => setTranslateDialogOpen(true)}
-              >
-                <Languages size={15} />
-              </IconButton>
 
               {activeDownloads.length > 0 ? (
                 <button
@@ -2073,27 +2061,6 @@ export function App() {
                   <Puzzle size={14} />
                 </IconButton>
               ))}
-
-              <IconButton
-                title={activeTab?.pinned ? '取消固定标签' : '固定当前标签'}
-                active={activeTab?.pinned}
-                disabled={!activeTab}
-                onClick={() =>
-                  activeTab && void window.browserApi.togglePinTab(activeWorkspace.id, activeTab.id)
-                }
-              >
-                <Pin size={15} />
-              </IconButton>
-
-              <IconButton
-                title="开发者工具"
-                disabled={!activeTab}
-                onClick={() =>
-                  activeTab && void window.browserApi.openDevTools(activeWorkspace.id, activeTab.id)
-                }
-              >
-                <Code2 size={15} />
-              </IconButton>
 
               <IconButton
                 title="AI 助手侧边栏"
@@ -2568,6 +2535,155 @@ export function App() {
               </aside>
             ) : null}
           </div>
+
+          <footer className="wb-statusbar" aria-label="底部状态与快捷工具栏">
+            <div className="wb-statusbar__left">
+              <button
+                type="button"
+                className="wb-statusbar__btn"
+                title={`当前共有 ${snapshot.memorySummary.totalTabs} 个标签页（${snapshot.memorySummary.activeTabs} 个活跃），点击一键回收后台内存`}
+                onClick={() =>
+                  void window.browserApi.sweepMemoryNow().then(() => {
+                    showChromeToast('已回收后台标签内存')
+                  })
+                }
+              >
+                <span>
+                  {snapshot.memorySummary.activeTabs}/{snapshot.memorySummary.totalTabs} 活跃标签 · 内存清理
+                </span>
+              </button>
+            </div>
+
+            <div className="wb-statusbar__right">
+              {recording ? (
+                <button
+                  type="button"
+                  className="wb-rec-pill wb-statusbar__rec-pill"
+                  title="点击停止录屏并保存视频"
+                  onClick={() => void handleStopRecording()}
+                >
+                  <span className="wb-rec-pill__dot" aria-hidden="true" />
+                  <span>{formatRecDuration(recordingSeconds)} 停止</span>
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className={`wb-statusbar__btn ${captureDialogOpen ? 'is-active' : ''}`}
+                  title="网页长截图 / 区域录屏"
+                  onClick={() => setCaptureDialogOpen(true)}
+                >
+                  <Camera size={13} />
+                  <span>截图</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                className={`wb-statusbar__btn ${
+                  translateDialogOpen || Boolean(activeTab?.id && translatedTabIds[activeTab.id])
+                    ? 'is-active'
+                    : ''
+                }`}
+                title="网页翻译"
+                onClick={() => setTranslateDialogOpen(true)}
+              >
+                <Languages size={13} />
+                <span>翻译</span>
+              </button>
+
+              <button
+                type="button"
+                className={`wb-statusbar__btn wb-statusbar__btn--icon ${activeTab?.pinned ? 'is-active' : ''}`}
+                title={activeTab?.pinned ? '取消固定标签' : '固定当前标签'}
+                disabled={!activeTab}
+                onClick={() =>
+                  activeTab && void window.browserApi.togglePinTab(activeWorkspace.id, activeTab.id)
+                }
+              >
+                <Pin size={13} />
+              </button>
+
+              <button
+                type="button"
+                className={`wb-statusbar__btn wb-statusbar__btn--icon ${activeTab?.muted ? 'is-active' : ''}`}
+                title={activeTab?.muted ? '取消静音 (⌘⇧M)' : '静音当前标签 (⌘⇧M)'}
+                disabled={!activeTab || showNewTab}
+                onClick={() =>
+                  activeTab && void window.browserApi.toggleMuteTab(activeWorkspace.id, activeTab.id)
+                }
+              >
+                {activeTab?.muted ? <VolumeX size={13} /> : <Volume2 size={13} />}
+              </button>
+
+              <button
+                type="button"
+                className="wb-statusbar__btn wb-statusbar__btn--icon"
+                title="开发者工具"
+                disabled={!activeTab}
+                onClick={() =>
+                  activeTab && void window.browserApi.openDevTools(activeWorkspace.id, activeTab.id)
+                }
+              >
+                <Code2 size={13} />
+              </button>
+
+              <button
+                type="button"
+                className={`wb-statusbar__btn wb-statusbar__btn--icon ${securityDialogOpen ? 'is-active' : ''}`}
+                title="安全防控中心（指纹与隐私隔离）"
+                onClick={() => setSecurityDialogOpen(true)}
+              >
+                <ShieldCheck size={13} />
+              </button>
+
+              <span className="wb-statusbar__sep" aria-hidden="true" />
+
+              {(() => {
+                const zoomPct = activeTab ? (snapshot.zoomPercentByTab?.[activeTab.id] ?? 100) : 100
+                const canZoom = Boolean(activeTab && !showNewTab)
+                return (
+                  <div className="wb-statusbar__zoom" role="group" aria-label="页面缩放">
+                    <button
+                      type="button"
+                      className="wb-statusbar__btn wb-statusbar__btn--icon"
+                      title="缩小页面 (Ctrl+- / ⌘-)"
+                      disabled={!canZoom || zoomPct <= 25}
+                      onClick={() =>
+                        activeTab &&
+                        void window.browserApi.setTabZoom(activeWorkspace.id, activeTab.id, 'out')
+                      }
+                    >
+                      <Minus size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className={`wb-statusbar__btn wb-statusbar__zoom-val ${zoomPct !== 100 ? 'is-active' : ''}`}
+                      title="点击恢复 100% 实际大小 (Ctrl+0 / ⌘0)"
+                      disabled={!canZoom}
+                      onClick={() =>
+                        activeTab &&
+                        void window.browserApi.setTabZoom(activeWorkspace.id, activeTab.id, 'reset')
+                      }
+                    >
+                      {zoomPct}%
+                    </button>
+                    <button
+                      type="button"
+                      className="wb-statusbar__btn wb-statusbar__btn--icon"
+                      title="放大页面 (Ctrl+= / ⌘+)"
+                      disabled={!canZoom || zoomPct >= 300}
+                      onClick={() =>
+                        activeTab &&
+                        void window.browserApi.setTabZoom(activeWorkspace.id, activeTab.id, 'in')
+                      }
+                    >
+                      <Plus size={12} />
+                    </button>
+                  </div>
+                )
+              })()}
+            </div>
+          </footer>
         </div>
       </div>
 

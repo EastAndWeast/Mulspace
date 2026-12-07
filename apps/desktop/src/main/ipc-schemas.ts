@@ -24,6 +24,7 @@ import type {
   SaveMultabItemInput,
   SavePasswordCredentialInput,
   SkillDefinition,
+  TabZoomMode,
   TranslatePageMode,
   UpdateWorkspaceInput,
   ViewportBounds,
@@ -882,4 +883,20 @@ export function validateAgentAttachments(raw: unknown): AgentAttachment[] {
       ...(truncated !== undefined ? { truncated } : {}),
     }
   })
+}
+
+export function validateTabZoomMode(raw: unknown): TabZoomMode {
+  if (raw !== 'in' && raw !== 'out' && raw !== 'reset') {
+    throw new IpcValidationError('tab.zoomMode 必须是 in、out 或 reset')
+  }
+  return raw
+}
+
+export function validateOptionalMenuAnchor(raw: unknown): { x: number; y: number } | undefined {
+  if (raw === undefined) return undefined
+  const obj = assertPlainObject(raw, 'menuAnchor')
+  return {
+    x: assertFiniteInt(obj.x, 'menuAnchor.x', -10_000, 20_000),
+    y: assertFiniteInt(obj.y, 'menuAnchor.y', -10_000, 20_000),
+  }
 }

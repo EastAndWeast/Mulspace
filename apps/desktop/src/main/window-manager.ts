@@ -16,10 +16,12 @@ import {
   type PasswordEntrySummary,
   type PasswordFillResult,
   type PasswordSavePrompt,
+  type RailToolsMenuAction,
   type SearchEngineId,
   type Tab,
   type TabId,
   type TabSnapshot,
+  type TabZoomMode,
   type TranslatePageMode,
   type TranslatePageResult,
   type ViewportBounds,
@@ -56,6 +58,7 @@ import {
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { stepZoomFactor } from './zoom-utils.js'
 import {
   buildPrepareLongCaptureScript,
   buildScrollLongCaptureScript,
@@ -185,6 +188,7 @@ export class BrowserWindowManager
   private readonly proxyBlockHookedPartitions = new Set<string>()
   private readonly aiBusyTabIds = new Set<TabId>()
   private readonly aiNavGuardUntilByTab = new Map<TabId, number>()
+  private readonly zoomPercentByTab = new Map<TabId, number>()
   private readonly pendingProxyActionTokens = new Map<TabId, string>()
   private readonly workspaceIconCache = new WorkspaceIconCache()
   private readonly appliedUaByPartition = new Map<string, string>()
@@ -856,9 +860,13 @@ export class BrowserWindowManager
     const popupWin = new BaseWindow({
       width: 400,
       height: 540,
+      autoHideMenuBar: true,
       title: `${ext.name} — ${ws.name}`,
       resizable: true,
     })
+    if (process.platform !== 'darwin') {
+      popupWin.setMenuBarVisibility(false)
+    }
     const popupView = new WebContentsView({
       webPreferences: {
         session: ses,
@@ -931,8 +939,12 @@ export class BrowserWindowManager
       minWidth: 940,
       minHeight: 620,
       show: false,
+      autoHideMenuBar: true,
       title: 'Mulspace',
     })
+    if (process.platform !== 'darwin') {
+      baseWindow.setMenuBarVisibility(false)
+    }
 
     const chromeView = new WebContentsView({
       webPreferences: {
@@ -968,7 +980,7 @@ export class BrowserWindowManager
         x: 64,
         y: 88,
         width: Math.max(300, (initW ?? 1380) - 64),
-        height: Math.max(200, (initH ?? 880) - 88),
+        height: Math.max(200, (initH ?? 880) - 116),
       },
       attachedTabId: null,
       mountedTabIds: new Set<TabId>(),
@@ -1346,6 +1358,11 @@ export class BrowserWindowManager
       insecureCertByTab[tId] = info.hostname
     }
 
+    const zoomPercentByTab: Record<TabId, number> = {}
+    for (const [tId, pct] of this.zoomPercentByTab.entries()) {
+      zoomPercentByTab[tId] = pct
+    }
+
     const rawSettings = this.getSettings()
     const maskedSettings: AppSettings = {
       ...rawSettings,
@@ -1387,6 +1404,7 @@ export class BrowserWindowManager
       updateState: this.cachedUpdateState,
       aiMessageSeq: this.aiMessageSeq,
       ...(Object.keys(insecureCertByTab).length > 0 ? { insecureCertByTab } : {}),
+      ...(Object.keys(zoomPercentByTab).length > 0 ? { zoomPercentByTab } : {}),
     }
   }
 
@@ -1662,6 +1680,7 @@ export class BrowserWindowManager
     this.tabNavSeq.delete(tabId)
     this.aiBusyTabIds.delete(tabId)
     this.aiNavGuardUntilByTab.delete(tabId)
+    this.zoomPercentByTab.delete(tabId)
   }
 
   private async promptWorkspacePermission(
@@ -2275,6 +2294,60 @@ export class BrowserWindowManager
     Menu.buildFromTemplate(items).popup({ window: win.baseWindow })
   }
 
+  showRailToolsMenu(
+    windowId: WindowId,
+    anchor?: { x: number; y: number },
+  ): Promise<RailToolsMenuAction | null> {
+    const win = this.windows.get(windowId)
+    if (!win || win.baseWindow.isDestroyed()) return Promise.resolve(null)
+    return new Promise((resolve) => {
+      let settled = false
+      const finish = (action: RailToolsMenuAction | null): void => {
+        if (settled) return
+        settled = true
+        resolve(action)
+      }
+      const menu = Menu.buildFromTemplate([
+        {
+          label: '安全防控中心（指纹与隐私隔离）',
+          click: () => finish('security'),
+        },
+        {
+          label: '扩展程序管理',
+          click: () => finish('extensions'),
+        },
+        {
+          label: 'AI 与 MCP 中心',
+          click: () => finish('ai-hub'),
+        },
+        {
+          label: '网络代理配置',
+          click: () => finish('proxy'),
+        },
+        { type: 'separator' },
+        {
+          label: '在新窗口打开当前工作区',
+          click: () => finish('open-new-window'),
+        },
+        {
+          label: '编辑当前工作区',
+          click: () => finish('edit-workspace'),
+        },
+        {
+          label: '回收后台标签内存',
+          click: () => finish('sweep-memory'),
+        },
+      ])
+      menu.popup({
+        window: win.baseWindow,
+        ...(anchor ? { x: Math.round(anchor.x), y: Math.round(anchor.y) } : {}),
+        callback: () => {
+          setTimeout(() => finish(null), 50)
+        },
+      })
+    })
+  }
+
   private getFocusedManagedWindow(): ManagedWindow | undefined {
     return (
       [...this.windows.values()].find((w) => !w.baseWindow.isDestroyed() && w.baseWindow.isFocused()) ??
@@ -2345,17 +2418,27 @@ export class BrowserWindowManager
     if (ctx?.tab) await this.toggleMute(ctx.workspaceId, ctx.tab.id)
   }
 
-  adjustZoomFocusedTab(mode: 'reset' | 'in' | 'out'): void {
+  setTabZoom(tabId: TabId, mode: TabZoomMode): number {
+    const view = this.tabViews.get(tabId)
+    if (!view || view.webContents.isDestroyed()) return 100
+    const nextFactor = stepZoomFactor(view.webContents.getZoomFactor(), mode)
+    view.webContents.setZoomFactor(nextFactor)
+    const pct = Math.round(nextFactor * 100)
+    if (pct === 100) {
+      this.zoomPercentByTab.delete(tabId)
+    } else {
+      this.zoomPercentByTab.set(tabId, pct)
+    }
+    for (const winId of this.windows.keys()) {
+      this.pushSnapshotToWindow(winId, true)
+    }
+    return pct
+  }
+
+  adjustZoomFocusedTab(mode: TabZoomMode): void {
     const ctx = this.getFocusedContext()
     if (!ctx?.tab) return
-    const view = this.tabViews.get(ctx.tab.id)
-    if (!view || view.webContents.isDestroyed()) return
-    if (mode === 'reset') {
-      view.webContents.setZoomLevel(0)
-      return
-    }
-    const cur = view.webContents.getZoomLevel()
-    view.webContents.setZoomLevel(mode === 'in' ? Math.min(cur + 0.5, 5) : Math.max(cur - 0.5, -5))
+    this.setTabZoom(ctx.tab.id, mode)
   }
 
   focusFocusedOmnibox(): void {
@@ -3596,6 +3679,9 @@ export class BrowserWindowManager
       autoHideMenuBar: true,
       title: `${defaultTitlePrefix} · ${workspaceName}`,
     })
+    if (process.platform !== 'darwin') {
+      popupWin.setMenuBarVisibility(false)
+    }
     this.managedPopupWindows.add(popupWin)
 
     const originBarView = new WebContentsView({

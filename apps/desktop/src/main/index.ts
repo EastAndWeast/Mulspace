@@ -19,6 +19,7 @@ import {
   type SavePasswordCredentialInput,
   type SkillDefinition,
   type TabId,
+  type TabZoomMode,
   type TranslatePageMode,
   type UpdateWorkspaceInput,
   type ViewportBounds,
@@ -89,6 +90,7 @@ import {
   validateOmniboxPopupAction,
   validateOmniboxPopupUpdateInput,
   validateOmniboxSuggestInput,
+  validateOptionalMenuAnchor,
   validateProxyBinding,
   validateProxyImportInput,
   validateRunBatchJobInput,
@@ -96,6 +98,7 @@ import {
   validateSaveMultabItemInput,
   validateSavePasswordInput,
   validateSkillDefinition,
+  validateTabZoomMode,
   validateTranslateMode,
   validateAgentAttachments,
   validateCaptureMode,
@@ -746,6 +749,22 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.TAB_REVOKE_CERT_BYPASS, (_event, _workspaceId: WorkspaceId, tabId: TabId) => {
     windowManager.revokeTabCertBypass(assertSafeId(tabId, 'tabId'))
   })
+
+  safeIpcHandle(
+    IPC_CHANNELS.TAB_SET_ZOOM,
+    (_event, workspaceId: WorkspaceId, tabId: TabId, mode: TabZoomMode) => {
+      assertSafeId(workspaceId, 'workspaceId')
+      return windowManager.setTabZoom(assertSafeId(tabId, 'tabId'), validateTabZoomMode(mode))
+    },
+  )
+
+  safeIpcHandle(
+    IPC_CHANNELS.CHROME_SHOW_RAIL_TOOLS_MENU,
+    (event, anchor?: { x: number; y: number }) => {
+      const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
+      return windowManager.showRailToolsMenu(winId, validateOptionalMenuAnchor(anchor))
+    },
+  )
 
   safeIpcHandle(IPC_CHANNELS.TAB_SWEEP_MEMORY, async () => {
     return tabLifecycle.discardAllBackgroundTabs()

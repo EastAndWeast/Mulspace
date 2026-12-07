@@ -635,6 +635,88 @@
   background: var(--wb-sys-color-background);
 }
 
+/* ---- Bottom Status & Quick Tools Bar ---- */
+
+.wb-statusbar {
+  height: 28px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px;
+  background: var(--wb-chrome-recess);
+  border-top: 1px solid var(--wb-sys-color-outline-variant);
+  font-size: 11px;
+  color: var(--wb-sys-color-on-surface-variant);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.wb-statusbar__left,
+.wb-statusbar__right,
+.wb-statusbar__zoom {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.wb-statusbar__btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wb-sys-color-on-surface-variant);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+
+.wb-statusbar__btn--icon {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
+}
+
+.wb-statusbar__btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--wb-sys-color-on-surface) 8%, transparent);
+  color: var(--wb-sys-color-on-surface);
+}
+
+.wb-statusbar__btn.is-active {
+  background: color-mix(in srgb, var(--wb-sys-color-primary) 14%, transparent);
+  color: var(--wb-sys-color-primary);
+}
+
+.wb-statusbar__btn:disabled {
+  opacity: 0.38;
+  cursor: default;
+}
+
+.wb-statusbar__zoom-val {
+  min-width: 40px;
+  justify-content: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.wb-statusbar__sep {
+  width: 1px;
+  height: 14px;
+  margin: 0 4px;
+  background: var(--wb-sys-color-outline-variant);
+}
+
+.wb-statusbar__rec-pill {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 11px;
+}
+
 /* ---- AI Assistant Secondary Sidebar ---- */
 
 .wb-sidebar {

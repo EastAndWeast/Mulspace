@@ -10,7 +10,9 @@ import {
   validateExportCustomPackInput,
   validateMultabPrefsPatch,
   validateOmniboxPopupAction,
+  validateOptionalMenuAnchor,
   validateSkillDefinition,
+  validateTabZoomMode,
   validateTranslateMode,
   validateUpdateWorkspaceInput,
 } from '../ipc-schemas.js'
@@ -253,5 +255,14 @@ describe('ipc-schemas', () => {
     expect(() => validateExportCustomPackInput({ name: 'test', categoryIds: ['../bad'] })).toThrow(
       /IPC 参数校验失败/,
     )
+
+    expect(validateTabZoomMode('in')).toBe('in')
+    expect(validateTabZoomMode('out')).toBe('out')
+    expect(validateTabZoomMode('reset')).toBe('reset')
+    expect(() => validateTabZoomMode('200%')).toThrow(/IPC 参数校验失败/)
+
+    expect(validateOptionalMenuAnchor(undefined)).toBeUndefined()
+    expect(validateOptionalMenuAnchor({ x: 68, y: 740 })).toEqual({ x: 68, y: 740 })
+    expect(() => validateOptionalMenuAnchor({ x: '68', y: 10 })).toThrow(/IPC 参数校验失败/)
   })
 })
