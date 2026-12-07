@@ -4,13 +4,19 @@ import {
   DEFAULT_SEARCH_ENGINE_ID,
   HOME_CATEGORY_ID,
   isValidSearchEngineId,
+  type ApplyCustomPackResult,
   type ApplyMultabRolePacksResult,
+  type CustomPackCategorySpec,
+  type CustomPackItemSpec,
+  type CustomPackManifest,
+  type ExportCustomPackInput,
   type IKernelContext,
   type IKernelModule,
   type IStorageRepository,
   type MultabCategory,
   type MultabImportResult,
   type MultabItem,
+  type MultabPackSubscription,
   type MultabPrefsPatch,
   type MultabRolePackId,
   type MultabRolePackInfo,
@@ -90,6 +96,164 @@ const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '::1', '[::1]'])
 const MAX_SMALL_JSON_BYTES = 16 * 1024
 const MAX_PAIRING_JSON_BYTES = 768 * 1024
 const MAX_VAULT_JSON_BYTES = 1_572_864 // 1.5 MiB
+const MAX_CUSTOM_PACK_JSON_BYTES = 1_048_576 // 1 MiB
+const MAX_PACK_CATEGORIES = 40
+const MAX_PACK_ITEMS_PER_CAT = 200
+const MAX_PACK_TOTAL_ITEMS = 1_500
+const MAX_PACK_SUBSCRIPTIONS = 20
+
+export function normalizePackSubscriptionUrl(raw: string): string {
+  const trimmed = raw.trim()
+  if (!trimmed) {
+    throw new Error('请输入场景包订阅链接')
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    throw new Error('场景包链接格式无效，请输入完整的 http:// 或 https:// 地址')
+  }
+  const proto = parsed.protocol.toLowerCase()
+  if (proto !== 'http:' && proto !== 'https:') {
+    throw new Error('场景包订阅链接仅支持 http:// 或 https:// 协议')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('场景包订阅链接不能包含明文账号或密码')
+  }
+  return parsed.toString()
+}
+
+export function parseCustomPackManifest(rawText: string): CustomPackManifest {
+  if (Buffer.byteLength(rawText, 'utf8') > MAX_CUSTOM_PACK_JSON_BYTES) {
+    throw new Error('场景包 JSON 体积超过 1 MB 上限')
+  }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawText) as unknown
+  } catch {
+    throw new Error('场景包 JSON 格式无效，请检查语法')
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('场景包内容必须是有效的 JSON 对象')
+  }
+  const obj = parsed as Record<string, unknown>
+  if (obj.format !== undefined && obj.format !== 'mulspace-pack') {
+    throw new Error('不是受支持的 Mulspace 场景包格式')
+  }
+  if (obj.schemaVersion !== undefined && obj.schemaVersion !== 1) {
+    throw new Error('不支持的场景包版本')
+  }
+  if (!Array.isArray(obj.categories) || obj.categories.length === 0) {
+    throw new Error('场景包缺少 categories 分组列表')
+  }
+
+  const name = typeof obj.name === 'string' && obj.name.trim() ? obj.name.trim().slice(0, 60) : '自定义场景包'
+  const subtitle =
+    typeof obj.subtitle === 'string' && obj.subtitle.trim() ? obj.subtitle.trim().slice(0, 160) : undefined
+  const author =
+    typeof obj.author === 'string' && obj.author.trim() ? obj.author.trim().slice(0, 60) : undefined
+  const version =
+    typeof obj.version === 'string' && obj.version.trim() ? obj.version.trim().slice(0, 32) : undefined
+  const updatedAt =
+    typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt) ? obj.updatedAt : undefined
+
+  const categories: CustomPackCategorySpec[] = []
+  let totalItems = 0
+
+  for (const rawCat of obj.categories.slice(0, MAX_PACK_CATEGORIES)) {
+    if (!rawCat || typeof rawCat !== 'object' || Array.isArray(rawCat)) continue
+    const catRec = rawCat as Record<string, unknown>
+    const catName = typeof catRec.name === 'string' ? catRec.name.trim().slice(0, 60) : ''
+    if (!catName || !Array.isArray(catRec.items)) continue
+    const icon =
+      typeof catRec.icon === 'string' && catRec.icon.trim()
+        ? catRec.icon.trim().slice(0, 32)
+        : 'folder'
+
+    const items: CustomPackItemSpec[] = []
+    for (const rawItem of catRec.items.slice(0, MAX_PACK_ITEMS_PER_CAT)) {
+      if (totalItems >= MAX_PACK_TOTAL_ITEMS) break
+      if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) continue
+      const itemRec = rawItem as Record<string, unknown>
+      if (typeof itemRec.url !== 'string') continue
+      let cleanUrl: string
+      try {
+        cleanUrl = normalizeHttpUrl(itemRec.url)
+      } catch {
+        continue
+      }
+      const title =
+        typeof itemRec.title === 'string' && itemRec.title.trim()
+          ? itemRec.title.trim().slice(0, 120)
+          : cleanUrl
+      const iconUrl = sanitizeMultabIconUrl(itemRec.iconUrl)
+      const iconBg =
+        typeof itemRec.iconBg === 'string' && SAFE_HEX_COLOR_RE.test(itemRec.iconBg)
+          ? itemRec.iconBg
+          : undefined
+      items.push({
+        title,
+        url: cleanUrl,
+        ...(iconUrl ? { iconUrl } : {}),
+        ...(iconBg ? { iconBg } : {}),
+      })
+      totalItems++
+    }
+    if (items.length > 0) {
+      categories.push({ name: catName, icon, items })
+    }
+    if (totalItems >= MAX_PACK_TOTAL_ITEMS) break
+  }
+
+  if (categories.length === 0 || totalItems === 0) {
+    throw new Error('场景包中没有包含有效的 http/https 网址条目')
+  }
+
+  return {
+    format: 'mulspace-pack',
+    schemaVersion: 1,
+    name,
+    ...(subtitle ? { subtitle } : {}),
+    ...(author ? { author } : {}),
+    ...(version ? { version } : {}),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
+    categories,
+  }
+}
+
+async function readBoundedText(res: Response, maxBytes: number): Promise<string> {
+  const headerLen = Number(res.headers.get('content-length') || '0')
+  if (Number.isFinite(headerLen) && headerLen > maxBytes) {
+    try {
+      await res.body?.cancel()
+    } catch {
+      // ignore
+    }
+    throw new Error(`场景包响应体积超出 ${maxBytes} 字节安全上限`)
+  }
+  if (!res.body) {
+    const text = await res.text()
+    if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+      throw new Error(`场景包响应体积超出 ${maxBytes} 字节安全上限`)
+    }
+    return text
+  }
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (!value || value.byteLength === 0) continue
+    totalBytes += value.byteLength
+    if (totalBytes > maxBytes) {
+      await reader.cancel().catch(() => undefined)
+      throw new Error(`场景包响应体积超出 ${maxBytes} 字节安全上限`)
+    }
+    chunks.push(value)
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString('utf8')
+}
 
 export function normalizeRelayUrl(raw?: string): string {
   const trimmed = (raw ?? '').trim().replace(/\/+$/, '')
@@ -230,6 +394,56 @@ function sanitizeTodoColumns(raw: unknown): MultabTodoColumn[] | undefined {
   return cols
 }
 
+function sanitizePackSubscriptions(raw: unknown): MultabPackSubscription[] {
+  if (!Array.isArray(raw)) return []
+  const out: MultabPackSubscription[] = []
+  for (const entry of raw.slice(0, MAX_PACK_SUBSCRIPTIONS)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+    const rec = entry as Record<string, unknown>
+    const id = typeof rec.id === 'string' && SAFE_TODO_ID_RE.test(rec.id) ? rec.id : undefined
+    const name = typeof rec.name === 'string' ? rec.name.trim().slice(0, 60) : ''
+    let cleanUrl: string | undefined
+    if (typeof rec.url === 'string') {
+      try {
+        cleanUrl = normalizePackSubscriptionUrl(rec.url)
+      } catch {
+        cleanUrl = undefined
+      }
+    }
+    if (!id || !name || !cleanUrl) continue
+    out.push({
+      id,
+      name,
+      ...(typeof rec.subtitle === 'string' && rec.subtitle.trim()
+        ? { subtitle: rec.subtitle.trim().slice(0, 160) }
+        : {}),
+      ...(typeof rec.author === 'string' && rec.author.trim()
+        ? { author: rec.author.trim().slice(0, 60) }
+        : {}),
+      ...(typeof rec.version === 'string' && rec.version.trim()
+        ? { version: rec.version.trim().slice(0, 32) }
+        : {}),
+      url: cleanUrl,
+      categoryCount:
+        typeof rec.categoryCount === 'number' && Number.isFinite(rec.categoryCount)
+          ? Math.max(0, Math.round(rec.categoryCount))
+          : 0,
+      itemCount:
+        typeof rec.itemCount === 'number' && Number.isFinite(rec.itemCount)
+          ? Math.max(0, Math.round(rec.itemCount))
+          : 0,
+      lastSyncedAt:
+        typeof rec.lastSyncedAt === 'number' && Number.isFinite(rec.lastSyncedAt)
+          ? rec.lastSyncedAt
+          : Date.now(),
+      ...(typeof rec.lastError === 'string' && rec.lastError.trim()
+        ? { lastError: rec.lastError.trim().slice(0, 300) }
+        : {}),
+    })
+  }
+  return out
+}
+
 function ensureHomeCategory(
   categories: MultabCategory[],
   items: MultabItem[],
@@ -310,6 +524,7 @@ function createInitialMultabState(now = Date.now()): MultabState {
     notes: '',
     widgetLayouts: {},
     appliedRolePacks: [],
+    packSubscriptions: [],
     roleOnboardingDismissed: false,
     categories,
     items,
@@ -454,6 +669,7 @@ export class MultabService implements IKernelModule {
         todoColumns: sanitizeTodoColumns(persisted.multab.todoColumns),
         widgetLayouts: sanitizeWidgetLayouts(persisted.multab.widgetLayouts) ?? {},
         appliedRolePacks,
+        packSubscriptions: sanitizePackSubscriptions(persisted.multab.packSubscriptions),
         roleOnboardingDismissed: Boolean(persisted.multab.roleOnboardingDismissed),
         syncRelayUrl: persisted.multab.syncRelayUrl,
         lastSyncedAt: persisted.multab.lastSyncedAt,
@@ -510,6 +726,7 @@ export class MultabService implements IKernelModule {
       ...(this.state.todoColumns ? { todoColumns: structuredClone(this.state.todoColumns) } : {}),
       widgetLayouts: this.state.widgetLayouts ? structuredClone(this.state.widgetLayouts) : {},
       appliedRolePacks: [...(this.state.appliedRolePacks ?? [])],
+      packSubscriptions: structuredClone(this.state.packSubscriptions ?? []),
       roleOnboardingDismissed: Boolean(this.state.roleOnboardingDismissed),
       lastSyncedAt: this.state.lastSyncedAt,
       syncPaired: Boolean(vault),
@@ -918,6 +1135,284 @@ export class MultabService implements IKernelModule {
       addedItems,
       skippedDuplicates,
     }
+  }
+
+  exportCustomPackJson(input: ExportCustomPackInput): string {
+    const cleanName = input.name.trim().slice(0, 60)
+    if (!cleanName) {
+      throw new Error('请填写自定义场景包名称')
+    }
+    const wantedIds = new Set(input.categoryIds)
+    const activeCats = this.state.categories
+      .filter((c) => !c.deletedAt && wantedIds.has(c.id))
+      .sort((a, b) => a.order - b.order)
+
+    const categories: CustomPackCategorySpec[] = []
+    let totalItems = 0
+
+    for (const cat of activeCats.slice(0, MAX_PACK_CATEGORIES)) {
+      const catItems = this.state.items
+        .filter((i) => !i.deletedAt && i.categoryId === cat.id)
+        .sort((a, b) => a.order - b.order)
+        .slice(0, MAX_PACK_ITEMS_PER_CAT)
+      if (catItems.length === 0) continue
+
+      const specs: CustomPackItemSpec[] = catItems.map((item) => ({
+        title: item.title,
+        url: item.url,
+        ...(item.iconUrl ? { iconUrl: item.iconUrl } : {}),
+        ...(item.iconBg ? { iconBg: item.iconBg } : {}),
+      }))
+      totalItems += specs.length
+      categories.push({
+        name: cat.name,
+        icon: cat.icon,
+        items: specs,
+      })
+      if (totalItems >= MAX_PACK_TOTAL_ITEMS) break
+    }
+
+    if (categories.length === 0 || totalItems === 0) {
+      throw new Error('所选分组暂无可导出的网址，请先勾选至少一个非空分组')
+    }
+
+    const manifest: CustomPackManifest = {
+      format: 'mulspace-pack',
+      schemaVersion: 1,
+      name: cleanName,
+      ...(input.subtitle?.trim() ? { subtitle: input.subtitle.trim().slice(0, 160) } : {}),
+      ...(input.author?.trim() ? { author: input.author.trim().slice(0, 60) } : {}),
+      updatedAt: Date.now(),
+      categories,
+    }
+    return JSON.stringify(manifest, null, 2)
+  }
+
+  private applyParsedCustomPack(manifest: CustomPackManifest): {
+    addedCategories: number
+    addedItems: number
+    skippedDuplicates: number
+    totalCategories: number
+    totalItems: number
+    stateChanged: boolean
+  } {
+    const now = Date.now()
+    let addedCategories = 0
+    let addedItems = 0
+    let skippedDuplicates = 0
+    let stateChanged = false
+
+    const activeNonHomeCats = () =>
+      this.state.categories.filter((c) => !c.deletedAt && c.id !== HOME_CATEGORY_ID)
+    const activeItemsInCat = (catId: string) =>
+      this.state.items.filter((i) => !i.deletedAt && i.categoryId === catId)
+
+    let totalManifestItems = 0
+
+    for (const specCat of manifest.categories) {
+      const cleanCatName = specCat.name.trim()
+      if (!cleanCatName) continue
+
+      let targetCat = activeNonHomeCats().find(
+        (c) => c.name.trim().toLowerCase() === cleanCatName.toLowerCase(),
+      )
+      if (!targetCat) {
+        const allActiveCats = this.state.categories.filter((c) => !c.deletedAt)
+        const nextOrder =
+          allActiveCats.length > 0 ? Math.max(...allActiveCats.map((c) => c.order)) + 1 : 0
+        targetCat = {
+          id: `cat_${randomUUID().slice(0, 8)}`,
+          name: cleanCatName,
+          icon: specCat.icon?.trim().slice(0, 32) || 'folder',
+          order: nextOrder,
+          createdAt: now,
+          updatedAt: now,
+        }
+        this.state.categories.push(targetCat)
+        addedCategories++
+        stateChanged = true
+      }
+
+      const catItems = activeItemsInCat(targetCat.id)
+      const existingNormUrls = new Set(catItems.map((i) => normalizeUrlForDedup(i.url)))
+      let nextItemOrder =
+        catItems.length > 0 ? Math.max(...catItems.map((i) => i.order)) + 1 : 0
+
+      for (const specItem of specCat.items) {
+        totalManifestItems++
+        const url = normalizeHttpUrl(specItem.url)
+        const normKey = normalizeUrlForDedup(url)
+        if (existingNormUrls.has(normKey)) {
+          skippedDuplicates++
+          continue
+        }
+        existingNormUrls.add(normKey)
+        const origin = new URL(url).origin
+        this.state.items.push({
+          id: `item_${randomUUID().slice(0, 8)}`,
+          categoryId: targetCat.id,
+          title: specItem.title,
+          url,
+          iconUrl: specItem.iconUrl ?? `${origin}/favicon.ico`,
+          iconBg: specItem.iconBg ?? '#2563EB',
+          pinned: false,
+          order: nextItemOrder++,
+          createdAt: now,
+          updatedAt: now,
+        })
+        addedItems++
+        stateChanged = true
+      }
+    }
+
+    return {
+      addedCategories,
+      addedItems,
+      skippedDuplicates,
+      totalCategories: manifest.categories.length,
+      totalItems: totalManifestItems,
+      stateChanged,
+    }
+  }
+
+  async importCustomPackJson(jsonText: string): Promise<ApplyCustomPackResult> {
+    const manifest = parseCustomPackManifest(jsonText)
+    const stats = this.applyParsedCustomPack(manifest)
+    if (stats.stateChanged) {
+      if (!this.state.roleOnboardingDismissed) {
+        this.state.roleOnboardingDismissed = true
+      }
+      await this.persistAndEmit()
+    }
+    return {
+      state: this.getState(),
+      packName: manifest.name,
+      addedCategories: stats.addedCategories,
+      addedItems: stats.addedItems,
+      skippedDuplicates: stats.skippedDuplicates,
+    }
+  }
+
+  private async fetchPackManifest(rawUrl: string, fetchImpl?: typeof fetch): Promise<{ url: string; manifest: CustomPackManifest }> {
+    const normalizedUrl = normalizePackSubscriptionUrl(rawUrl)
+    const fetcher = fetchImpl ?? this.fetchFn
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), 12_000)
+    try {
+      const res = await fetcher(normalizedUrl, {
+        method: 'GET',
+        headers: { Accept: 'application/json, text/plain;q=0.8' },
+        signal: controller.signal,
+      })
+      if (!res.ok) {
+        throw new Error(`拉取场景包失败（HTTP ${res.status}）`)
+      }
+      const text = await readBoundedText(res, MAX_CUSTOM_PACK_JSON_BYTES)
+      const manifest = parseCustomPackManifest(text)
+      return { url: normalizedUrl, manifest }
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  async subscribePackUrl(rawUrl: string, fetchImpl?: typeof fetch): Promise<ApplyCustomPackResult> {
+    const { url, manifest } = await this.fetchPackManifest(rawUrl, fetchImpl)
+    const now = Date.now()
+    const stats = this.applyParsedCustomPack(manifest)
+
+    const subs = [...(this.state.packSubscriptions ?? [])]
+    const existingIdx = subs.findIndex((s) => s.url === url)
+    if (existingIdx < 0 && subs.length >= MAX_PACK_SUBSCRIPTIONS) {
+      throw new Error(`最多支持订阅 ${MAX_PACK_SUBSCRIPTIONS} 个场景包，请先移除不用的订阅`)
+    }
+
+    const nextSub: MultabPackSubscription = {
+      id: existingIdx >= 0 ? subs[existingIdx]!.id : `packsub_${randomUUID().slice(0, 8)}`,
+      name: manifest.name,
+      ...(manifest.subtitle ? { subtitle: manifest.subtitle } : {}),
+      ...(manifest.author ? { author: manifest.author } : {}),
+      ...(manifest.version ? { version: manifest.version } : {}),
+      url,
+      categoryCount: stats.totalCategories,
+      itemCount: stats.totalItems,
+      lastSyncedAt: now,
+    }
+
+    if (existingIdx >= 0) {
+      subs[existingIdx] = nextSub
+    } else {
+      subs.unshift(nextSub)
+    }
+    this.state.packSubscriptions = subs
+    if (!this.state.roleOnboardingDismissed) {
+      this.state.roleOnboardingDismissed = true
+    }
+    await this.persistAndEmit()
+
+    return {
+      state: this.getState(),
+      packName: manifest.name,
+      addedCategories: stats.addedCategories,
+      addedItems: stats.addedItems,
+      skippedDuplicates: stats.skippedDuplicates,
+      subscription: structuredClone(nextSub),
+    }
+  }
+
+  async refreshPackSubscription(
+    subscriptionId: string,
+    fetchImpl?: typeof fetch,
+  ): Promise<ApplyCustomPackResult> {
+    const subs = [...(this.state.packSubscriptions ?? [])]
+    const idx = subs.findIndex((s) => s.id === subscriptionId)
+    if (idx < 0) {
+      throw new Error('场景包订阅不存在')
+    }
+    const target = subs[idx]!
+    try {
+      const { manifest } = await this.fetchPackManifest(target.url, fetchImpl)
+      const now = Date.now()
+      const stats = this.applyParsedCustomPack(manifest)
+      const updatedSub: MultabPackSubscription = {
+        ...target,
+        name: manifest.name,
+        subtitle: manifest.subtitle,
+        author: manifest.author,
+        version: manifest.version,
+        categoryCount: stats.totalCategories,
+        itemCount: stats.totalItems,
+        lastSyncedAt: now,
+        lastError: undefined,
+      }
+      subs[idx] = updatedSub
+      this.state.packSubscriptions = subs
+      await this.persistAndEmit()
+
+      return {
+        state: this.getState(),
+        packName: manifest.name,
+        addedCategories: stats.addedCategories,
+        addedItems: stats.addedItems,
+        skippedDuplicates: stats.skippedDuplicates,
+        subscription: structuredClone(updatedSub),
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '同步场景包失败'
+      subs[idx] = { ...target, lastError: message }
+      this.state.packSubscriptions = subs
+      await this.persistAndEmit()
+      throw err
+    }
+  }
+
+  async removePackSubscription(subscriptionId: string): Promise<MultabState> {
+    const prev = this.state.packSubscriptions ?? []
+    const next = prev.filter((s) => s.id !== subscriptionId)
+    if (next.length !== prev.length) {
+      this.state.packSubscriptions = next
+      await this.persistAndEmit()
+    }
+    return this.getState()
   }
 
   fetchSiteMeta(rawUrl: string, fetchFnOverride?: typeof fetch): Promise<MultabSiteMetadata> {

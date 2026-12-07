@@ -8,6 +8,7 @@ import {
   type CapturePageMode,
   type CreateWorkspaceInput,
   type DownloadRecord,
+  type ExportCustomPackInput,
   type ImportProxySubscriptionInput,
   type McpHostConfig,
   type McpServerConfig,
@@ -258,6 +259,19 @@ const api: BrowserApi = {
   listMultabRolePacks: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_LIST_ROLE_PACKS),
   applyMultabRolePacks: (packIds: MultabRolePackId[]) =>
     ipcRenderer.invoke(IPC_CHANNELS.MULTAB_APPLY_ROLE_PACKS, packIds),
+  exportCustomRolePackText: (input: ExportCustomPackInput) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_EXPORT_CUSTOM_PACK_TEXT, input),
+  exportCustomRolePackFile: (input: ExportCustomPackInput) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_EXPORT_CUSTOM_PACK_FILE, input),
+  importCustomRolePackText: (jsonText: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_CUSTOM_PACK_TEXT, jsonText),
+  importCustomRolePackFile: () => ipcRenderer.invoke(IPC_CHANNELS.MULTAB_IMPORT_CUSTOM_PACK_FILE),
+  subscribeMultabPackUrl: (url: string, workspaceId?: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_SUBSCRIBE_PACK_URL, url, workspaceId),
+  refreshMultabPackSubscription: (subscriptionId: string, workspaceId?: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_REFRESH_PACK_SUBSCRIPTION, subscriptionId, workspaceId),
+  removeMultabPackSubscription: (subscriptionId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MULTAB_REMOVE_PACK_SUBSCRIPTION, subscriptionId),
   // Downloads Manager
   listDownloads: () => ipcRenderer.invoke(IPC_CHANNELS.DOWNLOAD_LIST),
   onDownloadsUpdated: (listener) => {

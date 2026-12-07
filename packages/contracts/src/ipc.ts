@@ -29,7 +29,9 @@ import type {
   SavePasswordCredentialInput,
 } from './password.js'
 import type {
+  ApplyCustomPackResult,
   ApplyMultabRolePacksResult,
+  ExportCustomPackInput,
   MultabImportResult,
   MultabPrefsPatch,
   MultabRolePackId,
@@ -242,6 +244,13 @@ export const IPC_CHANNELS = {
   MULTAB_RESOLVE_ICON: 'wb:multab:resolve-icon',
   MULTAB_LIST_ROLE_PACKS: 'wb:multab:list-role-packs',
   MULTAB_APPLY_ROLE_PACKS: 'wb:multab:apply-role-packs',
+  MULTAB_EXPORT_CUSTOM_PACK_TEXT: 'wb:multab:export-custom-pack-text',
+  MULTAB_EXPORT_CUSTOM_PACK_FILE: 'wb:multab:export-custom-pack-file',
+  MULTAB_IMPORT_CUSTOM_PACK_TEXT: 'wb:multab:import-custom-pack-text',
+  MULTAB_IMPORT_CUSTOM_PACK_FILE: 'wb:multab:import-custom-pack-file',
+  MULTAB_SUBSCRIBE_PACK_URL: 'wb:multab:subscribe-pack-url',
+  MULTAB_REFRESH_PACK_SUBSCRIPTION: 'wb:multab:refresh-pack-subscription',
+  MULTAB_REMOVE_PACK_SUBSCRIPTION: 'wb:multab:remove-pack-subscription',
   // Downloads Manager
   DOWNLOAD_LIST: 'wb:download:list',
   DOWNLOAD_UPDATED: 'wb:download:updated',
@@ -411,6 +420,13 @@ export interface BrowserApi {
   resolveWorkspaceIcon(workspaceId: WorkspaceId, iconUrl: string): Promise<string | null>
   listMultabRolePacks(): Promise<MultabRolePackInfo[]>
   applyMultabRolePacks(packIds: MultabRolePackId[]): Promise<ApplyMultabRolePacksResult>
+  exportCustomRolePackText(input: ExportCustomPackInput): Promise<string>
+  exportCustomRolePackFile(input: ExportCustomPackInput): Promise<boolean>
+  importCustomRolePackText(jsonText: string): Promise<ApplyCustomPackResult>
+  importCustomRolePackFile(): Promise<ApplyCustomPackResult | null>
+  subscribeMultabPackUrl(url: string, workspaceId?: WorkspaceId): Promise<ApplyCustomPackResult>
+  refreshMultabPackSubscription(subscriptionId: string, workspaceId?: WorkspaceId): Promise<ApplyCustomPackResult>
+  removeMultabPackSubscription(subscriptionId: string): Promise<MultabState>
   // Downloads Manager
   listDownloads(): Promise<DownloadRecord[]>
   onDownloadsUpdated(listener: (downloads: DownloadRecord[]) => void): () => void

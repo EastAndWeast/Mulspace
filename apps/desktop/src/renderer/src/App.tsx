@@ -2789,9 +2789,11 @@ export function App() {
           <RolePacksDialog
             open={rolePacksDialogOpen}
             packs={rolePacks}
-            appliedPackIds={multabState.appliedRolePacks ?? []}
+            multabState={multabState}
+            workspaceId={activeWorkspace.id}
             onClose={() => setRolePacksDialogOpen(false)}
             onApply={handleApplyRolePacks}
+            onToast={showChromeToast}
           />
         ) : null}
 

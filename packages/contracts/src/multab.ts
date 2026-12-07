@@ -56,6 +56,59 @@ export interface ApplyMultabRolePacksResult {
   skippedDuplicates: number
 }
 
+export interface CustomPackItemSpec {
+  title: string
+  url: string
+  iconUrl?: string
+  iconBg?: string
+}
+
+export interface CustomPackCategorySpec {
+  name: string
+  icon?: string
+  items: CustomPackItemSpec[]
+}
+
+export interface CustomPackManifest {
+  format: 'mulspace-pack'
+  schemaVersion: 1
+  name: string
+  subtitle?: string
+  author?: string
+  version?: string
+  updatedAt?: number
+  categories: CustomPackCategorySpec[]
+}
+
+export interface ExportCustomPackInput {
+  name: string
+  subtitle?: string
+  author?: string
+  categoryIds: string[]
+}
+
+export interface MultabPackSubscription {
+  id: string
+  name: string
+  subtitle?: string
+  author?: string
+  version?: string
+  url: string
+  categoryCount: number
+  itemCount: number
+  lastSyncedAt: number
+  lastError?: string
+}
+
+export interface ApplyCustomPackResult {
+  state: MultabState
+  packName: string
+  addedCategories: number
+  addedItems: number
+  skippedDuplicates: number
+  subscription?: MultabPackSubscription
+}
+
 export interface WallpaperPresetInfo {
   id: string
   name: string
@@ -118,6 +171,7 @@ export interface MultabState {
   todoColumns?: MultabTodoColumn[]
   widgetLayouts?: MultabWidgetLayouts
   appliedRolePacks?: MultabRolePackId[]
+  packSubscriptions?: MultabPackSubscription[]
   roleOnboardingDismissed?: boolean
   syncRelayUrl?: string
   lastSyncedAt?: number

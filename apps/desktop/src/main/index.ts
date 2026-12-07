@@ -5,6 +5,7 @@ import {
   type AppSettings,
   type CapturePageMode,
   type CreateWorkspaceInput,
+  type ExportCustomPackInput,
   type ImportProxySubscriptionInput,
   type McpHostConfig,
   type McpServerConfig,
@@ -79,6 +80,7 @@ import {
   assertStringArray,
   validateAppSettingsPatch,
   validateCreateWorkspaceInput,
+  validateExportCustomPackInput,
   validateLanguageCode,
   validateMcpHostConfigPatch,
   validateMcpServerConfig,
@@ -1376,6 +1378,70 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.MULTAB_LIST_ROLE_PACKS, () => multabService.listRolePacks())
   safeIpcHandle(IPC_CHANNELS.MULTAB_APPLY_ROLE_PACKS, (_e, packIds: MultabRolePackId[]) =>
     multabService.applyRolePacks(validateMultabRolePackIds(packIds)),
+  )
+  safeIpcHandle(IPC_CHANNELS.MULTAB_EXPORT_CUSTOM_PACK_TEXT, (_e, input: ExportCustomPackInput) =>
+    multabService.exportCustomPackJson(validateExportCustomPackInput(input)),
+  )
+  safeIpcHandle(IPC_CHANNELS.MULTAB_EXPORT_CUSTOM_PACK_FILE, async (_e, input: ExportCustomPackInput) => {
+    const valid = validateExportCustomPackInput(input)
+    const json = multabService.exportCustomPackJson(valid)
+    const safeBase =
+      valid.name
+        .replace(/[\\/:*?"<>|\s]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 48) || 'mulspace-pack'
+    const win = windowManager.getPrimaryBaseWindow()
+    const res = await showSaveDialogSafe(win, {
+      defaultPath: `${safeBase}.mulpack.json`,
+      filters: [{ name: 'Mulspace Pack JSON', extensions: ['json'] }],
+    })
+    if (res.canceled || !res.filePath) return false
+    await writeFile(res.filePath, json, 'utf8')
+    return true
+  })
+  safeIpcHandle(IPC_CHANNELS.MULTAB_IMPORT_CUSTOM_PACK_TEXT, (_e, jsonText: string) =>
+    multabService.importCustomPackJson(assertString(jsonText, 'jsonText', { maxLen: 1_048_576 })),
+  )
+  safeIpcHandle(IPC_CHANNELS.MULTAB_IMPORT_CUSTOM_PACK_FILE, async () => {
+    const win = windowManager.getPrimaryBaseWindow()
+    const res = await showOpenDialogSafe(win, {
+      properties: ['openFile'],
+      filters: [{ name: 'Mulspace Pack JSON', extensions: ['json'] }],
+    })
+    if (res.canceled || !res.filePaths[0]) return null
+    const info = await stat(res.filePaths[0])
+    if (info.size > 1_048_576) {
+      throw new Error('导入的场景包文件不能超过 1 MB')
+    }
+    const json = await readFile(res.filePaths[0], 'utf8')
+    return multabService.importCustomPackJson(json)
+  })
+  safeIpcHandle(
+    IPC_CHANNELS.MULTAB_SUBSCRIBE_PACK_URL,
+    async (event, url: string, workspaceId?: WorkspaceId) => {
+      const validUrl = assertString(url, 'url', { maxLen: 2048 })
+      const validWs =
+        workspaceId === undefined || workspaceId === ''
+          ? windowManager.getActiveWorkspaceIdForSender(event.sender)
+          : assertSafeId(workspaceId, 'workspaceId')
+      const wsFetch = windowManager.createWorkspaceFetch(validWs)
+      return multabService.subscribePackUrl(validUrl, wsFetch)
+    },
+  )
+  safeIpcHandle(
+    IPC_CHANNELS.MULTAB_REFRESH_PACK_SUBSCRIPTION,
+    async (event, subscriptionId: string, workspaceId?: WorkspaceId) => {
+      const validId = assertSafeId(subscriptionId, 'subscriptionId')
+      const validWs =
+        workspaceId === undefined || workspaceId === ''
+          ? windowManager.getActiveWorkspaceIdForSender(event.sender)
+          : assertSafeId(workspaceId, 'workspaceId')
+      const wsFetch = windowManager.createWorkspaceFetch(validWs)
+      return multabService.refreshPackSubscription(validId, wsFetch)
+    },
+  )
+  safeIpcHandle(IPC_CHANNELS.MULTAB_REMOVE_PACK_SUBSCRIPTION, (_e, subscriptionId: string) =>
+    multabService.removePackSubscription(assertSafeId(subscriptionId, 'subscriptionId')),
   )
   safeIpcHandle(
     IPC_CHANNELS.MULTAB_LIST_WALLPAPERS,

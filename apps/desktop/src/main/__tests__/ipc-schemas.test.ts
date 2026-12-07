@@ -7,6 +7,7 @@ import {
   validateAgentAttachments,
   validateAppSettingsPatch,
   validateCaptureMode,
+  validateExportCustomPackInput,
   validateMultabPrefsPatch,
   validateOmniboxPopupAction,
   validateSkillDefinition,
@@ -230,5 +231,27 @@ describe('ipc-schemas', () => {
         ],
       }),
     ).toThrow(/IPC 参数校验失败/)
+
+    const pack = validateExportCustomPackInput({
+      name: '研发测试服',
+      subtitle: '内部联调地址',
+      author: 'DevOps',
+      categoryIds: ['cat_1', 'cat_1', 'cat_2'],
+    })
+    expect(pack).toEqual({
+      name: '研发测试服',
+      subtitle: '内部联调地址',
+      author: 'DevOps',
+      categoryIds: ['cat_1', 'cat_2'],
+    })
+    expect(() => validateExportCustomPackInput({ name: '   ', categoryIds: ['cat_1'] })).toThrow(
+      /IPC 参数校验失败/,
+    )
+    expect(() => validateExportCustomPackInput({ name: 'test', categoryIds: [] })).toThrow(
+      /IPC 参数校验失败/,
+    )
+    expect(() => validateExportCustomPackInput({ name: 'test', categoryIds: ['../bad'] })).toThrow(
+      /IPC 参数校验失败/,
+    )
   })
 })

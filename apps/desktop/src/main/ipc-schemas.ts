@@ -4,6 +4,7 @@ import type {
   AppSettings,
   CapturePageMode,
   CreateWorkspaceInput,
+  ExportCustomPackInput,
   ImportProxySubscriptionInput,
   LLMProviderConfig,
   McpHostConfig,
@@ -668,6 +669,35 @@ export function validateMultabRolePackIds(raw: unknown): MultabRolePackId[] {
     }
   }
   return out
+}
+
+export function validateExportCustomPackInput(raw: unknown): ExportCustomPackInput {
+  const obj = assertPlainObject(raw, 'exportCustomPackInput')
+  const name = assertString(obj.name, 'customPack.name', { maxLen: 60 }).trim()
+  const subtitle = assertOptionalString(obj.subtitle, 'customPack.subtitle', {
+    allowEmpty: true,
+    maxLen: 160,
+  })?.trim()
+  const author = assertOptionalString(obj.author, 'customPack.author', {
+    allowEmpty: true,
+    maxLen: 60,
+  })?.trim()
+  if (!Array.isArray(obj.categoryIds) || obj.categoryIds.length === 0 || obj.categoryIds.length > 40) {
+    throw new IpcValidationError('customPack.categoryIds 必须至少选择一个分组且不超过 40 个')
+  }
+  const categoryIds: string[] = []
+  for (const rawId of obj.categoryIds) {
+    const id = assertSafeId(rawId, 'customPack.categoryIds[]')
+    if (!categoryIds.includes(id)) {
+      categoryIds.push(id)
+    }
+  }
+  return {
+    name,
+    ...(subtitle ? { subtitle } : {}),
+    ...(author ? { author } : {}),
+    categoryIds,
+  }
 }
 
 export function validateOmniboxSuggestInput(raw: unknown): {

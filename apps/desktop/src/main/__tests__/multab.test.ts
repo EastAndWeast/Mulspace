@@ -502,4 +502,125 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
 
     await kernel.stop()
   })
+
+  it('exports selected categories as a custom pack, imports cleanly without overwrite, and subscribes/refreshes from HTTP URLs', async () => {
+    const publisherDir = await mkdtemp(join(tmpdir(), 'wb-multab-pub-'))
+    const consumerDir = await mkdtemp(join(tmpdir(), 'wb-multab-sub-'))
+    tempDirs.push(publisherDir, consumerDir)
+
+    const kPub = new BrowserKernel()
+    const svcPub = new MultabService(new JsonStorageRepository(publisherDir), { disableAutoSync: true })
+    kPub.use(svcPub)
+    await kPub.start()
+
+    const devState = await svcPub.saveCategory({ name: '测试服环境', icon: 'code' })
+    const devCat = devState.categories.find((c) => c.name === '测试服环境')!
+    await svcPub.saveItem({ categoryId: devCat.id, title: 'Dev API', url: 'http://192.168.10.20:8080/docs' })
+    await svcPub.saveItem({ categoryId: devCat.id, title: 'Staging Admin', url: 'https://staging.example.com/admin' })
+
+    const privateState = await svcPub.saveCategory({ name: '个人隐私分组', icon: 'folder' })
+    const privCat = privateState.categories.find((c) => c.name === '个人隐私分组')!
+    await svcPub.saveItem({ categoryId: privCat.id, title: 'Private Bank', url: 'https://private.example.com' })
+    await svcPub.updatePrefs({ notes: '机密个人笔记' })
+
+    const exportedJson = svcPub.exportCustomPackJson({
+      name: '研发测试服合集',
+      subtitle: '内部联调与环境后台',
+      author: '后端组',
+      categoryIds: [devCat.id],
+    })
+    const exportedParsed = JSON.parse(exportedJson) as {
+      format: string
+      schemaVersion: number
+      name: string
+      notes?: string
+      categories: Array<{ name: string; items: Array<{ url: string }> }>
+    }
+    expect(exportedParsed.format).toBe('mulspace-pack')
+    expect(exportedParsed.schemaVersion).toBe(1)
+    expect(exportedParsed.name).toBe('研发测试服合集')
+    expect(exportedParsed.notes).toBeUndefined()
+    expect(exportedParsed.categories).toHaveLength(1)
+    expect(exportedParsed.categories[0]!.items.map((i) => i.url)).toEqual([
+      'http://192.168.10.20:8080/docs',
+      'https://staging.example.com/admin',
+    ])
+
+    await kPub.stop()
+
+    // Host exported pack over local HTTP server (v1 -> v2) to verify URL subscription & refresh
+    let currentManifestJson = exportedJson
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' })
+      res.end(currentManifestJson)
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+    closeCallbacks.push(() => new Promise<void>((resolve) => server.close(() => resolve())))
+    const addr = server.address() as { port: number }
+    const packUrl = `http://127.0.0.1:${addr.port}/dev-pack.json`
+
+    const kSub = new BrowserKernel()
+    const storageSub = new JsonStorageRepository(consumerDir)
+    const svcSub = new MultabService(storageSub, { disableAutoSync: true })
+    kSub.use(svcSub)
+    await kSub.start()
+
+    // Direct JSON import also rejects unsafe URLs cleanly while preserving valid ones
+    const dangerousImport = await svcSub.importCustomPackJson(
+      JSON.stringify({
+        name: '手工分享包',
+        categories: [
+          {
+            name: '手工环境',
+            items: [
+              { title: 'Bad JS', url: 'javascript:alert(1)' },
+              { title: 'Good QA', url: 'http://10.0.0.5:3000/' },
+            ],
+          },
+        ],
+      }),
+    )
+    expect(dangerousImport.addedItems).toBe(1)
+    expect(dangerousImport.state.items.some((i) => i.url.startsWith('javascript:'))).toBe(false)
+
+    // Subscribe to URL (v1)
+    const subRes1 = await svcSub.subscribePackUrl(packUrl)
+    expect(subRes1.packName).toBe('研发测试服合集')
+    expect(subRes1.addedCategories).toBe(1)
+    expect(subRes1.addedItems).toBe(2)
+    expect(subRes1.subscription?.url).toBe(packUrl)
+    expect(subRes1.state.packSubscriptions).toHaveLength(1)
+
+    // Update server payload (v2 adds 1 new URL + repeats 2 existing URLs)
+    const updatedManifest = JSON.parse(exportedJson) as {
+      categories: Array<{ name: string; items: Array<{ title: string; url: string }> }>
+    }
+    updatedManifest.categories[0]!.items.push({
+      title: 'Pre Grafana',
+      url: 'http://192.168.10.21:3000/',
+    })
+    currentManifestJson = JSON.stringify(updatedManifest)
+
+    const refreshRes = await svcSub.refreshPackSubscription(subRes1.subscription!.id)
+    expect(refreshRes.addedCategories).toBe(0)
+    expect(refreshRes.addedItems).toBe(1)
+    expect(refreshRes.skippedDuplicates).toBe(2)
+    expect(refreshRes.state.items.some((i) => i.url === 'http://192.168.10.21:3000/')).toBe(true)
+
+    await storageSub.flushNow()
+    await kSub.stop()
+
+    // Subscription persists across restart, and unsubscribe leaves bookmarks intact
+    const kSub2 = new BrowserKernel()
+    const svcSub2 = new MultabService(new JsonStorageRepository(consumerDir), { disableAutoSync: true })
+    kSub2.use(svcSub2)
+    await kSub2.start()
+
+    expect(svcSub2.getState().packSubscriptions).toHaveLength(1)
+    const afterUnsub = await svcSub2.removePackSubscription(subRes1.subscription!.id)
+    expect(afterUnsub.packSubscriptions).toHaveLength(0)
+    expect(afterUnsub.items.some((i) => i.url === 'http://192.168.10.21:3000/')).toBe(true)
+
+    await kSub2.stop()
+  })
 })
