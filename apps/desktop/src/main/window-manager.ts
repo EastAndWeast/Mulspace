@@ -58,6 +58,11 @@ import {
 import { randomUUID } from 'node:crypto'
 import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import {
+  computeEffectiveTabBounds,
+  enterHtmlFullscreenState,
+  leaveHtmlFullscreenState,
+} from './fullscreen-utils.js'
 import { stepZoomFactor } from './zoom-utils.js'
 import {
   buildPrepareLongCaptureScript,
@@ -134,6 +139,8 @@ interface ManagedWindow {
   omniboxState: OmniboxPopupState | null
   omniboxAnchor: OmniboxPopupAnchor | null
   omniboxLoadPromise: Promise<void> | null
+  htmlFullscreenTabId: TabId | null
+  wasFullScreenBeforeHtmlFs: boolean
 }
 
 interface PendingPasswordPrompt {
@@ -992,6 +999,8 @@ export class BrowserWindowManager
       omniboxState: null,
       omniboxAnchor: null,
       omniboxLoadPromise: null,
+      htmlFullscreenTabId: null,
+      wasFullScreenBeforeHtmlFs: false,
     }
 
     this.windows.set(windowId, managed)
@@ -1051,7 +1060,13 @@ export class BrowserWindowManager
     })
 
     chromeView.webContents.on('before-input-event', (event, input) => {
-      if (input.type !== 'keyDown' || managed.overlayOpen) return
+      if (input.type !== 'keyDown') return
+      if (input.key === 'Escape' && managed.htmlFullscreenTabId) {
+        event.preventDefault()
+        this.handleLeaveHtmlFullScreen(managed.htmlFullscreenTabId, { exitDomFullscreen: true })
+        return
+      }
+      if (managed.overlayOpen) return
       if (input.key === 'F5') {
         event.preventDefault()
         this.reloadFocusedTab(Boolean(input.control || input.shift || input.meta))
@@ -1062,14 +1077,28 @@ export class BrowserWindowManager
     })
 
     const syncChromeSize = (): void => {
+      if (baseWindow.isDestroyed()) return
       const [w, h] = baseWindow.getContentSize()
       chromeView.setBounds({ x: 0, y: 0, width: w ?? 1380, height: h ?? 880 })
+      if (managed.htmlFullscreenTabId) {
+        this.syncHtmlFullscreenBounds(managed)
+      }
       if (managed.omniboxOpen) {
         this.hideOmniboxPopup(windowId, true)
       }
     }
 
     baseWindow.on('resize', syncChromeSize)
+    baseWindow.on('enter-full-screen', syncChromeSize)
+    baseWindow.on('leave-full-screen', () => {
+      if (managed.htmlFullscreenTabId) {
+        this.handleLeaveHtmlFullScreen(managed.htmlFullscreenTabId, {
+          skipWindowRestore: true,
+          exitDomFullscreen: true,
+        })
+      }
+      syncChromeSize()
+    })
     baseWindow.on('blur', () => {
       if (managed.omniboxOpen) {
         this.hideOmniboxPopup(windowId, true)
@@ -1265,8 +1294,9 @@ export class BrowserWindowManager
     if (win.attachedTabId && !win.overlayOpen) {
       const view = this.tabViews.get(win.attachedTabId)
       if (view) {
-        view.setBounds(win.viewportBounds)
-        win.lastBoundsByTab.set(win.attachedTabId, { ...win.viewportBounds })
+        const effective = this.getEffectiveTabBounds(win, win.attachedTabId)
+        view.setBounds(effective)
+        win.lastBoundsByTab.set(win.attachedTabId, { ...effective })
         if (!win.initialBoundsSynced) {
           win.initialBoundsSynced = true
           this.revealActiveView(win.attachedTabId, view)
@@ -1281,6 +1311,9 @@ export class BrowserWindowManager
     const win = this.windows.get(windowId)
     if (!win || win.overlayOpen === open) return
     win.overlayOpen = open
+    if (open && win.htmlFullscreenTabId) {
+      this.handleLeaveHtmlFullScreen(win.htmlFullscreenTabId, { exitDomFullscreen: true })
+    }
     if (open && win.omniboxOpen) {
       this.hideOmniboxPopup(windowId, true)
     }
@@ -1518,7 +1551,7 @@ export class BrowserWindowManager
       changed = true
     }
     const prevBounds = win.lastBoundsByTab.get(tabId)
-    const cur = win.viewportBounds
+    const cur = this.getEffectiveTabBounds(win, tabId)
     if (
       !prevBounds ||
       prevBounds.x !== cur.x ||
@@ -1531,6 +1564,99 @@ export class BrowserWindowManager
       changed = true
     }
     return changed
+  }
+
+  private getEffectiveTabBounds(win: ManagedWindow, tabId: TabId): ViewportBounds {
+    const contentSize = win.baseWindow.isDestroyed()
+      ? ([win.viewportBounds.width, win.viewportBounds.height] as [number, number])
+      : (win.baseWindow.getContentSize() as [number, number])
+    return computeEffectiveTabBounds(win, tabId, win.viewportBounds, contentSize)
+  }
+
+  private syncHtmlFullscreenBounds(win: ManagedWindow): void {
+    const fsTabId = win.htmlFullscreenTabId
+    if (!fsTabId || win.baseWindow.isDestroyed()) return
+    const view = this.tabViews.get(fsTabId)
+    if (!view || view.webContents.isDestroyed()) return
+    const fullBounds = this.getEffectiveTabBounds(win, fsTabId)
+    view.setBounds(fullBounds)
+    win.lastBoundsByTab.set(fsTabId, { ...fullBounds })
+    view.setVisible(true)
+  }
+
+  private handleEnterHtmlFullScreen(tabId: TabId): void {
+    const win = [...this.windows.values()].find(
+      (w) => !w.baseWindow.isDestroyed() && (w.attachedTabId === tabId || w.mountedTabIds.has(tabId)),
+    )
+    const view = this.tabViews.get(tabId)
+    if (!win || !view || view.webContents.isDestroyed()) return
+
+    if (win.omniboxOpen) {
+      this.hideOmniboxPopup(win.id, true)
+    }
+
+    const { next, shouldEnterWindowFullScreen } = enterHtmlFullscreenState(
+      win,
+      tabId,
+      win.baseWindow.isFullScreen(),
+    )
+    win.htmlFullscreenTabId = next.htmlFullscreenTabId
+    win.wasFullScreenBeforeHtmlFs = next.wasFullScreenBeforeHtmlFs
+
+    win.chromeView.setVisible(false)
+    this.mountViewInWindow(win, tabId, view)
+
+    if (shouldEnterWindowFullScreen) {
+      win.baseWindow.setFullScreen(true)
+    }
+
+    this.syncHtmlFullscreenBounds(win)
+    view.webContents.focus()
+    view.webContents.invalidate()
+  }
+
+  private handleLeaveHtmlFullScreen(
+    tabId: TabId,
+    opts?: { skipWindowRestore?: boolean; exitDomFullscreen?: boolean },
+  ): void {
+    const win = [...this.windows.values()].find(
+      (w) => !w.baseWindow.isDestroyed() && w.htmlFullscreenTabId === tabId,
+    )
+    if (!win) return
+
+    const { changed, next, shouldExitWindowFullScreen } = leaveHtmlFullscreenState(
+      win,
+      tabId,
+      opts?.skipWindowRestore,
+    )
+    if (!changed) return
+
+    win.htmlFullscreenTabId = next.htmlFullscreenTabId
+    win.wasFullScreenBeforeHtmlFs = next.wasFullScreenBeforeHtmlFs
+
+    const view = this.tabViews.get(tabId)
+    if (opts?.exitDomFullscreen && view && !view.webContents.isDestroyed()) {
+      void view.webContents
+        .executeJavaScript('if (document.fullscreenElement) document.exitFullscreen().catch(() => {})')
+        .catch(() => undefined)
+    }
+
+    if (!win.chromeView.webContents.isDestroyed()) {
+      const [w, h] = win.baseWindow.getContentSize()
+      win.chromeView.setBounds({ x: 0, y: 0, width: w ?? 1380, height: h ?? 880 })
+      win.chromeView.setVisible(true)
+    }
+
+    if (view && !view.webContents.isDestroyed() && win.attachedTabId === tabId && !win.overlayOpen) {
+      view.setBounds(win.viewportBounds)
+      win.lastBoundsByTab.set(tabId, { ...win.viewportBounds })
+      this.revealActiveView(tabId, view)
+      view.webContents.invalidate()
+    }
+
+    if (shouldExitWindowFullScreen && win.baseWindow.isFullScreen()) {
+      win.baseWindow.setFullScreen(false)
+    }
   }
 
   private shouldShowTabView(tabId: TabId, view: WebContentsView): boolean {
@@ -1583,6 +1709,10 @@ export class BrowserWindowManager
     const win = this.windows.get(windowId)
     if (!win) return
 
+    if (win.htmlFullscreenTabId && win.htmlFullscreenTabId !== tabId) {
+      this.handleLeaveHtmlFullScreen(win.htmlFullscreenTabId, { exitDomFullscreen: true })
+    }
+
     const view = this.tabViews.get(tabId)
     const prevTabId = win.attachedTabId
     if (!view) {
@@ -1624,6 +1754,9 @@ export class BrowserWindowManager
     const win = this.windows.get(windowId)
     const view = this.tabViews.get(tabId)
     if (!win || !view) return
+    if (win.htmlFullscreenTabId === tabId) {
+      this.handleLeaveHtmlFullScreen(tabId, { exitDomFullscreen: true })
+    }
     view.setVisible(false)
     if (win.attachedTabId === tabId) {
       win.attachedTabId = null
@@ -1651,6 +1784,7 @@ export class BrowserWindowManager
   }
 
   destroyView(tabId: TabId): void {
+    this.handleLeaveHtmlFullScreen(tabId)
     this.clearPendingPasswordPromptsForTab(tabId)
     this.detachView(tabId)
     const view = this.tabViews.get(tabId)
@@ -3702,11 +3836,20 @@ export class BrowserWindowManager
     popupWin.contentView.addChildView(originBarView)
     popupWin.contentView.addChildView(popupView)
 
+    let popupHtmlFullscreen = false
+    let popupWasFullScreen = false
+
     const syncBounds = (): void => {
       if (popupWin.isDestroyed()) return
       const [w, h] = popupWin.getContentSize()
       const width = Math.max(200, w ?? size.width)
       const height = Math.max(200, h ?? size.height)
+      if (popupHtmlFullscreen) {
+        originBarView.setVisible(false)
+        popupView.setBounds({ x: 0, y: 0, width, height })
+        return
+      }
+      originBarView.setVisible(true)
       originBarView.setBounds({ x: 0, y: 0, width, height: ORIGIN_BAR_HEIGHT })
       popupView.setBounds({
         x: 0,
@@ -3717,6 +3860,43 @@ export class BrowserWindowManager
     }
     syncBounds()
     popupWin.on('resize', syncBounds)
+    popupWin.on('enter-full-screen', syncBounds)
+    popupWin.on('leave-full-screen', () => {
+      if (popupHtmlFullscreen) {
+        popupHtmlFullscreen = false
+        popupWasFullScreen = false
+        if (!popupView.webContents.isDestroyed()) {
+          void popupView.webContents
+            .executeJavaScript('if (document.fullscreenElement) document.exitFullscreen().catch(() => {})')
+            .catch(() => undefined)
+        }
+      }
+      syncBounds()
+    })
+
+    if (!popupView.webContents.isDestroyed()) {
+      popupView.webContents.on('enter-html-full-screen', () => {
+        if (popupWin.isDestroyed()) return
+        if (!popupHtmlFullscreen) {
+          popupWasFullScreen = popupWin.isFullScreen()
+        }
+        popupHtmlFullscreen = true
+        if (!popupWasFullScreen && !popupWin.isFullScreen()) {
+          popupWin.setFullScreen(true)
+        }
+        syncBounds()
+      })
+      popupView.webContents.on('leave-html-full-screen', () => {
+        if (popupWin.isDestroyed() || !popupHtmlFullscreen) return
+        popupHtmlFullscreen = false
+        const shouldExit = !popupWasFullScreen
+        popupWasFullScreen = false
+        syncBounds()
+        if (shouldExit && popupWin.isFullScreen()) {
+          popupWin.setFullScreen(false)
+        }
+      })
+    }
 
     const updateOriginBar = (urlToShow: string): void => {
       if (popupWin.isDestroyed() || originBarView.webContents.isDestroyed()) return
@@ -3910,6 +4090,14 @@ export class BrowserWindowManager
       }
     }
 
+    wc.on('enter-html-full-screen', () => {
+      this.handleEnterHtmlFullScreen(tabId)
+    })
+
+    wc.on('leave-html-full-screen', () => {
+      this.handleLeaveHtmlFullScreen(tabId)
+    })
+
     wc.on('dom-ready', () => {
       if (wc.isDestroyed()) return
       const attachedWin = [...this.windows.values()].find(
@@ -3917,7 +4105,7 @@ export class BrowserWindowManager
       )
       if (attachedWin) {
         this.revealActiveView(tabId, view)
-        view.setBounds(attachedWin.viewportBounds)
+        view.setBounds(this.getEffectiveTabBounds(attachedWin, tabId))
         wc.setBackgroundThrottling(false)
         wc.invalidate()
       }
