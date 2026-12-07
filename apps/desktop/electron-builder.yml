@@ -47,11 +47,14 @@ win:
       arch:
         - x64
 nsis:
-  oneClick: true
+  oneClick: false
   perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
   shortcutName: Mulspace
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  runAfterFinish: true
 appx:
   applicationId: Mulspace
   identityName: NewBeginning.Mulspace

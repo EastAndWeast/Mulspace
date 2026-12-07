@@ -1,6 +1,6 @@
 {
   "name": "workspace-browser",
-  "version": "1.0.21",
+  "version": "1.0.22",
   "license": "GPL-3.0-only",
   "private": true,
   "description": "Multi-account workspace AI browser with microkernel architecture and Material 3 theme separation",
