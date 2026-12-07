@@ -6,6 +6,7 @@ import {
   type MultabItem,
   type OmniboxSuggestion,
   type SearchEngineId,
+  type SearchHistoryEntry,
   type Tab,
   type TabId,
 } from '@wb/contracts'
@@ -23,6 +24,7 @@ export type OmniboxFetchFn = (url: string, init?: RequestInit) => Promise<Respon
 export interface BuildLocalOmniboxOptions {
   query: string
   history: HistoryEntry[]
+  searchHistory?: SearchHistoryEntry[]
   bookmarks: MultabItem[]
   openTabs: Tab[]
   activeTabId?: TabId | null
@@ -164,11 +166,12 @@ function scoreTextMatch(
   return score
 }
 
-/** Builds instant local omnibox suggestions from open tabs, Multab bookmarks, and workspace history. */
+/** Builds instant local omnibox suggestions from open tabs, search history, Multab bookmarks, and workspace history. */
 export function buildLocalOmniboxSuggestions(options: BuildLocalOmniboxOptions): OmniboxSuggestion[] {
   const {
     query,
     history,
+    searchHistory = [],
     bookmarks,
     openTabs,
     activeTabId,
@@ -188,6 +191,26 @@ export function buildLocalOmniboxSuggestions(options: BuildLocalOmniboxOptions):
   if (!trimmed) {
     const results: OmniboxSuggestion[] = []
     const seenUrls = new Set<string>()
+    const seenSearchQueries = new Set<string>()
+
+    const recentSearches = [...searchHistory]
+      .sort((a, b) => b.lastSearchedAt - a.lastSearchedAt)
+      .slice(0, 3)
+    for (const entry of recentSearches) {
+      const qKey = entry.query.trim().toLowerCase()
+      if (!qKey || seenSearchQueries.has(qKey)) continue
+      seenSearchQueries.add(qKey)
+      results.push({
+        id: `sh:${entry.id}`,
+        kind: 'search-history',
+        title: entry.query,
+        subtitle: '最近搜索',
+        query: entry.query,
+        searchHistoryEntryId: entry.id,
+        badge: '搜索记录',
+      })
+      if (results.length >= limit) return results
+    }
 
     const rankedHistory = [...history].sort((a, b) => scoreFrecency(b, now) - scoreFrecency(a, now))
     for (const entry of rankedHistory) {
@@ -290,6 +313,41 @@ export function buildLocalOmniboxSuggestions(options: BuildLocalOmniboxOptions):
       subtitle: `使用 ${getSearchEngineLabel(searchEngineId)} 搜索`,
       query: trimmed,
       badge: '搜索',
+    })
+  }
+
+  // Matching local search history entries
+  const lowerTrimmed = trimmed.toLowerCase()
+  const matchingSearches = searchHistory
+    .filter((entry) => {
+      const lower = entry.query.trim().toLowerCase()
+      if (!lower || lower === lowerTrimmed) return false
+      return tokens.every((tok) => lower.includes(tok))
+    })
+    .map((entry) => {
+      const lower = entry.query.trim().toLowerCase()
+      const ageHours = Math.max(0, (now - entry.lastSearchedAt) / 3_600_000)
+      const recencyScore = 60 / (1 + ageHours / 24)
+      const countScore = Math.min(40, Math.log2(Math.max(1, entry.searchCount) + 1) * 12)
+      const prefixScore = lower.startsWith(lowerTrimmed) ? 100 : 25
+      return {
+        entry,
+        score: prefixScore + recencyScore + countScore,
+      }
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 3)
+
+  for (const { entry } of matchingSearches) {
+    if (results.length >= limit) return results
+    results.push({
+      id: `sh:${entry.id}`,
+      kind: 'search-history',
+      title: entry.query,
+      subtitle: '最近搜索',
+      query: entry.query,
+      searchHistoryEntryId: entry.id,
+      badge: '搜索记录',
     })
   }
 

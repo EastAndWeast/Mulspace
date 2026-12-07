@@ -19,9 +19,15 @@ import {
   type MultabState,
   type MultabSyncPullResult,
   type MultabSyncPushResult,
+  type MultabTodoCard,
+  type MultabTodoColumn,
   type MultabVaultSyncResult,
   type MultabViewMode,
   type MultabWallpaperAutoRotate,
+  type MultabWidgetColSpan,
+  type MultabWidgetId,
+  type MultabWidgetLayout,
+  type MultabWidgetLayouts,
   type SaveMultabCategoryInput,
   type SaveMultabItemInput,
 } from '@wb/contracts'
@@ -146,7 +152,83 @@ export async function readBoundedJson<T = unknown>(res: Response, maxBytes: numb
 }
 
 const VALID_ROLE_PACK_IDS = new Set<MultabRolePackId>(['general', 'trade', 'hotel', 'qa', 'product'])
+const VALID_WIDGET_IDS = new Set<MultabWidgetId>(['groups', 'recent', 'notes'])
+const SAFE_TODO_ID_RE = /^[a-zA-Z0-9._-]{1,128}$/
+const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/
 const CURRENT_BING_DEFAULT_VERSION = 1
+
+function sanitizeWidgetLayouts(raw: unknown): MultabWidgetLayouts | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined
+  const out: MultabWidgetLayouts = {}
+  let count = 0
+  for (const [key, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (!VALID_WIDGET_IDS.has(key as MultabWidgetId)) continue
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue
+    const rec = val as Record<string, unknown>
+    const entry: MultabWidgetLayout = {}
+    if (rec.colSpan === 1 || rec.colSpan === 2 || rec.colSpan === 3) {
+      entry.colSpan = rec.colSpan as MultabWidgetColSpan
+    }
+    if (typeof rec.heightPx === 'number' && Number.isFinite(rec.heightPx)) {
+      entry.heightPx = Math.max(160, Math.min(720, Math.round(rec.heightPx)))
+    }
+    if (entry.colSpan !== undefined || entry.heightPx !== undefined) {
+      out[key as MultabWidgetId] = entry
+      count++
+    }
+  }
+  return count > 0 ? out : {}
+}
+
+function sanitizeTodoColumns(raw: unknown): MultabTodoColumn[] | undefined {
+  if (!Array.isArray(raw)) return undefined
+  const cols: MultabTodoColumn[] = []
+  const now = Date.now()
+  for (const colRaw of raw.slice(0, 24)) {
+    if (!colRaw || typeof colRaw !== 'object' || Array.isArray(colRaw)) continue
+    const colObj = colRaw as Record<string, unknown>
+    const id = typeof colObj.id === 'string' && SAFE_TODO_ID_RE.test(colObj.id) ? colObj.id : undefined
+    const title = typeof colObj.title === 'string' ? colObj.title.trim().slice(0, 60) : ''
+    if (!id || !title) continue
+    const items: MultabTodoCard[] = []
+    if (Array.isArray(colObj.items)) {
+      for (const itemRaw of colObj.items.slice(0, 300)) {
+        if (!itemRaw || typeof itemRaw !== 'object' || Array.isArray(itemRaw)) continue
+        const itemObj = itemRaw as Record<string, unknown>
+        const cardId =
+          typeof itemObj.id === 'string' && SAFE_TODO_ID_RE.test(itemObj.id) ? itemObj.id : undefined
+        const text = typeof itemObj.text === 'string' ? itemObj.text.trim().slice(0, 500) : ''
+        if (!cardId || !text) continue
+        items.push({
+          id: cardId,
+          text,
+          done: Boolean(itemObj.done),
+          createdAt:
+            typeof itemObj.createdAt === 'number' && Number.isFinite(itemObj.createdAt)
+              ? itemObj.createdAt
+              : now,
+          updatedAt:
+            typeof itemObj.updatedAt === 'number' && Number.isFinite(itemObj.updatedAt)
+              ? itemObj.updatedAt
+              : now,
+        })
+      }
+    }
+    const color =
+      typeof colObj.color === 'string' && SAFE_HEX_COLOR_RE.test(colObj.color) ? colObj.color : undefined
+    cols.push({
+      id,
+      title,
+      ...(color ? { color } : {}),
+      items,
+      createdAt:
+        typeof colObj.createdAt === 'number' && Number.isFinite(colObj.createdAt) ? colObj.createdAt : now,
+      updatedAt:
+        typeof colObj.updatedAt === 'number' && Number.isFinite(colObj.updatedAt) ? colObj.updatedAt : now,
+    })
+  }
+  return cols
+}
 
 function ensureHomeCategory(
   categories: MultabCategory[],
@@ -226,6 +308,7 @@ function createInitialMultabState(now = Date.now()): MultabState {
     wallpaperLastRotatedAt: now,
     wallpaperCustomFile: null,
     notes: '',
+    widgetLayouts: {},
     appliedRolePacks: [],
     roleOnboardingDismissed: false,
     categories,
@@ -368,6 +451,8 @@ export class MultabService implements IKernelModule {
             ? persisted.multab.wallpaperCustomFile
             : null,
         notes: typeof persisted.multab.notes === 'string' ? persisted.multab.notes : '',
+        todoColumns: sanitizeTodoColumns(persisted.multab.todoColumns),
+        widgetLayouts: sanitizeWidgetLayouts(persisted.multab.widgetLayouts) ?? {},
         appliedRolePacks,
         roleOnboardingDismissed: Boolean(persisted.multab.roleOnboardingDismissed),
         syncRelayUrl: persisted.multab.syncRelayUrl,
@@ -422,6 +507,8 @@ export class MultabService implements IKernelModule {
       wallpaperLastRotatedAt: this.state.wallpaperLastRotatedAt,
       wallpaperCustomFile: this.state.wallpaperCustomFile ?? null,
       notes: this.state.notes ?? '',
+      ...(this.state.todoColumns ? { todoColumns: structuredClone(this.state.todoColumns) } : {}),
+      widgetLayouts: this.state.widgetLayouts ? structuredClone(this.state.widgetLayouts) : {},
       appliedRolePacks: [...(this.state.appliedRolePacks ?? [])],
       roleOnboardingDismissed: Boolean(this.state.roleOnboardingDismissed),
       lastSyncedAt: this.state.lastSyncedAt,
@@ -694,6 +781,20 @@ export class MultabService implements IKernelModule {
     if (patch.notes !== undefined && patch.notes !== (this.state.notes ?? '')) {
       this.state.notes = patch.notes
       changed = true
+    }
+    if (patch.widgetLayouts !== undefined) {
+      const nextLayouts = sanitizeWidgetLayouts(patch.widgetLayouts) ?? {}
+      if (JSON.stringify(nextLayouts) !== JSON.stringify(this.state.widgetLayouts ?? {})) {
+        this.state.widgetLayouts = nextLayouts
+        changed = true
+      }
+    }
+    if (patch.todoColumns !== undefined) {
+      const nextColumns = sanitizeTodoColumns(patch.todoColumns) ?? []
+      if (JSON.stringify(nextColumns) !== JSON.stringify(this.state.todoColumns ?? null)) {
+        this.state.todoColumns = nextColumns
+        changed = true
+      }
     }
     if (
       patch.roleOnboardingDismissed !== undefined &&
@@ -1330,6 +1431,7 @@ export class MultabService implements IKernelModule {
       viewMode: rec.viewMode && VALID_VIEW_MODES.has(rec.viewMode) ? rec.viewMode : this.state.viewMode,
       widgetsHidden: typeof rec.widgetsHidden === 'boolean' ? rec.widgetsHidden : this.state.widgetsHidden,
       notes: typeof rec.notes === 'string' ? rec.notes : undefined,
+      todoColumns: sanitizeTodoColumns(rec.todoColumns),
       categories: rec.categories,
       items: rec.items,
     })
@@ -1416,7 +1518,10 @@ export class MultabService implements IKernelModule {
   }
 
   private mergeRemoteState(
-    remote: Pick<MultabState, 'schemaVersion' | 'searchEngine' | 'viewMode' | 'widgetsHidden' | 'notes' | 'categories' | 'items'>,
+    remote: Pick<
+      MultabState,
+      'schemaVersion' | 'searchEngine' | 'viewMode' | 'widgetsHidden' | 'notes' | 'todoColumns' | 'categories' | 'items'
+    >,
   ): {
     addedCategories: number
     updatedCategories: number
@@ -1502,6 +1607,12 @@ export class MultabService implements IKernelModule {
     }
     if (typeof remote.notes === 'string' && remote.notes.trim() && !(this.state.notes ?? '').trim()) {
       this.state.notes = remote.notes
+    }
+    if (Array.isArray(remote.todoColumns) && remote.todoColumns.length > 0 && !this.state.todoColumns?.length) {
+      const adopted = sanitizeTodoColumns(remote.todoColumns)
+      if (adopted && adopted.length > 0) {
+        this.state.todoColumns = adopted
+      }
     }
 
     return { addedCategories, updatedCategories, addedItems, updatedItems }

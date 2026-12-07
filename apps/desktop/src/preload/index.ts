@@ -320,6 +320,12 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.HISTORY_DELETE, workspaceId, entryId),
   clearHistory: (workspaceId: WorkspaceId) =>
     ipcRenderer.invoke(IPC_CHANNELS.HISTORY_CLEAR, workspaceId),
+  listSearchHistory: (workspaceId: WorkspaceId, query?: string, limit?: number) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SEARCH_HISTORY_LIST, workspaceId, query, limit),
+  deleteSearchHistoryEntry: (workspaceId: WorkspaceId, entryId: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SEARCH_HISTORY_DELETE, workspaceId, entryId),
+  clearSearchHistory: (workspaceId: WorkspaceId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.SEARCH_HISTORY_CLEAR, workspaceId),
   onOpenHistoryDialog: (listener) => {
     const wrapped = (): void => listener()
     ipcRenderer.on(IPC_CHANNELS.OPEN_HISTORY_DIALOG, wrapped)

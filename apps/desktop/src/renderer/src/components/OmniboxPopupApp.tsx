@@ -47,6 +47,7 @@ function SuggestionIcon({ suggestion }: { suggestion: OmniboxSuggestion }) {
 
   switch (suggestion.kind) {
     case 'history':
+    case 'search-history':
       return <Clock size={14} strokeWidth={1.8} />
     case 'bookmark':
       return <Star size={14} strokeWidth={1.8} />
@@ -101,6 +102,11 @@ export function OmniboxPopupApp() {
                 item.kind === 'history' &&
                 Boolean(item.historyEntryId) &&
                 Boolean(popupState.workspaceId)
+              const canDeleteSearchHistory =
+                item.kind === 'search-history' &&
+                Boolean(item.searchHistoryEntryId) &&
+                Boolean(popupState.workspaceId)
+              const canDeleteEntry = canDeleteHistory || canDeleteSearchHistory
 
               return (
                 <div
@@ -132,20 +138,28 @@ export function OmniboxPopupApp() {
                   {item.badge ? (
                     <span className="wb-omnibox-item__badge">{item.badge}</span>
                   ) : null}
-                  {canDeleteHistory ? (
+                  {canDeleteEntry ? (
                     <button
                       type="button"
                       className="wb-omnibox-item__remove"
-                      title="删除此条历史记录"
-                      aria-label="删除此条历史记录"
+                      title={canDeleteSearchHistory ? '删除此条搜索记录' : '删除此条历史记录'}
+                      aria-label={canDeleteSearchHistory ? '删除此条搜索记录' : '删除此条历史记录'}
                       onMouseDown={(e) => {
                         e.preventDefault()
                         e.stopPropagation()
-                        void window.browserApi.sendOmniboxPopupAction({
-                          type: 'delete-history',
-                          entryId: item.historyEntryId!,
-                          workspaceId: popupState.workspaceId!,
-                        })
+                        if (canDeleteSearchHistory) {
+                          void window.browserApi.sendOmniboxPopupAction({
+                            type: 'delete-search-history',
+                            entryId: item.searchHistoryEntryId!,
+                            workspaceId: popupState.workspaceId!,
+                          })
+                        } else {
+                          void window.browserApi.sendOmniboxPopupAction({
+                            type: 'delete-history',
+                            entryId: item.historyEntryId!,
+                            workspaceId: popupState.workspaceId!,
+                          })
+                        }
                       }}
                     >
                       <X size={13} />

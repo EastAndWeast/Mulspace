@@ -100,7 +100,30 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     expect(reorderedIds).toEqual([twoItems[1]!.id, twoItems[0]!.id])
     expect(reordered.viewMode).toBe('icons')
 
-    await service1.updatePrefs({ viewMode: 'cards', widgetsHidden: true, notes: '- [ ] 北岸品牌周报跟进' })
+    await service1.updatePrefs({
+      viewMode: 'cards',
+      widgetsHidden: true,
+      notes: '- [ ] 北岸品牌周报跟进',
+      widgetLayouts: { notes: { colSpan: 2, heightPx: 360 } },
+      todoColumns: [
+        {
+          id: 'col_todo',
+          title: '待处理',
+          color: '#4d86ff',
+          createdAt: 1000,
+          updatedAt: 1000,
+          items: [
+            {
+              id: 'card_1',
+              text: '北岸品牌周报跟进',
+              done: false,
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
+          ],
+        },
+      ],
+    })
 
     await storage1.flushNow()
     await kernel1.stop()
@@ -115,6 +138,9 @@ describe('Multab workbench, bookmarks & 6-digit E2E sync', () => {
     expect(reloaded.viewMode).toBe('cards')
     expect(reloaded.widgetsHidden).toBe(true)
     expect(reloaded.notes).toBe('- [ ] 北岸品牌周报跟进')
+    expect(reloaded.widgetLayouts?.notes).toEqual({ colSpan: 2, heightPx: 360 })
+    expect(reloaded.todoColumns).toHaveLength(1)
+    expect(reloaded.todoColumns?.[0]?.items[0]?.text).toBe('北岸品牌周报跟进')
     expect(reloaded.categories.some((c) => c.name === '客户工作台')).toBe(true)
     expect(reloaded.items.filter((i) => i.categoryId === customCat.id).map((i) => i.id)).toEqual(reorderedIds)
 

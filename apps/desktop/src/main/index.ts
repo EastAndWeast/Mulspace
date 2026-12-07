@@ -68,7 +68,7 @@ import {
   installProcessErrorGuards,
   recordStartupAttempt,
 } from './crash-guard.js'
-import { HistoryService } from './history-service.js'
+import { extractSearchQueryFromInput, HistoryService } from './history-service.js'
 import {
   assertBoolean,
   assertFiniteInt,
@@ -597,10 +597,19 @@ function registerIpcHandlers(deps: {
       const validUrl = assertOptionalString(url, 'tab.url', { allowEmpty: true, maxLen: 8192 })
       const validActivate = assertBoolean(activate, 'tab.activate')
       const winId = windowManager.resolveWindowIdFromSender(event.sender.id)
+      const normalizedUrl = validUrl
+        ? normalizeNavigationInput(validUrl, currentSettings.defaultSearchEngine)
+        : undefined
+      if (validUrl && normalizedUrl) {
+        const extracted = extractSearchQueryFromInput(validUrl, currentSettings.defaultSearchEngine)
+        if (extracted) {
+          void historyService.recordSearch(validWs, extracted)
+        }
+      }
       return tabLifecycle.createTab(
         {
           workspaceId: validWs,
-          url: validUrl ? normalizeNavigationInput(validUrl, currentSettings.defaultSearchEngine) : undefined,
+          url: normalizedUrl,
           activate: validActivate,
         },
         validActivate ? winId : undefined,
@@ -648,6 +657,10 @@ function registerIpcHandlers(deps: {
         return
       }
       const normalized = normalizeNavigationInput(validQuery, currentSettings.defaultSearchEngine)
+      const extracted = extractSearchQueryFromInput(validQuery, currentSettings.defaultSearchEngine)
+      if (extracted) {
+        void historyService.recordSearch(validWs, extracted)
+      }
       if (tab.state === 'discarded') {
         await tabLifecycle.updateTabMeta(validWs, validTab, { url: normalized })
         await tabLifecycle.activateTab(validWs, validTab, winId)
@@ -1434,6 +1447,21 @@ function registerIpcHandlers(deps: {
     historyService.clearWorkspace(assertSafeId(workspaceId, 'workspaceId')),
   )
   safeIpcHandle(
+    IPC_CHANNELS.SEARCH_HISTORY_LIST,
+    (_e, workspaceId: WorkspaceId, query?: string, limit?: number) =>
+      historyService.listSearchHistory(
+        assertSafeId(workspaceId, 'workspaceId'),
+        assertOptionalString(query, 'query', { allowEmpty: true, maxLen: 512 }),
+        limit === undefined ? undefined : assertFiniteInt(limit, 'limit', 1, 500),
+      ),
+  )
+  safeIpcHandle(IPC_CHANNELS.SEARCH_HISTORY_DELETE, (_e, workspaceId: WorkspaceId, entryId: string) =>
+    historyService.deleteSearchEntry(assertSafeId(workspaceId, 'workspaceId'), assertSafeId(entryId, 'entryId')),
+  )
+  safeIpcHandle(IPC_CHANNELS.SEARCH_HISTORY_CLEAR, (_e, workspaceId: WorkspaceId) =>
+    historyService.clearSearchHistory(assertSafeId(workspaceId, 'workspaceId')),
+  )
+  safeIpcHandle(
     IPC_CHANNELS.OMNIBOX_SUGGEST,
     async (
       _e,
@@ -1445,8 +1473,9 @@ function registerIpcHandlers(deps: {
       },
     ) => {
       const valid = validateOmniboxSuggestInput(input)
-      const [history, multab] = await Promise.all([
+      const [history, searchHistory, multab] = await Promise.all([
         historyService.list(valid.workspaceId, '', 300),
+        historyService.listSearchHistory(valid.workspaceId, '', 100),
         Promise.resolve(multabService.getState()),
       ])
       const openTabs = tabLifecycle.getTabs(valid.workspaceId)
@@ -1457,6 +1486,7 @@ function registerIpcHandlers(deps: {
       return queryOmniboxSuggestions({
         query: valid.query,
         history,
+        searchHistory,
         bookmarks: multab.items,
         openTabs,
         activeTabId: valid.activeTabId,

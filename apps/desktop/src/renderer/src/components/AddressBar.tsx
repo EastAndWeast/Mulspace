@@ -185,6 +185,13 @@ export const AddressBar = memo(function AddressBar({
           fetchSuggestions(lastQueryRef.current, false, false)
           inputRef.current?.focus()
           break
+        case 'search-history-deleted':
+          setSuggestions((prev) =>
+            prev.filter((item) => item.searchHistoryEntryId !== action.entryId),
+          )
+          fetchSuggestions(lastQueryRef.current, false, false)
+          inputRef.current?.focus()
+          break
         case 'open-history':
           closePopup()
           inputRef.current?.blur()

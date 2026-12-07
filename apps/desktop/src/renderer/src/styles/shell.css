@@ -1211,6 +1211,10 @@
   background: var(--wb-chrome-well);
 }
 
+.wb-segmented--two {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .wb-segmented__item {
   height: 28px;
   border: 0;
@@ -3013,11 +3017,18 @@ html.wb-omnibox-surface #root {
 
 /* ---- History Dialog ---- */
 
+.wb-history-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
 .wb-history-search {
   position: relative;
   display: flex;
   align-items: center;
-  margin-bottom: 10px;
+  flex: 1;
 }
 
 .wb-history-search__icon {

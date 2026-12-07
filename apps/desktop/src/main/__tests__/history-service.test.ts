@@ -1,12 +1,15 @@
-import { NEW_TAB_URL, type HistoryEntry, type MultabItem, type Tab } from '@wb/contracts'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { NEW_TAB_URL, type HistoryEntry, type MultabItem, type SearchHistoryEntry, type Tab } from '@wb/contracts'
+import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  extractSearchQueryFromInput,
+  extractSearchQueryFromUrl,
   HistoryService,
   isRecordableHistoryUrl,
   normalizeHistoryUrl,
+  sanitizeSearchQuery,
 } from '../history-service.js'
 import {
   buildLocalOmniboxSuggestions,
@@ -375,5 +378,158 @@ describe('omnibox-service recommendations & privacy guards', () => {
     expect(results.filter((r) => r.kind === 'remote-search' && r.query === 'Mulspace')).toHaveLength(
       0,
     )
+  })
+
+  it('extracts and persists workspace-isolated local search history with 0o600 permissions', async () => {
+    expect(sanitizeSearchQuery('  electron\u0000  updater  ')).toBe('electron updater')
+    expect(sanitizeSearchQuery('token=secret_value')).toBeNull()
+    expect(extractSearchQueryFromUrl('https://www.baidu.com/s?wd=Mulspace%20%E6%B5%8F%E8%A7%88%E5%99%A8')).toEqual({
+      query: 'Mulspace 浏览器',
+      engineId: 'baidu',
+    })
+    expect(extractSearchQueryFromUrl('https://www.google.com/search?q=playwright+cdp')).toEqual({
+      query: 'playwright cdp',
+      engineId: 'google',
+    })
+    expect(extractSearchQueryFromUrl('https://github.com/EastAndWeast/Mulspace')).toBeNull()
+    expect(extractSearchQueryFromInput('本地搜索 测试', 'baidu')).toEqual({
+      query: '本地搜索 测试',
+      engineId: 'baidu',
+    })
+    expect(extractSearchQueryFromInput('https://example.com/about', 'baidu')).toBeNull()
+
+    const dir = await mkdtemp(join(tmpdir(), 'wb-search-history-test-'))
+    tempDirs.push(dir)
+
+    const s1 = new HistoryService(dir, 50, 10)
+    const r1 = await s1.recordSearch('ws_1', {
+      query: 'Mulspace 更新',
+      engineId: 'baidu',
+      searchedAt: 10_000,
+    })
+    expect(r1?.searchCount).toBe(1)
+
+    // Case-insensitive deduplication within 2s does not bump count
+    const r2 = await s1.recordSearch('ws_1', {
+      query: 'mulspace 更新',
+      engineId: 'bing',
+      searchedAt: 11_000,
+    })
+    expect(r2?.searchCount).toBe(1)
+    expect(r2?.engineId).toBe('bing')
+
+    // Re-searching after 2s increments count and updates timestamp
+    const r3 = await s1.recordSearch('ws_1', {
+      query: 'Mulspace 更新',
+      engineId: 'baidu',
+      searchedAt: 15_000,
+    })
+    expect(r3?.searchCount).toBe(2)
+
+    await s1.recordSearch('ws_1', {
+      query: 'TypeScript 教程',
+      engineId: 'google',
+      searchedAt: 16_000,
+    })
+    await s1.recordSearch('ws_2', {
+      query: 'ws2 secret query',
+      engineId: 'baidu',
+      searchedAt: 17_000,
+    })
+    await s1.flushAll()
+
+    const fileStat = await stat(join(dir, 'history-ws_1.json'))
+    expect(fileStat.mode & 0o777).toBe(0o600)
+
+    const s2 = new HistoryService(dir, 50, 10)
+    const ws1Searches = await s2.listSearchHistory('ws_1')
+    expect(ws1Searches.map((e) => e.query)).toEqual(['TypeScript 教程', 'Mulspace 更新'])
+    expect(ws1Searches[1]?.searchCount).toBe(2)
+    expect((await s2.listSearchHistory('ws_1', 'mulspace')).map((e) => e.query)).toEqual([
+      'Mulspace 更新',
+    ])
+    expect((await s2.listSearchHistory('ws_2')).map((e) => e.query)).toEqual(['ws2 secret query'])
+
+    await s2.deleteSearchEntry('ws_1', ws1Searches[0]!.id)
+    expect((await s2.listSearchHistory('ws_1')).map((e) => e.query)).toEqual(['Mulspace 更新'])
+
+    // clearSearchHistory removes only search history and preserves URL history
+    await s2.recordVisit('ws_1', { url: 'https://example.com', visitedAt: 20_000 })
+    await s2.clearSearchHistory('ws_1')
+    expect(await s2.listSearchHistory('ws_1')).toEqual([])
+    expect((await s2.list('ws_1')).map((e) => e.url)).toEqual(['https://example.com/'])
+
+    // clearWorkspace wipes both
+    await s2.recordSearch('ws_1', { query: 'after clear', searchedAt: 21_000 })
+    await s2.clearWorkspace('ws_1')
+    expect(await s2.listSearchHistory('ws_1')).toEqual([])
+    expect(await s2.list('ws_1')).toEqual([])
+  })
+
+  it('surfaces search-history suggestions in omnibox on empty and prefix queries without remote duplicates', async () => {
+    const now = Date.now()
+    const searchHistory: SearchHistoryEntry[] = [
+      {
+        id: 'sh1',
+        workspaceId: 'ws_1',
+        query: 'Mulspace 下载',
+        engineId: 'baidu',
+        searchCount: 3,
+        lastSearchedAt: now - 10_000,
+        firstSearchedAt: now - 100_000,
+      },
+      {
+        id: 'sh2',
+        workspaceId: 'ws_1',
+        query: 'TypeScript 配置',
+        engineId: 'google',
+        searchCount: 1,
+        lastSearchedAt: now - 20_000,
+        firstSearchedAt: now - 20_000,
+      },
+    ]
+
+    const emptyResults = buildLocalOmniboxSuggestions({
+      query: '',
+      history: sampleHistory,
+      searchHistory,
+      bookmarks: sampleBookmarks,
+      openTabs: sampleTabs,
+      activeTabId: 'tab_active',
+    })
+    expect(emptyResults[0]).toMatchObject({
+      kind: 'search-history',
+      title: 'Mulspace 下载',
+      searchHistoryEntryId: 'sh1',
+      badge: '搜索记录',
+    })
+    expect(emptyResults[1]).toMatchObject({
+      kind: 'search-history',
+      title: 'TypeScript 配置',
+      searchHistoryEntryId: 'sh2',
+    })
+
+    const fakeFetch = async () =>
+      new Response(JSON.stringify({ g: [{ q: 'Mulspace 下载' }, { q: 'Mulspace 插件' }] }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      })
+
+    const merged = await queryOmniboxSuggestions({
+      query: 'Mulspace',
+      history: sampleHistory,
+      searchHistory,
+      bookmarks: sampleBookmarks,
+      openTabs: sampleTabs,
+      activeTabId: 'tab_active',
+      searchEngineId: 'baidu',
+      includeRemote: true,
+      fetchFn: fakeFetch,
+    })
+
+    expect(merged.some((s) => s.kind === 'search-history' && s.query === 'Mulspace 下载')).toBe(true)
+    expect(merged.some((s) => s.kind === 'remote-search' && s.query === 'Mulspace 插件')).toBe(true)
+    // Duplicate remote suggestion matching local search history should be deduplicated
+    expect(merged.filter((s) => s.query === 'Mulspace 下载')).toHaveLength(1)
   })
 })

@@ -2543,6 +2543,17 @@ export class BrowserWindowManager
         }
         break
       }
+      case 'delete-search-history': {
+        await this.historyService?.deleteSearchEntry(action.workspaceId, action.entryId)
+        if (!win.chromeView.webContents.isDestroyed()) {
+          win.chromeView.webContents.send(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, {
+            type: 'search-history-deleted',
+            entryId: action.entryId,
+          } satisfies OmniboxPopupAction)
+          win.chromeView.webContents.focus()
+        }
+        break
+      }
       case 'open-history': {
         this.hideOmniboxPopup(windowId, false)
         if (!win.chromeView.webContents.isDestroyed()) {

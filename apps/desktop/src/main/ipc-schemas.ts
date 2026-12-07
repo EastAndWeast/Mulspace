@@ -10,6 +10,12 @@ import type {
   McpServerConfig,
   MultabPrefsPatch,
   MultabRolePackId,
+  MultabTodoCard,
+  MultabTodoColumn,
+  MultabWidgetColSpan,
+  MultabWidgetId,
+  MultabWidgetLayout,
+  MultabWidgetLayouts,
   OmniboxPopupAction,
   OmniboxPopupUpdateInput,
   RunBatchJobInput,
@@ -34,6 +40,8 @@ const VALID_WEBRTC_POLICIES = new Set(['default', 'disable_non_proxied_udp'])
 const VALID_TRANSLATE_MODES = new Set<TranslatePageMode>(['replace', 'bilingual'])
 const VALID_WALLPAPER_ROTATES = new Set(['off', 'newtab', 'hourly', 'daily'])
 const VALID_ROLE_PACK_IDS = new Set<MultabRolePackId>(['general', 'trade', 'hotel', 'qa', 'product'])
+const VALID_WIDGET_IDS = new Set<MultabWidgetId>(['groups', 'recent', 'notes'])
+const TODO_HEX_COLOR_RE = /^#[0-9a-fA-F]{3,8}$/
 const VALID_AGENT_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 const AGENT_IMAGE_DATA_URL_RE = /^data:(image\/(?:png|jpeg|webp|gif));base64,[A-Za-z0-9+/=]+$/
 const MAX_AGENT_ATTACHMENTS = 6
@@ -556,6 +564,84 @@ export function validateMultabPrefsPatch(raw: unknown): MultabPrefsPatch {
   if ('notes' in obj && obj.notes !== undefined) {
     out.notes = assertString(obj.notes, 'multab.notes', { allowEmpty: true, maxLen: 100_000 })
   }
+  if ('widgetLayouts' in obj && obj.widgetLayouts !== undefined) {
+    const rawLayouts = assertPlainObject(obj.widgetLayouts, 'multab.widgetLayouts')
+    const layouts: MultabWidgetLayouts = {}
+    for (const [key, rawEntry] of Object.entries(rawLayouts)) {
+      if (!VALID_WIDGET_IDS.has(key as MultabWidgetId)) {
+        throw new IpcValidationError(`multab.widgetLayouts 包含未知组件: ${key}`)
+      }
+      if (rawEntry === undefined) continue
+      const entryObj = assertPlainObject(rawEntry, `multab.widgetLayouts.${key}`)
+      const nextEntry: MultabWidgetLayout = {}
+      if ('colSpan' in entryObj && entryObj.colSpan !== undefined) {
+        if (entryObj.colSpan !== 1 && entryObj.colSpan !== 2 && entryObj.colSpan !== 3) {
+          throw new IpcValidationError(`multab.widgetLayouts.${key}.colSpan 必须是 1、2 或 3`)
+        }
+        nextEntry.colSpan = entryObj.colSpan as MultabWidgetColSpan
+      }
+      if ('heightPx' in entryObj && entryObj.heightPx !== undefined) {
+        nextEntry.heightPx = assertFiniteInt(
+          entryObj.heightPx,
+          `multab.widgetLayouts.${key}.heightPx`,
+          160,
+          720,
+        )
+      }
+      layouts[key as MultabWidgetId] = nextEntry
+    }
+    out.widgetLayouts = layouts
+  }
+  if ('todoColumns' in obj && obj.todoColumns !== undefined) {
+    if (!Array.isArray(obj.todoColumns) || obj.todoColumns.length > 24) {
+      throw new IpcValidationError('multab.todoColumns 必须是长度不超过 24 的数组')
+    }
+    const cols: MultabTodoColumn[] = []
+    for (let ci = 0; ci < obj.todoColumns.length; ci++) {
+      const colObj = assertPlainObject(obj.todoColumns[ci], `multab.todoColumns[${ci}]`)
+      if (!Array.isArray(colObj.items) || colObj.items.length > 300) {
+        throw new IpcValidationError(`multab.todoColumns[${ci}].items 必须是长度不超过 300 的数组`)
+      }
+      let color: string | undefined
+      if ('color' in colObj && colObj.color !== undefined) {
+        const rawColor = assertString(colObj.color, `multab.todoColumns[${ci}].color`, { maxLen: 16 })
+        if (!TODO_HEX_COLOR_RE.test(rawColor)) {
+          throw new IpcValidationError(`multab.todoColumns[${ci}].color 格式无效`)
+        }
+        color = rawColor
+      }
+      const items: MultabTodoCard[] = []
+      for (let ii = 0; ii < colObj.items.length; ii++) {
+        const itemObj = assertPlainObject(colObj.items[ii], `multab.todoColumns[${ci}].items[${ii}]`)
+        items.push({
+          id: assertSafeId(itemObj.id, `multab.todoColumns[${ci}].items[${ii}].id`),
+          text: assertString(itemObj.text, `multab.todoColumns[${ci}].items[${ii}].text`, { maxLen: 500 }),
+          done: assertBoolean(itemObj.done, `multab.todoColumns[${ci}].items[${ii}].done`),
+          createdAt: assertFiniteInt(
+            itemObj.createdAt,
+            `multab.todoColumns[${ci}].items[${ii}].createdAt`,
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+          updatedAt: assertFiniteInt(
+            itemObj.updatedAt,
+            `multab.todoColumns[${ci}].items[${ii}].updatedAt`,
+            0,
+            Number.MAX_SAFE_INTEGER,
+          ),
+        })
+      }
+      cols.push({
+        id: assertSafeId(colObj.id, `multab.todoColumns[${ci}].id`),
+        title: assertString(colObj.title, `multab.todoColumns[${ci}].title`, { maxLen: 60 }),
+        ...(color ? { color } : {}),
+        items,
+        createdAt: assertFiniteInt(colObj.createdAt, `multab.todoColumns[${ci}].createdAt`, 0, Number.MAX_SAFE_INTEGER),
+        updatedAt: assertFiniteInt(colObj.updatedAt, `multab.todoColumns[${ci}].updatedAt`, 0, Number.MAX_SAFE_INTEGER),
+      })
+    }
+    out.todoColumns = cols
+  }
   if ('roleOnboardingDismissed' in obj && obj.roleOnboardingDismissed !== undefined) {
     out.roleOnboardingDismissed = assertBoolean(
       obj.roleOnboardingDismissed,
@@ -669,6 +755,19 @@ export function validateOmniboxPopupAction(raw: unknown): OmniboxPopupAction {
   if (obj.type === 'history-deleted') {
     return {
       type: 'history-deleted',
+      entryId: assertSafeId(obj.entryId, 'omniboxAction.entryId'),
+    }
+  }
+  if (obj.type === 'delete-search-history') {
+    return {
+      type: 'delete-search-history',
+      entryId: assertSafeId(obj.entryId, 'omniboxAction.entryId'),
+      workspaceId: assertSafeId(obj.workspaceId, 'omniboxAction.workspaceId'),
+    }
+  }
+  if (obj.type === 'search-history-deleted') {
+    return {
+      type: 'search-history-deleted',
       entryId: assertSafeId(obj.entryId, 'omniboxAction.entryId'),
     }
   }

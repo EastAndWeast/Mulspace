@@ -1,4 +1,10 @@
-import type { HistoryEntry, WorkspaceId } from '@wb/contracts'
+import {
+  isValidSearchEngineId,
+  type HistoryEntry,
+  type SearchEngineId,
+  type SearchHistoryEntry,
+  type WorkspaceId,
+} from '@wb/contracts'
 import { randomUUID } from 'node:crypto'
 import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -7,6 +13,7 @@ interface PersistedWorkspaceHistory {
   schemaVersion: 1
   workspaceId: WorkspaceId
   entries: HistoryEntry[]
+  searchQueries?: SearchHistoryEntry[]
 }
 
 export interface RecordVisitInput {
@@ -18,6 +25,12 @@ export interface RecordVisitInput {
   inPage?: boolean
 }
 
+export interface RecordSearchInput {
+  query: string
+  engineId?: SearchEngineId
+  searchedAt?: number
+}
+
 export interface UpdateHistoryMetadataInput {
   title?: string
   faviconUrl?: string
@@ -25,9 +38,107 @@ export interface UpdateHistoryMetadataInput {
 
 export const MAX_HISTORY_URL_LENGTH = 2048
 export const MAX_HISTORY_TITLE_LENGTH = 512
+export const MAX_SEARCH_QUERY_LENGTH = 256
 const MAX_HISTORY_FAVICON_LENGTH = 2048
 const VISIT_DEDUP_WINDOW_MS = 2_000
 const FLUSH_DEBOUNCE_MS = 400
+const SENSITIVE_SEARCH_QUERY_RE = /\b(?:password|token|secret|key)\s*=/i
+
+/** Sanitizes a search query string and rejects empty or sensitive credential-like queries. */
+export function sanitizeSearchQuery(raw: string): string | null {
+  if (typeof raw !== 'string') return null
+  const cleaned = raw
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (!cleaned) return null
+  if (SENSITIVE_SEARCH_QUERY_RE.test(cleaned)) return null
+  return cleaned.length > MAX_SEARCH_QUERY_LENGTH
+    ? cleaned.slice(0, MAX_SEARCH_QUERY_LENGTH)
+    : cleaned
+}
+
+/** Extracts a sanitized search query and engine ID when a URL matches a supported search engine result page. */
+export function extractSearchQueryFromUrl(
+  rawUrl: string,
+): { query: string; engineId: SearchEngineId } | null {
+  if (typeof rawUrl !== 'string') return null
+  const trimmed = rawUrl.trim()
+  if (!trimmed) return null
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null
+  }
+  const host = parsed.hostname.toLowerCase()
+  const pathname = parsed.pathname.toLowerCase()
+
+  let engineId: SearchEngineId | null = null
+  let rawQuery: string | null = null
+
+  if ((host === 'www.baidu.com' || host === 'baidu.com') && pathname === '/s') {
+    engineId = 'baidu'
+    rawQuery = parsed.searchParams.get('wd') ?? parsed.searchParams.get('word')
+  } else if ((host === 'www.bing.com' || host === 'cn.bing.com' || host === 'bing.com') && pathname === '/search') {
+    engineId = 'bing'
+    rawQuery = parsed.searchParams.get('q')
+  } else if (
+    (host === 'www.google.com' ||
+      host === 'google.com' ||
+      host === 'www.google.com.hk' ||
+      host === 'google.com.hk') &&
+    pathname === '/search'
+  ) {
+    engineId = 'google'
+    rawQuery = parsed.searchParams.get('q')
+  } else if (
+    (host === 'www.sogou.com' || host === 'sogou.com') &&
+    (pathname === '/web' || pathname === '/sogou')
+  ) {
+    engineId = 'sogou'
+    rawQuery = parsed.searchParams.get('query')
+  } else if ((host === 'www.so.com' || host === 'so.com') && pathname === '/s') {
+    engineId = 'so360'
+    rawQuery = parsed.searchParams.get('q')
+  } else if ((host === 'duckduckgo.com' || host === 'www.duckduckgo.com') && pathname === '/') {
+    engineId = 'duckduckgo'
+    rawQuery = parsed.searchParams.get('q')
+  } else if ((host === 'github.com' || host === 'www.github.com') && pathname === '/search') {
+    engineId = 'github'
+    rawQuery = parsed.searchParams.get('q')
+  }
+
+  if (!engineId || !rawQuery) return null
+  const query = sanitizeSearchQuery(rawQuery)
+  if (!query) return null
+  return { query, engineId }
+}
+
+/** Extracts a search query either from a supported search engine URL or from a plain omnibox search term. */
+export function extractSearchQueryFromInput(
+  rawInput: string,
+  defaultEngineId: SearchEngineId,
+): { query: string; engineId: SearchEngineId } | null {
+  if (typeof rawInput !== 'string') return null
+  const trimmed = rawInput.trim()
+  if (!trimmed) return null
+
+  const fromUrl = extractSearchQueryFromUrl(trimmed)
+  if (fromUrl) return fromUrl
+
+  if (/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(trimmed)) return null
+  if (/^localhost(:\d+)?([/?#].*)?$/i.test(trimmed)) return null
+  if (/^(\d{1,3}\.){3}\d{1,3}(:\d+)?([/?#].*)?$/.test(trimmed)) return null
+  if (!trimmed.includes(' ') && trimmed.includes('.')) return null
+
+  const query = sanitizeSearchQuery(trimmed)
+  if (!query) return null
+  return { query, engineId: defaultEngineId }
+}
 
 /** Returns true when a URL belongs in browsing history. */
 export function isRecordableHistoryUrl(rawUrl: string): boolean {
@@ -95,6 +206,7 @@ function isUrlLikeTitle(title: string, url: string): boolean {
  */
 export class HistoryService {
   private readonly cache = new Map<WorkspaceId, HistoryEntry[]>()
+  private readonly searchCache = new Map<WorkspaceId, SearchHistoryEntry[]>()
   private readonly pendingLoads = new Map<WorkspaceId, Promise<HistoryEntry[]>>()
   private readonly dirty = new Set<WorkspaceId>()
   private readonly flushTimers = new Map<WorkspaceId, ReturnType<typeof setTimeout>>()
@@ -104,6 +216,7 @@ export class HistoryService {
   constructor(
     private readonly historyDir: string,
     private readonly maxEntriesPerWorkspace = 1500,
+    private readonly maxSearchEntriesPerWorkspace = 200,
   ) {}
 
   private getTabKey(workspaceId: WorkspaceId, tabId: string): string {
@@ -180,6 +293,55 @@ export class HistoryService {
         sanitized.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt)
         const capped = sanitized.slice(0, this.maxEntriesPerWorkspace)
         this.cache.set(workspaceId, capped)
+
+        const rawSearchQueries = Array.isArray(parsed.searchQueries) ? parsed.searchQueries : []
+        const sanitizedSearch: SearchHistoryEntry[] = []
+        const seenQueries = new Set<string>()
+        for (const item of rawSearchQueries) {
+          if (!item || typeof item.query !== 'string') {
+            needsRewrite = true
+            continue
+          }
+          const cleanQuery = sanitizeSearchQuery(item.query)
+          if (!cleanQuery) {
+            needsRewrite = true
+            continue
+          }
+          const key = cleanQuery.toLowerCase()
+          if (seenQueries.has(key)) {
+            needsRewrite = true
+            continue
+          }
+          seenQueries.add(key)
+          if (cleanQuery !== item.query) {
+            needsRewrite = true
+          }
+          const nowTs = Date.now()
+          sanitizedSearch.push({
+            id: typeof item.id === 'string' && item.id ? item.id : randomUUID(),
+            workspaceId,
+            query: cleanQuery,
+            ...(isValidSearchEngineId(item.engineId) ? { engineId: item.engineId } : {}),
+            searchCount:
+              typeof item.searchCount === 'number' && item.searchCount > 0
+                ? item.searchCount
+                : 1,
+            lastSearchedAt:
+              typeof item.lastSearchedAt === 'number' && Number.isFinite(item.lastSearchedAt)
+                ? item.lastSearchedAt
+                : nowTs,
+            firstSearchedAt:
+              typeof item.firstSearchedAt === 'number' && Number.isFinite(item.firstSearchedAt)
+                ? item.firstSearchedAt
+                : nowTs,
+          })
+        }
+        if (sanitizedSearch.length > this.maxSearchEntriesPerWorkspace) {
+          needsRewrite = true
+        }
+        sanitizedSearch.sort((a, b) => b.lastSearchedAt - a.lastSearchedAt)
+        this.searchCache.set(workspaceId, sanitizedSearch.slice(0, this.maxSearchEntriesPerWorkspace))
+
         if (needsRewrite) {
           this.dirty.add(workspaceId)
           void this.flushWorkspace(workspaceId)
@@ -193,6 +355,7 @@ export class HistoryService {
       } catch {
         const empty: HistoryEntry[] = []
         this.cache.set(workspaceId, empty)
+        this.searchCache.set(workspaceId, [])
         return empty
       } finally {
         this.pendingLoads.delete(workspaceId)
@@ -218,10 +381,12 @@ export class HistoryService {
     if (!this.dirty.has(workspaceId)) return
     this.dirty.delete(workspaceId)
     const entries = this.cache.get(workspaceId) ?? []
+    const searchQueries = this.searchCache.get(workspaceId) ?? []
     const payload: PersistedWorkspaceHistory = {
       schemaVersion: 1,
       workspaceId,
       entries: [...entries],
+      ...(searchQueries.length > 0 ? { searchQueries: [...searchQueries] } : {}),
     }
 
     const prevChain = this.writeChains.get(workspaceId) ?? Promise.resolve()
@@ -393,6 +558,7 @@ export class HistoryService {
     }
     this.dirty.delete(workspaceId)
     this.cache.set(workspaceId, [])
+    this.searchCache.set(workspaceId, [])
     const prefix = `${workspaceId}|`
     for (const k of this.lastEntryIdByTab.keys()) {
       if (k.startsWith(prefix)) {
@@ -408,6 +574,104 @@ export class HistoryService {
       .catch(() => undefined)
     this.writeChains.set(workspaceId, nextChain)
     await nextChain
+  }
+
+  /** Records a local search query for the specified workspace. */
+  async recordSearch(
+    workspaceId: WorkspaceId,
+    input: RecordSearchInput,
+  ): Promise<SearchHistoryEntry | null> {
+    const cleanQuery = sanitizeSearchQuery(input.query)
+    if (!cleanQuery) return null
+
+    await this.loadWorkspace(workspaceId)
+    const searchEntries = this.searchCache.get(workspaceId) ?? []
+    this.searchCache.set(workspaceId, searchEntries)
+
+    const now =
+      typeof input.searchedAt === 'number' && Number.isFinite(input.searchedAt)
+        ? input.searchedAt
+        : Date.now()
+    const key = cleanQuery.toLowerCase()
+    const existing = searchEntries.find((entry) => entry.query.toLowerCase() === key)
+
+    if (existing) {
+      existing.query = cleanQuery
+      if (isValidSearchEngineId(input.engineId)) {
+        existing.engineId = input.engineId
+      }
+      if (now - existing.lastSearchedAt >= VISIT_DEDUP_WINDOW_MS) {
+        existing.searchCount += 1
+      }
+      if (now > existing.lastSearchedAt) {
+        existing.lastSearchedAt = now
+      }
+      searchEntries.sort((a, b) => b.lastSearchedAt - a.lastSearchedAt)
+      this.scheduleFlush(workspaceId)
+      return { ...existing }
+    }
+
+    const created: SearchHistoryEntry = {
+      id: randomUUID(),
+      workspaceId,
+      query: cleanQuery,
+      ...(isValidSearchEngineId(input.engineId) ? { engineId: input.engineId } : {}),
+      searchCount: 1,
+      lastSearchedAt: now,
+      firstSearchedAt: now,
+    }
+    searchEntries.unshift(created)
+    if (searchEntries.length > this.maxSearchEntriesPerWorkspace) {
+      searchEntries.sort((a, b) => b.lastSearchedAt - a.lastSearchedAt)
+      searchEntries.length = this.maxSearchEntriesPerWorkspace
+    }
+    this.scheduleFlush(workspaceId)
+    return { ...created }
+  }
+
+  /** Lists workspace local search history ordered by most recent search, optionally filtered by query tokens. */
+  async listSearchHistory(
+    workspaceId: WorkspaceId,
+    query = '',
+    limit = 100,
+  ): Promise<SearchHistoryEntry[]> {
+    await this.loadWorkspace(workspaceId)
+    const entries = this.searchCache.get(workspaceId) ?? []
+    const ordered = [...entries].sort((a, b) => b.lastSearchedAt - a.lastSearchedAt)
+    const tokens = query
+      .trim()
+      .toLowerCase()
+      .split(/\s+/)
+      .filter(Boolean)
+
+    const filtered =
+      tokens.length === 0
+        ? ordered
+        : ordered.filter((entry) => {
+            const lower = entry.query.toLowerCase()
+            return tokens.every((tok) => lower.includes(tok))
+          })
+
+    return filtered.slice(0, Math.max(1, limit)).map((entry) => ({ ...entry }))
+  }
+
+  /** Deletes a single local search history entry from the workspace. */
+  async deleteSearchEntry(workspaceId: WorkspaceId, entryId: string): Promise<void> {
+    await this.loadWorkspace(workspaceId)
+    const entries = this.searchCache.get(workspaceId) ?? []
+    const idx = entries.findIndex((entry) => entry.id === entryId)
+    if (idx < 0) return
+    entries.splice(idx, 1)
+    this.scheduleFlush(workspaceId)
+  }
+
+  /** Clears only saved search history for the workspace without deleting browsing URL history. */
+  async clearSearchHistory(workspaceId: WorkspaceId): Promise<void> {
+    await this.loadWorkspace(workspaceId)
+    const entries = this.searchCache.get(workspaceId) ?? []
+    if (entries.length === 0) return
+    this.searchCache.set(workspaceId, [])
+    this.scheduleFlush(workspaceId)
   }
 
   /** Immediately flushes all dirty workspace history files to disk. */

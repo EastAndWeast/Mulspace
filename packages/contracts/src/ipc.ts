@@ -19,6 +19,7 @@ import type {
   OmniboxPopupState,
   OmniboxPopupUpdateInput,
   OmniboxSuggestion,
+  SearchHistoryEntry,
 } from './history.js'
 import type {
   PasswordEntrySummary,
@@ -141,6 +142,9 @@ export const IPC_CHANNELS = {
   HISTORY_LIST: 'wb:history:list',
   HISTORY_DELETE: 'wb:history:delete',
   HISTORY_CLEAR: 'wb:history:clear',
+  SEARCH_HISTORY_LIST: 'wb:search-history:list',
+  SEARCH_HISTORY_DELETE: 'wb:search-history:delete',
+  SEARCH_HISTORY_CLEAR: 'wb:search-history:clear',
   OMNIBOX_SUGGEST: 'wb:omnibox:suggest',
   OMNIBOX_POPUP_UPDATE: 'wb:omnibox:popup-update',
   OMNIBOX_POPUP_GET_STATE: 'wb:omnibox:popup-get-state',
@@ -438,6 +442,9 @@ export interface BrowserApi {
   listHistory(workspaceId: WorkspaceId, query?: string, limit?: number): Promise<HistoryEntry[]>
   deleteHistoryEntry(workspaceId: WorkspaceId, entryId: string): Promise<void>
   clearHistory(workspaceId: WorkspaceId): Promise<void>
+  listSearchHistory(workspaceId: WorkspaceId, query?: string, limit?: number): Promise<SearchHistoryEntry[]>
+  deleteSearchHistoryEntry(workspaceId: WorkspaceId, entryId: string): Promise<void>
+  clearSearchHistory(workspaceId: WorkspaceId): Promise<void>
   onOpenHistoryDialog(listener: () => void): () => void
   queryOmniboxSuggestions(input: {
     workspaceId: WorkspaceId

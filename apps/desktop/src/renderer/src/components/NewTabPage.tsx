@@ -11,8 +11,13 @@ import {
   type MultabRolePackInfo,
   type MultabSearchEngineId,
   type MultabState,
+  type MultabTodoCard,
+  type MultabTodoColumn,
   type MultabViewMode,
   type MultabWallpaperGallery,
+  type MultabWidgetColSpan,
+  type MultabWidgetId,
+  type MultabWidgetLayout,
   type OmniboxSuggestion,
   type SaveMultabCategoryInput,
   type Workspace,
@@ -26,6 +31,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Columns3,
   Copy,
   ExternalLink,
   FolderPlus,
@@ -34,6 +40,7 @@ import {
   Layers,
   LayoutGrid,
   List,
+  ListTodo,
   Maximize2,
   Minimize2,
   NotebookPen,
@@ -48,13 +55,18 @@ import {
   X,
 } from 'lucide-react'
 import { MultabCategoryIcon, multabCategoryPickerIcons } from './MultabCategoryIcon.js'
+import { MultabTodoBoard } from './MultabTodoBoard.js'
 import { useWorkspaceIconUrl } from '../hooks/useWorkspaceIconUrl.js'
 import {
-  addTodoToNotes,
-  clearCompletedTodosInNotes,
-  parseNotesToTodos,
-  removeTodoFromNotes,
-  toggleTodoInNotes,
+  addCardToTodoColumn,
+  clampWidgetHeight,
+  clearAllCompletedTodoCards,
+  clearCompletedInTodoColumn,
+  cycleWidgetColSpan,
+  deleteTodoCard,
+  resolveTodoColumns,
+  TODO_COLUMN_COLORS,
+  toggleTodoCard,
 } from '../utils/multab-todos.js'
 import {
   getWallpaperRotationPool,
@@ -465,7 +477,17 @@ export const NewTabPage = memo(function NewTabPage({
   const [webSuggestions, setWebSuggestions] = useState<OmniboxSuggestion[]>([])
   const suggestSeqRef = useRef(0)
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>(HOME_CATEGORY_ID)
+  const [todoBoardOpen, setTodoBoardOpen] = useState(false)
   const [focusMode, setFocusMode] = useState(false)
+
+  // Resizable home widgets
+  const [resizingWidget, setResizingWidget] = useState<{
+    id: MultabWidgetId
+    colSpan: MultabWidgetColSpan
+    heightPx: number
+  } | null>(null)
+  const widgetsGridRef = useRef<HTMLDivElement | null>(null)
+  const resizeCleanupRef = useRef<(() => void) | null>(null)
 
   // Anchored New Group Popover
   const [newGroupPopOpen, setNewGroupPopOpen] = useState(false)
@@ -482,6 +504,7 @@ export const NewTabPage = memo(function NewTabPage({
 
   // Notes & Todo synced with debounce
   const [notesMode, setNotesMode] = useState<'todo' | 'text'>('todo')
+  const [homeTodoColId, setHomeTodoColId] = useState<string>('all')
   const [todoInput, setTodoInput] = useState('')
   const [notesDraft, setNotesDraft] = useState(multabState.notes ?? '')
   const notesDirtyRef = useRef(false)
@@ -557,6 +580,7 @@ export const NewTabPage = memo(function NewTabPage({
 
   useEffect(() => () => {
     dragCleanupRef.current?.()
+    resizeCleanupRef.current?.()
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current)
     if (notesTimerRef.current) window.clearTimeout(notesTimerRef.current)
   }, [])
@@ -659,11 +683,129 @@ export const NewTabPage = memo(function NewTabPage({
   const recentItems = useMemo(() => {
     return [...multabState.items]
       .sort((a, b) => Math.max(b.updatedAt, b.createdAt) - Math.max(a.updatedAt, a.createdAt))
-      .slice(0, 3)
+      .slice(0, 12)
   }, [multabState.items])
 
-  const todoItems = useMemo(() => parseNotesToTodos(notesDraft), [notesDraft])
-  const doneTodoCount = useMemo(() => todoItems.filter((item) => item.done).length, [todoItems])
+  const effectiveTodoColumns = useMemo(
+    () => resolveTodoColumns(multabState.todoColumns, multabState.notes),
+    [multabState.todoColumns, multabState.notes],
+  )
+
+  const commitTodoColumns = (nextColumns: MultabTodoColumn[]): void => {
+    onUpdatePrefs({ todoColumns: nextColumns })
+  }
+
+  const activeHomeTodoColId =
+    homeTodoColId === 'all' || effectiveTodoColumns.some((col) => col.id === homeTodoColId)
+      ? homeTodoColId
+      : 'all'
+
+  const homeTodoEntries = useMemo(() => {
+    const entries: Array<{
+      colId: string
+      colTitle: string
+      colColor?: string
+      card: MultabTodoCard
+    }> = []
+    for (const col of effectiveTodoColumns) {
+      if (activeHomeTodoColId !== 'all' && col.id !== activeHomeTodoColId) continue
+      for (const card of col.items) {
+        entries.push({
+          colId: col.id,
+          colTitle: col.title,
+          colColor: col.color,
+          card,
+        })
+      }
+    }
+    return entries
+  }, [effectiveTodoColumns, activeHomeTodoColId])
+
+  const doneTodoCount = useMemo(
+    () => homeTodoEntries.filter((entry) => entry.card.done).length,
+    [homeTodoEntries],
+  )
+
+  const pendingTodoCount = useMemo(() => {
+    let pending = 0
+    for (const col of effectiveTodoColumns) {
+      for (const card of col.items) {
+        if (!card.done) pending++
+      }
+    }
+    return pending
+  }, [effectiveTodoColumns])
+
+  const getWidgetLayout = (id: MultabWidgetId): { colSpan: MultabWidgetColSpan; heightPx?: number } => {
+    if (resizingWidget?.id === id) {
+      return { colSpan: resizingWidget.colSpan, heightPx: resizingWidget.heightPx }
+    }
+    const saved = multabState.widgetLayouts?.[id]
+    return {
+      colSpan: saved?.colSpan ?? 1,
+      heightPx: saved?.heightPx,
+    }
+  }
+
+  const updateWidgetLayout = (id: MultabWidgetId, nextLayout: MultabWidgetLayout | null): void => {
+    const nextLayouts = { ...(multabState.widgetLayouts ?? {}) }
+    if (nextLayout === null) {
+      delete nextLayouts[id]
+    } else {
+      nextLayouts[id] = nextLayout
+    }
+    onUpdatePrefs({ widgetLayouts: nextLayouts })
+  }
+
+  const startWidgetResize = (e: React.PointerEvent<HTMLButtonElement>, id: MultabWidgetId): void => {
+    e.preventDefault()
+    e.stopPropagation()
+    resizeCleanupRef.current?.()
+
+    const cardEl = e.currentTarget.closest('.wb-multab__widget') as HTMLElement | null
+    const gridEl = widgetsGridRef.current
+    if (!cardEl || !gridEl) return
+
+    const cardRect = cardEl.getBoundingClientRect()
+    const gridRect = gridEl.getBoundingClientRect()
+    const startX = e.clientX
+    const startY = e.clientY
+    const startWidth = cardRect.width
+    const startHeight = cardRect.height
+    const singleColWidth = Math.max(180, gridRect.width / 3)
+
+    let latestSpan: MultabWidgetColSpan = getWidgetLayout(id).colSpan
+    let latestHeight = clampWidgetHeight(startHeight)
+    setResizingWidget({ id, colSpan: latestSpan, heightPx: latestHeight })
+
+    const onMove = (ev: PointerEvent): void => {
+      const nextHeight = clampWidgetHeight(startHeight + (ev.clientY - startY))
+      const targetWidth = Math.max(120, startWidth + (ev.clientX - startX))
+      const ratio = targetWidth / singleColWidth
+      const nextSpan: MultabWidgetColSpan = ratio >= 2.35 ? 3 : ratio >= 1.4 ? 2 : 1
+      latestSpan = nextSpan
+      latestHeight = nextHeight
+      setResizingWidget({ id, colSpan: nextSpan, heightPx: nextHeight })
+    }
+
+    const cleanup = (): void => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      resizeCleanupRef.current = null
+    }
+
+    const onUp = (): void => {
+      cleanup()
+      setResizingWidget(null)
+      updateWidgetLayout(id, { colSpan: latestSpan, heightPx: latestHeight })
+    }
+
+    resizeCleanupRef.current = cleanup
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }
 
   const visibleItems = useMemo(() => {
     const targetCatId = activeCategory?.id ?? selectedCategoryId
@@ -706,12 +848,29 @@ export const NewTabPage = memo(function NewTabPage({
 
   useEffect(() => {
     const trimmed = query.trim()
-    if (searchMode !== 'web' || !searchFocused || !trimmed) {
+    if (searchMode !== 'web' || !searchFocused) {
       suggestSeqRef.current += 1
       setWebSuggestions([])
       return
     }
     const seq = ++suggestSeqRef.current
+    if (!trimmed) {
+      void window.browserApi
+        .queryOmniboxSuggestions({
+          workspaceId: workspace.id,
+          query: '',
+          includeRemote: false,
+        })
+        .then((localList) => {
+          if (suggestSeqRef.current === seq) {
+            setWebSuggestions(
+              localList.filter((item) => item.kind === 'search-history').slice(0, 8),
+            )
+          }
+        })
+        .catch(() => undefined)
+      return
+    }
     void window.browserApi
       .queryOmniboxSuggestions({
         workspaceId: workspace.id,
@@ -1004,7 +1163,9 @@ export const NewTabPage = memo(function NewTabPage({
   const activeSuggestionCount =
     searchMode === 'web' ? webSuggestions.length : matchedBookmarks.length
   const dropdownVisible =
-    searchFocused && query.trim().length > 0 && activeSuggestionCount > 0
+    searchFocused &&
+    activeSuggestionCount > 0 &&
+    (searchMode === 'web' || query.trim().length > 0)
 
   const handleSearchKeyDown = (event: React.KeyboardEvent<HTMLInputElement>): void => {
     if (event.key === 'Tab' && !event.shiftKey && searchMode === 'web' && !dropdownVisible) {
@@ -1074,7 +1235,7 @@ export const NewTabPage = memo(function NewTabPage({
       >
         <div className="wb-multab-rail__list" role="tablist" aria-orientation="vertical" aria-label="网站子分类">
           {orderedCategories.map((cat) => {
-            const active = (activeCategory?.id ?? selectedCategoryId) === cat.id
+            const active = !todoBoardOpen && (activeCategory?.id ?? selectedCategoryId) === cat.id
             const isDropTarget = dropTargetCatId === cat.id
             const isCatDragging = draggingCatId === cat.id
             return (
@@ -1099,6 +1260,7 @@ export const NewTabPage = memo(function NewTabPage({
                 }}
                 onClick={() => {
                   if (!suppressCatClickRef.current) {
+                    setTodoBoardOpen(false)
                     setSelectedCategoryId(cat.id)
                     setNewGroupPopOpen(false)
                   }
@@ -1129,6 +1291,25 @@ export const NewTabPage = memo(function NewTabPage({
         </div>
 
         <div className="wb-multab-rail__bottom">
+          <button
+            type="button"
+            data-multab-rail-todos="true"
+            className={`wb-multab-rail__btn ${todoBoardOpen ? 'wb-multab-rail__btn--active' : ''}`}
+            onClick={() => {
+              setTodoBoardOpen(true)
+              setNewGroupPopOpen(false)
+              setLibraryOpen(false)
+            }}
+            title="多栏待办看板"
+          >
+            <ListTodo size={17} strokeWidth={1.75} />
+            <span>待办</span>
+            {pendingTodoCount > 0 ? (
+              <em className="wb-multab-rail__badge">
+                {pendingTodoCount > 99 ? '99+' : pendingTodoCount}
+              </em>
+            ) : null}
+          </button>
           <button
             type="button"
             className="wb-multab-rail__btn"
@@ -1175,7 +1356,7 @@ export const NewTabPage = memo(function NewTabPage({
             </div>
 
             <div className="wb-multab__top-capsule">
-              {isHomeCategory && !focusMode ? (
+              {isHomeCategory && !focusMode && !todoBoardOpen ? (
                 <button
                   type="button"
                   data-multab-toggle-widgets="true"
@@ -1188,32 +1369,36 @@ export const NewTabPage = memo(function NewTabPage({
                 </button>
               ) : null}
 
-              <div className="wb-multab__view-switch" role="group" aria-label="视图模式">
-                <button
-                  type="button"
-                  className={`wb-multab__view-btn ${viewMode === 'icons' ? 'wb-multab__view-btn--active' : ''}`}
-                  aria-pressed={viewMode === 'icons'}
-                  data-multab-view="icons"
-                  title="图标网格视图"
-                  onClick={() => onChangeViewMode('icons')}
-                >
-                  <LayoutGrid size={13} />
-                  <span>图标</span>
-                </button>
-                <button
-                  type="button"
-                  className={`wb-multab__view-btn ${viewMode === 'cards' ? 'wb-multab__view-btn--active' : ''}`}
-                  aria-pressed={viewMode === 'cards'}
-                  data-multab-view="cards"
-                  title="详细卡片视图"
-                  onClick={() => onChangeViewMode('cards')}
-                >
-                  <List size={13} />
-                  <span>卡片</span>
-                </button>
-              </div>
+              {!todoBoardOpen ? (
+                <>
+                  <div className="wb-multab__view-switch" role="group" aria-label="视图模式">
+                    <button
+                      type="button"
+                      className={`wb-multab__view-btn ${viewMode === 'icons' ? 'wb-multab__view-btn--active' : ''}`}
+                      aria-pressed={viewMode === 'icons'}
+                      data-multab-view="icons"
+                      title="图标网格视图"
+                      onClick={() => onChangeViewMode('icons')}
+                    >
+                      <LayoutGrid size={13} />
+                      <span>图标</span>
+                    </button>
+                    <button
+                      type="button"
+                      className={`wb-multab__view-btn ${viewMode === 'cards' ? 'wb-multab__view-btn--active' : ''}`}
+                      aria-pressed={viewMode === 'cards'}
+                      data-multab-view="cards"
+                      title="详细卡片视图"
+                      onClick={() => onChangeViewMode('cards')}
+                    >
+                      <List size={13} />
+                      <span>卡片</span>
+                    </button>
+                  </div>
 
-              <span className="wb-multab__capsule-sep" aria-hidden="true" />
+                  <span className="wb-multab__capsule-sep" aria-hidden="true" />
+                </>
+              ) : null}
 
               <button
                 type="button"
@@ -1247,8 +1432,19 @@ export const NewTabPage = memo(function NewTabPage({
             </div>
           </header>
 
-          {/* Hero Clock & Date */}
-          <div className={`wb-multab__hero ${focusMode ? 'wb-multab__hero--focus' : ''}`}>
+          {todoBoardOpen && !focusMode ? (
+            <MultabTodoBoard
+              columns={effectiveTodoColumns}
+              onChangeColumns={commitTodoColumns}
+              onBackHome={() => {
+                setTodoBoardOpen(false)
+                setSelectedCategoryId(HOME_CATEGORY_ID)
+              }}
+            />
+          ) : (
+            <>
+              {/* Hero Clock & Date */}
+              <div className={`wb-multab__hero ${focusMode ? 'wb-multab__hero--focus' : ''}`}>
             <ClockDisplay onToggleFocus={() => setFocusMode((prev) => !prev)} />
 
             {/* Translucent Search Pill */}
@@ -1376,10 +1572,32 @@ export const NewTabPage = memo(function NewTabPage({
                   role="listbox"
                   aria-label={searchMode === 'web' ? '搜索推荐' : '匹配的 Multab 书签'}
                 >
-                  <div className="wb-multab__search-pop-label">
-                    {searchMode === 'web'
-                      ? `${currentEngine.shortLabel} 搜索推荐与直达（↑↓ 选择，Enter 前往）`
-                      : '匹配的书签（↑↓ 选择，Enter 直达）'}
+                  <div className="wb-multab__search-pop-head">
+                    <div className="wb-multab__search-pop-label">
+                      {searchMode === 'web'
+                        ? query.trim()
+                          ? `${currentEngine.shortLabel} 搜索推荐与直达（↑↓ 选择，Enter 前往）`
+                          : '最近搜索记录（↑↓ 选择，Enter 搜索）'
+                        : '匹配的书签（↑↓ 选择，Enter 直达）'}
+                    </div>
+                    {searchMode === 'web' &&
+                    !query.trim() &&
+                    webSuggestions.some((s) => s.kind === 'search-history') ? (
+                      <button
+                        type="button"
+                        className="wb-multab__search-pop-clear"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          void window.browserApi.clearSearchHistory(workspace.id).then(() => {
+                            setWebSuggestions((prev) =>
+                              prev.filter((item) => item.kind !== 'search-history'),
+                            )
+                          })
+                        }}
+                      >
+                        清空
+                      </button>
+                    ) : null}
                   </div>
                   {searchMode === 'web'
                     ? webSuggestions.map((s, idx) => {
@@ -1388,19 +1606,20 @@ export const NewTabPage = memo(function NewTabPage({
                           s.badge ||
                           (s.kind === 'remote-search'
                             ? '热搜推荐'
-                            : s.kind === 'search'
-                              ? '搜索'
-                              : s.kind === 'bookmark'
-                                ? '书签'
-                                : s.kind === 'history'
-                                  ? '历史'
-                                  : s.kind === 'open-tab'
-                                    ? '已打开'
-                                    : '前往网址')
+                            : s.kind === 'search-history'
+                              ? '搜索记录'
+                              : s.kind === 'search'
+                                ? '搜索'
+                                : s.kind === 'bookmark'
+                                  ? '书签'
+                                  : s.kind === 'history'
+                                    ? '历史'
+                                    : s.kind === 'open-tab'
+                                      ? '已打开'
+                                      : '前往网址')
                         return (
-                          <button
+                          <div
                             key={s.id}
-                            type="button"
                             role="option"
                             aria-selected={selected}
                             className={`wb-multab__search-item ${
@@ -1417,7 +1636,7 @@ export const NewTabPage = memo(function NewTabPage({
                                 <Globe size={13} />
                               ) : s.kind === 'bookmark' ? (
                                 <Bookmark size={13} />
-                              ) : s.kind === 'history' ? (
+                              ) : s.kind === 'history' || s.kind === 'search-history' ? (
                                 <Clock size={13} />
                               ) : (
                                 <Search size={13} />
@@ -1430,7 +1649,34 @@ export const NewTabPage = memo(function NewTabPage({
                               <span className="wb-multab__search-item-host" />
                             )}
                             <span className="wb-multab__search-item-cat">{badgeText}</span>
-                          </button>
+                            {s.kind === 'search-history' && s.searchHistoryEntryId ? (
+                              <button
+                                type="button"
+                                className="wb-multab__search-item-remove"
+                                title="删除此条搜索记录"
+                                aria-label="删除此条搜索记录"
+                                onMouseDown={(e) => {
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation()
+                                  const entryId = s.searchHistoryEntryId!
+                                  void window.browserApi
+                                    .deleteSearchHistoryEntry(workspace.id, entryId)
+                                    .then(() => {
+                                      setWebSuggestions((prev) =>
+                                        prev.filter(
+                                          (item) => item.searchHistoryEntryId !== entryId,
+                                        ),
+                                      )
+                                    })
+                                }}
+                              >
+                                <X size={12} />
+                              </button>
+                            ) : null}
+                          </div>
                         )
                       })
                     : matchedBookmarks.map((item, idx) => {
@@ -1582,220 +1828,384 @@ export const NewTabPage = memo(function NewTabPage({
                 )}
               </div>
 
-              {/* Home Bento Widgets Row */}
+              {/* Home Bento Widgets Row (User-Resizable) */}
               {isHomeCategory && !widgetsHidden ? (
-                <div className="wb-multab__widgets" data-multab-widgets="true">
-                  {/* Widget 1: Client / Group Quick Switch */}
-                  <section className="wb-multab__widget">
-                    <div className="wb-multab__widget-head">
-                      <span className="wb-multab__widget-title">
-                        <BriefcaseBusiness size={14} /> 常用分组
-                      </span>
-                      <button
-                        type="button"
-                        className="wb-multab__widget-btn"
-                        title="新建分组"
-                        onClick={() => {
-                          setNewGroupName('')
-                          setNewGroupPopOpen(true)
-                        }}
-                      >
-                        <Plus size={13} />
-                      </button>
-                    </div>
-                    <div className="wb-multab__widget-groups">
-                      {orderedCategories
-                        .filter((c) => c.id !== HOME_CATEGORY_ID)
-                        .slice(0, 4)
-                        .map((cat) => (
-                          <button
-                            key={cat.id}
-                            type="button"
-                            className="wb-multab__mini-group"
-                            data-multab-widget-group={cat.id}
-                            onClick={() => setSelectedCategoryId(cat.id)}
-                          >
-                            <div className="wb-multab__mini-group-top">
-                              <MultabCategoryIcon name={cat.icon} size={15} />
-                              <ChevronRight size={13} />
-                            </div>
-                            <div>
-                              <div className="wb-multab__mini-group-name">{cat.name}</div>
-                              <div className="wb-multab__mini-group-count">
-                                {categoryCounts.get(cat.id) ?? 0} 个书签
-                              </div>
-                            </div>
-                          </button>
-                        ))}
-                    </div>
-                  </section>
-
-                  {/* Widget 2: Recent Bookmarks */}
-                  <section className="wb-multab__widget">
-                    <div className="wb-multab__widget-head">
-                      <span className="wb-multab__widget-title">
-                        <Clock size={14} /> 最近收藏
-                      </span>
-                      <button
-                        type="button"
-                        className="wb-multab__widget-btn"
-                        title="打开书签库"
-                        onClick={() => setLibraryOpen(true)}
-                      >
-                        <ArrowUpRight size={13} />
-                      </button>
-                    </div>
-                    <div className="wb-multab__recent-list">
-                      {recentItems.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          className="wb-multab__recent-row"
-                          onClick={() => onNavigate(item.url)}
+                <div className="wb-multab__widgets" data-multab-widgets="true" ref={widgetsGridRef}>
+                  {(() => {
+                    const groupsLayout = getWidgetLayout('groups')
+                    const recentLayout = getWidgetLayout('recent')
+                    const notesLayout = getWidgetLayout('notes')
+                    const targetAddColId =
+                      activeHomeTodoColId !== 'all'
+                        ? activeHomeTodoColId
+                        : (effectiveTodoColumns[0]?.id ?? 'col_todo')
+                    return (
+                      <>
+                        {/* Widget 1: Client / Group Quick Switch */}
+                        <section
+                          data-multab-widget-id="groups"
+                          data-col-span={groupsLayout.colSpan}
+                          className={`wb-multab__widget wb-multab__widget--span-${groupsLayout.colSpan} ${
+                            resizingWidget?.id === 'groups' ? 'wb-multab__widget--resizing' : ''
+                          }`}
+                          style={groupsLayout.heightPx ? { height: `${groupsLayout.heightPx}px` } : undefined}
                         >
-                          <RecentItemBadge item={item} workspaceId={workspace.id} />
-                          <span className="wb-multab__recent-title">{item.title}</span>
-                          <span className="wb-multab__recent-host">{getDisplayHost(item.url)}</span>
-                        </button>
-                      ))}
-                    </div>
-                  </section>
-
-                  {/* Widget 3: Quick Note + Default Todo Checklist */}
-                  <section className="wb-multab__widget">
-                    <div className="wb-multab__widget-head">
-                      <span className="wb-multab__widget-title">
-                        <NotebookPen size={14} /> 速记
-                        {notesMode === 'todo' && todoItems.length > 0 ? (
-                          <span className="wb-multab__todo-counter">
-                            {doneTodoCount}/{todoItems.length}
-                          </span>
-                        ) : null}
-                      </span>
-                      <div className="wb-multab__widget-head-right">
-                        {notesMode === 'todo' && doneTodoCount > 0 ? (
-                          <button
-                            type="button"
-                            className="wb-multab__todo-clear"
-                            title="清理已完成待办"
-                            onClick={() => {
-                              const next = clearCompletedTodosInNotes(notesDraft)
-                              setNotesDraft(next)
-                              commitNotes(next)
-                            }}
-                          >
-                            清已完成
-                          </button>
-                        ) : null}
-                        <div className="wb-multab__notes-tabs" role="group" aria-label="速记格式">
-                          <button
-                            type="button"
-                            className={notesMode === 'todo' ? 'is-active' : ''}
-                            onClick={() => setNotesMode('todo')}
-                          >
-                            待办
-                          </button>
-                          <button
-                            type="button"
-                            className={notesMode === 'text' ? 'is-active' : ''}
-                            onClick={() => setNotesMode('text')}
-                          >
-                            文本
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-
-                    {notesMode === 'todo' ? (
-                      <div className="wb-multab__todo-wrap">
-                        <form
-                          className="wb-multab__todo-add"
-                          onSubmit={(e) => {
-                            e.preventDefault()
-                            const clean = todoInput.trim()
-                            if (!clean) return
-                            const next = addTodoToNotes(notesDraft, clean)
-                            setNotesDraft(next)
-                            commitNotes(next)
-                            setTodoInput('')
-                          }}
-                        >
-                          <input
-                            value={todoInput}
-                            onChange={(e) => setTodoInput(e.target.value)}
-                            placeholder="添加待办，按回车保存…"
-                            aria-label="添加待办"
-                          />
-                          <button type="submit" disabled={!todoInput.trim()} title="添加">
-                            <Plus size={13} />
-                          </button>
-                        </form>
-                        <div className="wb-multab__todo-list">
-                          {todoItems.length === 0 ? (
-                            <div className="wb-multab__todo-empty">暂无待办，在上方输入一条开始记录</div>
-                          ) : (
-                            todoItems.map((todo) => (
-                              <div
-                                key={`${todo.lineIndex}-${todo.text}`}
-                                className={`wb-multab__todo-item ${todo.done ? 'is-done' : ''}`}
+                          <div className="wb-multab__widget-head">
+                            <span className="wb-multab__widget-title">
+                              <BriefcaseBusiness size={14} /> 常用分组
+                            </span>
+                            <div className="wb-multab__widget-head-right">
+                              <button
+                                type="button"
+                                className="wb-multab__widget-size-btn"
+                                title={`切换卡片宽度（当前 ${groupsLayout.colSpan}/3 栏），或拖拽右下角自由缩放`}
+                                onClick={() =>
+                                  updateWidgetLayout('groups', {
+                                    ...groupsLayout,
+                                    colSpan: cycleWidgetColSpan(groupsLayout.colSpan),
+                                  })
+                                }
                               >
+                                <Columns3 size={11} />
+                                <span>{groupsLayout.colSpan}栏</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="wb-multab__widget-btn"
+                                title="新建分组"
+                                onClick={() => {
+                                  setNewGroupName('')
+                                  setNewGroupPopOpen(true)
+                                }}
+                              >
+                                <Plus size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="wb-multab__widget-groups">
+                            {orderedCategories
+                              .filter((c) => c.id !== HOME_CATEGORY_ID)
+                              .map((cat) => (
                                 <button
+                                  key={cat.id}
                                   type="button"
-                                  role="checkbox"
-                                  aria-checked={todo.done}
-                                  className={`wb-multab__todo-box ${todo.done ? 'is-checked' : ''}`}
+                                  className="wb-multab__mini-group"
+                                  data-multab-widget-group={cat.id}
                                   onClick={() => {
-                                    const next = toggleTodoInNotes(notesDraft, todo.lineIndex)
-                                    setNotesDraft(next)
-                                    commitNotes(next)
+                                    setTodoBoardOpen(false)
+                                    setSelectedCategoryId(cat.id)
                                   }}
-                                  aria-label={todo.done ? `标记未完成：${todo.text}` : `标记已完成：${todo.text}`}
                                 >
-                                  {todo.done ? <Check size={11} strokeWidth={2.8} /> : null}
+                                  <div className="wb-multab__mini-group-top">
+                                    <MultabCategoryIcon name={cat.icon} size={15} />
+                                    <ChevronRight size={13} />
+                                  </div>
+                                  <div>
+                                    <div className="wb-multab__mini-group-name">{cat.name}</div>
+                                    <div className="wb-multab__mini-group-count">
+                                      {categoryCounts.get(cat.id) ?? 0} 个书签
+                                    </div>
+                                  </div>
                                 </button>
-                                <span
-                                  className="wb-multab__todo-text"
-                                  onClick={() => {
-                                    const next = toggleTodoInNotes(notesDraft, todo.lineIndex)
-                                    setNotesDraft(next)
-                                    commitNotes(next)
-                                  }}
-                                >
-                                  {todo.text}
+                              ))}
+                          </div>
+                          {resizingWidget?.id === 'groups' ? (
+                            <span className="wb-multab__widget-size-pill">
+                              {groupsLayout.colSpan} 栏 · {groupsLayout.heightPx}px
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="wb-multab__widget-resize-handle"
+                            aria-label="调整常用分组卡片大小（双击重置）"
+                            title="拖拽调整卡片宽高（双击恢复默认）"
+                            onPointerDown={(e) => startWidgetResize(e, 'groups')}
+                            onDoubleClick={() => updateWidgetLayout('groups', null)}
+                          />
+                        </section>
+
+                        {/* Widget 2: Recent Bookmarks */}
+                        <section
+                          data-multab-widget-id="recent"
+                          data-col-span={recentLayout.colSpan}
+                          className={`wb-multab__widget wb-multab__widget--span-${recentLayout.colSpan} ${
+                            resizingWidget?.id === 'recent' ? 'wb-multab__widget--resizing' : ''
+                          }`}
+                          style={recentLayout.heightPx ? { height: `${recentLayout.heightPx}px` } : undefined}
+                        >
+                          <div className="wb-multab__widget-head">
+                            <span className="wb-multab__widget-title">
+                              <Clock size={14} /> 最近收藏
+                            </span>
+                            <div className="wb-multab__widget-head-right">
+                              <button
+                                type="button"
+                                className="wb-multab__widget-size-btn"
+                                title={`切换卡片宽度（当前 ${recentLayout.colSpan}/3 栏），或拖拽右下角自由缩放`}
+                                onClick={() =>
+                                  updateWidgetLayout('recent', {
+                                    ...recentLayout,
+                                    colSpan: cycleWidgetColSpan(recentLayout.colSpan),
+                                  })
+                                }
+                              >
+                                <Columns3 size={11} />
+                                <span>{recentLayout.colSpan}栏</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="wb-multab__widget-btn"
+                                title="打开书签库"
+                                onClick={() => setLibraryOpen(true)}
+                              >
+                                <ArrowUpRight size={13} />
+                              </button>
+                            </div>
+                          </div>
+                          <div className="wb-multab__recent-list">
+                            {recentItems.map((item) => (
+                              <button
+                                key={item.id}
+                                type="button"
+                                className="wb-multab__recent-row"
+                                onClick={() => onNavigate(item.url)}
+                              >
+                                <RecentItemBadge item={item} workspaceId={workspace.id} />
+                                <span className="wb-multab__recent-title">{item.title}</span>
+                                <span className="wb-multab__recent-host">{getDisplayHost(item.url)}</span>
+                              </button>
+                            ))}
+                          </div>
+                          {resizingWidget?.id === 'recent' ? (
+                            <span className="wb-multab__widget-size-pill">
+                              {recentLayout.colSpan} 栏 · {recentLayout.heightPx}px
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="wb-multab__widget-resize-handle"
+                            aria-label="调整最近收藏卡片大小（双击重置）"
+                            title="拖拽调整卡片宽高（双击恢复默认）"
+                            onPointerDown={(e) => startWidgetResize(e, 'recent')}
+                            onDoubleClick={() => updateWidgetLayout('recent', null)}
+                          />
+                        </section>
+
+                        {/* Widget 3: Quick Note + Synced Multi-Column Todo Checklist */}
+                        <section
+                          data-multab-widget-id="notes"
+                          data-col-span={notesLayout.colSpan}
+                          className={`wb-multab__widget wb-multab__widget--span-${notesLayout.colSpan} ${
+                            resizingWidget?.id === 'notes' ? 'wb-multab__widget--resizing' : ''
+                          }`}
+                          style={notesLayout.heightPx ? { height: `${notesLayout.heightPx}px` } : undefined}
+                        >
+                          <div className="wb-multab__widget-head">
+                            <span className="wb-multab__widget-title">
+                              <NotebookPen size={14} /> 速记
+                              {notesMode === 'todo' && homeTodoEntries.length > 0 ? (
+                                <span className="wb-multab__todo-counter">
+                                  {doneTodoCount}/{homeTodoEntries.length}
                                 </span>
+                              ) : null}
+                            </span>
+                            <div className="wb-multab__widget-head-right">
+                              {notesMode === 'todo' && doneTodoCount > 0 ? (
                                 <button
                                   type="button"
-                                  className="wb-multab__todo-del"
-                                  title="删除待办"
-                                  aria-label={`删除 ${todo.text}`}
-                                  onClick={() => {
-                                    const next = removeTodoFromNotes(notesDraft, todo.lineIndex)
-                                    setNotesDraft(next)
-                                    commitNotes(next)
-                                  }}
+                                  className="wb-multab__todo-clear"
+                                  title="清理已完成待办"
+                                  onClick={() =>
+                                    commitTodoColumns(
+                                      activeHomeTodoColId === 'all'
+                                        ? clearAllCompletedTodoCards(effectiveTodoColumns)
+                                        : clearCompletedInTodoColumn(effectiveTodoColumns, activeHomeTodoColId),
+                                    )
+                                  }
                                 >
-                                  <X size={12} />
+                                  清已完成
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="wb-multab__widget-size-btn"
+                                title={`切换卡片宽度（当前 ${notesLayout.colSpan}/3 栏），或拖拽右下角自由缩放`}
+                                onClick={() =>
+                                  updateWidgetLayout('notes', {
+                                    ...notesLayout,
+                                    colSpan: cycleWidgetColSpan(notesLayout.colSpan),
+                                  })
+                                }
+                              >
+                                <Columns3 size={11} />
+                                <span>{notesLayout.colSpan}栏</span>
+                              </button>
+                              <button
+                                type="button"
+                                className="wb-multab__widget-btn"
+                                data-multab-open-todo-board="true"
+                                title="在多栏待办看板中展开编辑"
+                                onClick={() => setTodoBoardOpen(true)}
+                              >
+                                <ArrowUpRight size={13} />
+                              </button>
+                              <div className="wb-multab__notes-tabs" role="group" aria-label="速记格式">
+                                <button
+                                  type="button"
+                                  className={notesMode === 'todo' ? 'is-active' : ''}
+                                  onClick={() => setNotesMode('todo')}
+                                >
+                                  待办
+                                </button>
+                                <button
+                                  type="button"
+                                  className={notesMode === 'text' ? 'is-active' : ''}
+                                  onClick={() => setNotesMode('text')}
+                                >
+                                  文本
                                 </button>
                               </div>
-                            ))
+                            </div>
+                          </div>
+
+                          {notesMode === 'todo' ? (
+                            <div className="wb-multab__todo-wrap">
+                              <div className="wb-multab__todo-col-pills" role="tablist" aria-label="按待办栏筛选">
+                                <button
+                                  type="button"
+                                  className={activeHomeTodoColId === 'all' ? 'is-active' : ''}
+                                  onClick={() => setHomeTodoColId('all')}
+                                >
+                                  全部
+                                </button>
+                                {effectiveTodoColumns.map((col) => (
+                                  <button
+                                    key={col.id}
+                                    type="button"
+                                    className={activeHomeTodoColId === col.id ? 'is-active' : ''}
+                                    onClick={() => setHomeTodoColId(col.id)}
+                                  >
+                                    <span
+                                      className="wb-multab__todo-col-dot"
+                                      style={{ backgroundColor: col.color ?? TODO_COLUMN_COLORS[0] }}
+                                    />
+                                    <span>{col.title}</span>
+                                  </button>
+                                ))}
+                              </div>
+
+                              <form
+                                className="wb-multab__todo-add"
+                                onSubmit={(e) => {
+                                  e.preventDefault()
+                                  const clean = todoInput.trim()
+                                  if (!clean) return
+                                  commitTodoColumns(
+                                    addCardToTodoColumn(effectiveTodoColumns, targetAddColId, clean),
+                                  )
+                                  setTodoInput('')
+                                }}
+                              >
+                                <input
+                                  value={todoInput}
+                                  onChange={(e) => setTodoInput(e.target.value)}
+                                  placeholder={
+                                    activeHomeTodoColId === 'all'
+                                      ? `添加到「${effectiveTodoColumns[0]?.title ?? '待处理'}」，回车保存…`
+                                      : '添加待办，按回车保存…'
+                                  }
+                                  aria-label="添加待办"
+                                />
+                                <button type="submit" disabled={!todoInput.trim()} title="添加">
+                                  <Plus size={13} />
+                                </button>
+                              </form>
+                              <div className="wb-multab__todo-list">
+                                {homeTodoEntries.length === 0 ? (
+                                  <div className="wb-multab__todo-empty">
+                                    暂无待办，可在此快速记录或点击右上角展开「待办看板」
+                                  </div>
+                                ) : (
+                                  homeTodoEntries.map(({ colId, colTitle, colColor, card }) => (
+                                    <div
+                                      key={`${colId}-${card.id}`}
+                                      className={`wb-multab__todo-item ${card.done ? 'is-done' : ''}`}
+                                    >
+                                      <button
+                                        type="button"
+                                        role="checkbox"
+                                        aria-checked={card.done}
+                                        className={`wb-multab__todo-box ${card.done ? 'is-checked' : ''}`}
+                                        onClick={() =>
+                                          commitTodoColumns(toggleTodoCard(effectiveTodoColumns, colId, card.id))
+                                        }
+                                        aria-label={card.done ? `标记未完成：${card.text}` : `标记已完成：${card.text}`}
+                                      >
+                                        {card.done ? <Check size={11} strokeWidth={2.8} /> : null}
+                                      </button>
+                                      <span
+                                        className="wb-multab__todo-text"
+                                        onClick={() =>
+                                          commitTodoColumns(toggleTodoCard(effectiveTodoColumns, colId, card.id))
+                                        }
+                                      >
+                                        {card.text}
+                                      </span>
+                                      {activeHomeTodoColId === 'all' ? (
+                                        <span className="wb-multab__todo-col-tag" title={`所属栏：${colTitle}`}>
+                                          <i style={{ backgroundColor: colColor ?? TODO_COLUMN_COLORS[0] }} />
+                                          {colTitle}
+                                        </span>
+                                      ) : null}
+                                      <button
+                                        type="button"
+                                        className="wb-multab__todo-del"
+                                        title="删除待办"
+                                        aria-label={`删除 ${card.text}`}
+                                        onClick={() =>
+                                          commitTodoColumns(deleteTodoCard(effectiveTodoColumns, colId, card.id))
+                                        }
+                                      >
+                                        <X size={12} />
+                                      </button>
+                                    </div>
+                                  ))
+                                )}
+                              </div>
+                            </div>
+                          ) : (
+                            <textarea
+                              className="wb-multab__notes"
+                              aria-label="Multab 速记"
+                              placeholder="自由备忘文本记录…"
+                              value={notesDraft}
+                              onChange={(e) => handleNotesChange(e.target.value)}
+                              onBlur={() => commitNotes(notesDraft)}
+                            />
                           )}
-                        </div>
-                      </div>
-                    ) : (
-                      <textarea
-                        className="wb-multab__notes"
-                        aria-label="Multab 速记"
-                        placeholder="支持 Markdown 待办（- [ ] 任务）或自由备忘记录…"
-                        value={notesDraft}
-                        onChange={(e) => handleNotesChange(e.target.value)}
-                        onBlur={() => commitNotes(notesDraft)}
-                      />
-                    )}
-                  </section>
+                          {resizingWidget?.id === 'notes' ? (
+                            <span className="wb-multab__widget-size-pill">
+                              {notesLayout.colSpan} 栏 · {notesLayout.heightPx}px
+                            </span>
+                          ) : null}
+                          <button
+                            type="button"
+                            className="wb-multab__widget-resize-handle"
+                            aria-label="调整速记待办卡片大小（双击重置）"
+                            title="拖拽调整卡片宽高（双击恢复默认）"
+                            onPointerDown={(e) => startWidgetResize(e, 'notes')}
+                            onDoubleClick={() => updateWidgetLayout('notes', null)}
+                          />
+                        </section>
+                      </>
+                    )
+                  })()}
                 </div>
               ) : null}
             </>
           ) : null}
+          </>
+          )}
         </div>
       </div>
 

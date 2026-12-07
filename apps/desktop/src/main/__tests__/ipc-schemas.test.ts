@@ -7,6 +7,8 @@ import {
   validateAgentAttachments,
   validateAppSettingsPatch,
   validateCaptureMode,
+  validateMultabPrefsPatch,
+  validateOmniboxPopupAction,
   validateSkillDefinition,
   validateTranslateMode,
   validateUpdateWorkspaceInput,
@@ -157,5 +159,76 @@ describe('ipc-schemas', () => {
     expect(() => validateAppSettingsPatch({ translateMode: 'bad-mode' })).toThrow(
       /IPC 参数校验失败/,
     )
+
+    expect(
+      validateOmniboxPopupAction({
+        type: 'delete-search-history',
+        entryId: 'sh_1',
+        workspaceId: 'ws_1',
+      }),
+    ).toEqual({
+      type: 'delete-search-history',
+      entryId: 'sh_1',
+      workspaceId: 'ws_1',
+    })
+    expect(() =>
+      validateOmniboxPopupAction({
+        type: 'delete-search-history',
+        entryId: '../bad',
+        workspaceId: 'ws_1',
+      }),
+    ).toThrow(/IPC 参数校验失败/)
+  })
+
+  it('validates multab widgetLayouts and todoColumns patches', () => {
+    const valid = validateMultabPrefsPatch({
+      widgetLayouts: {
+        notes: { colSpan: 2, heightPx: 360 },
+        groups: { colSpan: 1, heightPx: 240 },
+      },
+      todoColumns: [
+        {
+          id: 'col_todo',
+          title: '待处理',
+          color: '#4d86ff',
+          createdAt: 1000,
+          updatedAt: 1000,
+          items: [
+            {
+              id: 'card_1',
+              text: '完成面板测试',
+              done: false,
+              createdAt: 1000,
+              updatedAt: 1000,
+            },
+          ],
+        },
+      ],
+    })
+    expect(valid.widgetLayouts?.notes).toEqual({ colSpan: 2, heightPx: 360 })
+    expect(valid.todoColumns).toHaveLength(1)
+
+    expect(() =>
+      validateMultabPrefsPatch({ widgetLayouts: { unknown: { colSpan: 1 } } }),
+    ).toThrow(/未知组件/)
+    expect(() =>
+      validateMultabPrefsPatch({ widgetLayouts: { notes: { colSpan: 4 } } }),
+    ).toThrow(/colSpan/)
+    expect(() =>
+      validateMultabPrefsPatch({ widgetLayouts: { notes: { heightPx: 40 } } }),
+    ).toThrow(/IPC 参数校验失败/)
+    expect(() =>
+      validateMultabPrefsPatch({
+        todoColumns: [
+          {
+            id: '../bad',
+            title: 'x',
+            items: [],
+            createdAt: 1,
+            updatedAt: 1,
+          },
+        ],
+      }),
+    ).toThrow(/IPC 参数校验失败/)
   })
 })

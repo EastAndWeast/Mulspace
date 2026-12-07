@@ -4,6 +4,33 @@ export type MultabSearchEngineId = SearchEngineId
 export type MultabViewMode = 'icons' | 'cards'
 export type MultabWallpaperAutoRotate = 'off' | 'newtab' | 'hourly' | 'daily'
 
+export type MultabWidgetId = 'groups' | 'recent' | 'notes'
+export type MultabWidgetColSpan = 1 | 2 | 3
+
+export interface MultabWidgetLayout {
+  colSpan?: MultabWidgetColSpan
+  heightPx?: number
+}
+
+export type MultabWidgetLayouts = Partial<Record<MultabWidgetId, MultabWidgetLayout>>
+
+export interface MultabTodoCard {
+  id: string
+  text: string
+  done: boolean
+  createdAt: number
+  updatedAt: number
+}
+
+export interface MultabTodoColumn {
+  id: string
+  title: string
+  color?: string
+  items: MultabTodoCard[]
+  createdAt: number
+  updatedAt: number
+}
+
 export const HOME_CATEGORY_ID = 'cat_home'
 
 export type MultabRolePackId = 'general' | 'trade' | 'hotel' | 'qa' | 'product'
@@ -88,6 +115,8 @@ export interface MultabState {
   wallpaperLastRotatedAt?: number
   wallpaperCustomFile?: string | null
   notes?: string
+  todoColumns?: MultabTodoColumn[]
+  widgetLayouts?: MultabWidgetLayouts
   appliedRolePacks?: MultabRolePackId[]
   roleOnboardingDismissed?: boolean
   syncRelayUrl?: string
@@ -127,6 +156,8 @@ export interface MultabPrefsPatch {
   wallpaperLastRotatedAt?: number
   wallpaperCustomFile?: string | null
   notes?: string
+  todoColumns?: MultabTodoColumn[]
+  widgetLayouts?: MultabWidgetLayouts
   roleOnboardingDismissed?: boolean
   syncRelayUrl?: string
 }
