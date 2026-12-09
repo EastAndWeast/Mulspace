@@ -18,6 +18,7 @@ import {
   type SaveMultabItemInput,
   type SavePasswordCredentialInput,
   type SkillDefinition,
+  type SubmitFeedbackInput,
   type TabId,
   type TabZoomMode,
   type TranslatePageMode,
@@ -98,6 +99,7 @@ import {
   validateSaveMultabItemInput,
   validateSavePasswordInput,
   validateSkillDefinition,
+  validateSubmitFeedbackInput,
   validateTabZoomMode,
   validateTranslateMode,
   validateAgentAttachments,
@@ -116,6 +118,7 @@ import { PasswordVault } from './password-vault.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
 import { createElectronNetFetch } from './electron-net-fetch.js'
+import { getFeedbackDiagnostics, submitFeedback } from './feedback-service.js'
 import { installDownloadedUpdate } from './update-installer.js'
 import { isAllowedOmniboxExternalProtocolUrl, isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
@@ -393,6 +396,7 @@ async function bootstrap(): Promise<void> {
     updateService,
     updateDownloadDir,
     wallpapersDir,
+    crashLogPath,
     historyService,
     windowManager,
   })
@@ -520,6 +524,7 @@ function registerIpcHandlers(deps: {
   updateService: UpdateService
   updateDownloadDir: string
   wallpapersDir: string
+  crashLogPath: string
   historyService: HistoryService
   windowManager: BrowserWindowManager
 }): void {
@@ -535,6 +540,7 @@ function registerIpcHandlers(deps: {
     updateService,
     updateDownloadDir,
     wallpapersDir,
+    crashLogPath,
     historyService,
     windowManager,
   } = deps
@@ -1302,6 +1308,25 @@ function registerIpcHandlers(deps: {
     }
     await shell.openExternal(targetUrl)
   })
+
+  // Seamless Customer Feedback (GitHub Issue + Email fallback)
+  const feedbackMeta = {
+    appVersion: app.getVersion(),
+    platform: `${process.platform}/${process.arch}`,
+    electronVersion: process.versions.electron || '',
+    chromeVersion: process.versions.chrome || '',
+  }
+  const feedbackFetch = createElectronNetFetch()
+  safeIpcHandle(IPC_CHANNELS.FEEDBACK_GET_DIAGNOSTICS, () =>
+    getFeedbackDiagnostics(crashLogPath, feedbackMeta),
+  )
+  safeIpcHandle(IPC_CHANNELS.FEEDBACK_SUBMIT, (_e, input: SubmitFeedbackInput) =>
+    submitFeedback(validateSubmitFeedbackInput(input), {
+      crashLogPath,
+      meta: feedbackMeta,
+      fetchFn: feedbackFetch,
+    }),
+  )
 
   // Multab Website Workbench & 6-Digit Sync
   safeIpcHandle(IPC_CHANNELS.MULTAB_GET_STATE, () => multabService.getState())

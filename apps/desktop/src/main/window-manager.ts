@@ -2550,6 +2550,10 @@ export class BrowserWindowManager
           label: '网络代理配置',
           click: () => finish('proxy'),
         },
+        {
+          label: '意见反馈 / 问题上报',
+          click: () => finish('feedback'),
+        },
         { type: 'separator' },
         {
           label: '在新窗口打开当前工作区',

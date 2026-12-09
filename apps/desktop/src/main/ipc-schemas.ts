@@ -5,6 +5,7 @@ import type {
   CapturePageMode,
   CreateWorkspaceInput,
   ExportCustomPackInput,
+  FeedbackCategory,
   ImportProxySubscriptionInput,
   LLMProviderConfig,
   McpHostConfig,
@@ -24,6 +25,7 @@ import type {
   SaveMultabItemInput,
   SavePasswordCredentialInput,
   SkillDefinition,
+  SubmitFeedbackInput,
   TabZoomMode,
   TranslatePageMode,
   UpdateWorkspaceInput,
@@ -898,5 +900,45 @@ export function validateOptionalMenuAnchor(raw: unknown): { x: number; y: number
   return {
     x: assertFiniteInt(obj.x, 'menuAnchor.x', -10_000, 20_000),
     y: assertFiniteInt(obj.y, 'menuAnchor.y', -10_000, 20_000),
+  }
+}
+
+const VALID_FEEDBACK_CATEGORIES = new Set<FeedbackCategory>([
+  'bug',
+  'site-compat',
+  'feature',
+  'other',
+])
+
+export function validateSubmitFeedbackInput(raw: unknown): SubmitFeedbackInput {
+  const obj = assertPlainObject(raw, 'submitFeedbackInput')
+  const category = obj.category
+  if (typeof category !== 'string' || !VALID_FEEDBACK_CATEGORIES.has(category as FeedbackCategory)) {
+    throw new IpcValidationError('feedback.category 无效')
+  }
+  const title = assertString(obj.title, 'feedback.title', { maxLen: 120 }).trim()
+  if (title.length < 2) {
+    throw new IpcValidationError('反馈标题至少需要 2 个字符')
+  }
+  const description = assertString(obj.description, 'feedback.description', { maxLen: 4000 }).trim()
+  if (description.length < 4) {
+    throw new IpcValidationError('反馈内容至少需要 4 个字符')
+  }
+  const contact = assertOptionalString(obj.contact, 'feedback.contact', {
+    allowEmpty: true,
+    maxLen: 120,
+  })?.trim()
+  const pageUrl = assertOptionalString(obj.pageUrl, 'feedback.pageUrl', {
+    allowEmpty: true,
+    maxLen: 1024,
+  })?.trim()
+  const includeCrashLog = assertOptionalBoolean(obj.includeCrashLog, 'feedback.includeCrashLog')
+  return {
+    category: category as FeedbackCategory,
+    title,
+    description,
+    ...(contact ? { contact } : {}),
+    ...(pageUrl ? { pageUrl } : {}),
+    ...(includeCrashLog !== undefined ? { includeCrashLog } : {}),
   }
 }

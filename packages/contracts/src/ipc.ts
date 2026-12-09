@@ -14,6 +14,11 @@ import type {
 import type { InstalledExtension } from './extension.js'
 import type { DownloadRecord } from './download.js'
 import type {
+  FeedbackDiagnosticsInfo,
+  SubmitFeedbackInput,
+  SubmitFeedbackResult,
+} from './feedback.js'
+import type {
   HistoryEntry,
   OmniboxPopupAction,
   OmniboxPopupState,
@@ -94,6 +99,7 @@ export type RailToolsMenuAction =
   | 'extensions'
   | 'ai-hub'
   | 'proxy'
+  | 'feedback'
   | 'open-new-window'
   | 'edit-workspace'
   | 'sweep-memory'
@@ -296,6 +302,9 @@ export const IPC_CHANNELS = {
   TAB_PASSWORD_AUTOFILL_FILL: 'wb:tab:password-autofill-fill',
   TAB_NOTIFICATION_PERMISSION_GET: 'wb:tab:notification-permission-get',
   TAB_NOTIFICATION_PERMISSION_REQUEST: 'wb:tab:notification-permission-request',
+  // Seamless Customer Feedback
+  FEEDBACK_GET_DIAGNOSTICS: 'wb:feedback:get-diagnostics',
+  FEEDBACK_SUBMIT: 'wb:feedback:submit',
 } as const
 
 export interface BrowserApi {
@@ -496,4 +505,7 @@ export interface BrowserApi {
   onOmniboxPopupUpdated(listener: (state: OmniboxPopupState) => void): () => void
   sendOmniboxPopupAction(action: OmniboxPopupAction): Promise<void>
   onOmniboxPopupAction(listener: (action: OmniboxPopupAction) => void): () => void
+  // Seamless Customer Feedback
+  getFeedbackDiagnostics(): Promise<FeedbackDiagnosticsInfo>
+  submitFeedback(input: SubmitFeedbackInput): Promise<SubmitFeedbackResult>
 }

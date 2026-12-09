@@ -54,6 +54,7 @@ import {
   KeyRound,
   Languages,
   LayoutGrid,
+  MessageSquarePlus,
   Minus,
   Moon,
   Network,
@@ -143,6 +144,9 @@ const UpdateDialog = lazy(() =>
 )
 const WallpaperDialog = lazy(() =>
   import('./components/WallpaperDialog.js').then((m) => ({ default: m.WallpaperDialog })),
+)
+const FeedbackDialog = lazy(() =>
+  import('./components/FeedbackDialog.js').then((m) => ({ default: m.FeedbackDialog })),
 )
 const WorkspaceEditorDialog = lazy(() =>
   import('./components/WorkspaceEditorDialog.js').then((m) => ({
@@ -337,6 +341,7 @@ export function App() {
   const [editingWorkspace, setEditingWorkspace] = useState<Workspace | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
+  const [feedbackDialogOpen, setFeedbackDialogOpen] = useState(false)
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false)
   const [securityDialogOpen, setSecurityDialogOpen] = useState(false)
   const [extDialogOpen, setExtDialogOpen] = useState(false)
@@ -1289,6 +1294,7 @@ export function App() {
     wsDialogOpen ||
     settingsOpen ||
     updateDialogOpen ||
+    feedbackDialogOpen ||
     proxyDialogOpen ||
     securityDialogOpen ||
     extDialogOpen ||
@@ -1788,6 +1794,9 @@ export function App() {
                     break
                   case 'proxy':
                     setProxyDialogOpen(true)
+                    break
+                  case 'feedback':
+                    setFeedbackDialogOpen(true)
                     break
                   case 'open-new-window':
                     void window.browserApi.openWorkspaceInNewWindow(activeWorkspace.id)
@@ -2649,6 +2658,16 @@ export function App() {
                 <ShieldCheck size={13} />
               </button>
 
+              <button
+                type="button"
+                className={`wb-statusbar__btn ${feedbackDialogOpen ? 'is-active' : ''}`}
+                title="意见反馈 / 问题上报（直达开发者）"
+                onClick={() => setFeedbackDialogOpen(true)}
+              >
+                <MessageSquarePlus size={13} />
+                <span>反馈</span>
+              </button>
+
               <span className="wb-statusbar__sep" aria-hidden="true" />
 
               {(() => {
@@ -2869,6 +2888,15 @@ export function App() {
             onOpenExternalDownload={async () => {
               await window.browserApi.openUpdateDownload()
             }}
+            onToast={showChromeToast}
+          />
+        ) : null}
+
+        {feedbackDialogOpen ? (
+          <FeedbackDialog
+            open={feedbackDialogOpen}
+            activeTabUrl={activeTab?.url}
+            onClose={() => setFeedbackDialogOpen(false)}
             onToast={showChromeToast}
           />
         ) : null}

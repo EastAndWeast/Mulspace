@@ -24,6 +24,7 @@ import {
   type SaveMultabItemInput,
   type SavePasswordCredentialInput,
   type SkillDefinition,
+  type SubmitFeedbackInput,
   type TabId,
   type TabZoomMode,
   type TranslatePageMode,
@@ -370,6 +371,9 @@ const api: BrowserApi = {
     ipcRenderer.on(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, wrapped)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.OMNIBOX_POPUP_ACTION, wrapped)
   },
+  getFeedbackDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.FEEDBACK_GET_DIAGNOSTICS),
+  submitFeedback: (input: SubmitFeedbackInput) =>
+    ipcRenderer.invoke(IPC_CHANNELS.FEEDBACK_SUBMIT, input),
 }
 
 contextBridge.exposeInMainWorld('browserApi', api)

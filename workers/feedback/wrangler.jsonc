@@ -1,0 +1,26 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/configuration/schema.json",
+  "name": "mulspace-feedback",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "routes": [
+    {
+      "pattern": "feedback.tianao1128.top",
+      "custom_domain": true
+    }
+  ],
+  "send_email": [
+    {
+      "name": "FEEDBACK_EMAIL",
+      "destination_address": "tianao1128@outlook.com"
+    }
+  ],
+  "vars": {
+    "GITHUB_REPO": "EastAndWeast/Mulspace",
+    "FEEDBACK_TO_EMAIL": "tianao1128@outlook.com",
+    "FEEDBACK_FROM_EMAIL": "feedback@tianao1128.top"
+  },
+  "observability": {
+    "enabled": true
+  }
+}
