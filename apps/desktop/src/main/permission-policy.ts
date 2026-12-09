@@ -1,4 +1,4 @@
-import type { WorkspaceId } from '@wb/contracts'
+import type { WebNotificationPermissionState, WorkspaceId } from '@wb/contracts'
 
 export const AUTO_ALLOWED_PERMISSIONS = new Set<string>([
   'fullscreen',
@@ -72,6 +72,32 @@ export function isSecureNotificationOrigin(normalizedOrigin: string): boolean {
 
 export type PermissionDecision = 'granted' | 'denied' | 'prompt'
 
+export interface PersistedSitePermissions {
+  schemaVersion: 1
+  workspaces: Record<
+    WorkspaceId,
+    {
+      granted: string[]
+      denied: string[]
+    }
+  >
+}
+
+export function resolveNotificationPermissionState(
+  store: WorkspacePermissionStore,
+  workspaceId: WorkspaceId,
+  origin: string,
+  tabKey?: number | string,
+): WebNotificationPermissionState {
+  if (!origin || !isSecureNotificationOrigin(origin)) {
+    return 'denied'
+  }
+  const decision = store.getDecision(workspaceId, origin, 'notifications', tabKey)
+  if (decision === 'granted') return 'granted'
+  if (decision === 'denied') return 'denied'
+  return 'default'
+}
+
 /**
  * Workspace-isolated permission store synchronizing `PermissionCheckHandler`
  * and `PermissionRequestHandler` on normalized origins.
@@ -89,6 +115,16 @@ export class WorkspacePermissionStore {
     return `${workspaceId}|${String(tabKey)}`
   }
 
+  private hasWorkspaceTemporaryGrant(workspaceId: WorkspaceId, key: string): boolean {
+    const prefix = `${workspaceId}|`
+    for (const [bucketKey, tempSet] of this.temporaryGrants.entries()) {
+      if (bucketKey.startsWith(prefix) && tempSet.has(key)) {
+        return true
+      }
+    }
+    return false
+  }
+
   getDecision(
     workspaceId: WorkspaceId,
     origin: string,
@@ -103,6 +139,10 @@ export class WorkspacePermissionStore {
     if (tabKey !== undefined) {
       const bucket = this.temporaryGrants.get(this.buildTempBucketKey(workspaceId, tabKey))
       if (bucket?.has(key)) return 'granted'
+    } else if (permission === 'notifications' && this.hasWorkspaceTemporaryGrant(workspaceId, key)) {
+      // Service Worker notification checks pass webContents = null (no tabKey); honor an active
+      // tab's "allow this time" grant within the same workspace until that tab closes.
+      return 'granted'
     }
     return 'prompt'
   }
@@ -174,6 +214,50 @@ export class WorkspacePermissionStore {
     for (const bucketKey of this.temporaryGrants.keys()) {
       if (bucketKey.startsWith(prefix)) {
         this.temporaryGrants.delete(bucketKey)
+      }
+    }
+  }
+
+  exportPersistedData(): PersistedSitePermissions {
+    const workspaces: PersistedSitePermissions['workspaces'] = {}
+    const wsIds = new Set([...this.granted.keys(), ...this.denied.keys()])
+    for (const wsId of wsIds) {
+      const grantedList = [...(this.granted.get(wsId) ?? [])]
+      const deniedList = [...(this.denied.get(wsId) ?? [])]
+      if (grantedList.length > 0 || deniedList.length > 0) {
+        workspaces[wsId] = {
+          granted: grantedList,
+          denied: deniedList,
+        }
+      }
+    }
+    return {
+      schemaVersion: 1,
+      workspaces,
+    }
+  }
+
+  importPersistedData(raw: unknown): void {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return
+    const rec = raw as { schemaVersion?: unknown; workspaces?: unknown }
+    if (rec.schemaVersion !== 1 || !rec.workspaces || typeof rec.workspaces !== 'object' || Array.isArray(rec.workspaces)) {
+      return
+    }
+    for (const [wsId, entry] of Object.entries(rec.workspaces as Record<string, unknown>)) {
+      if (!wsId || wsId === '__proto__' || wsId === 'constructor' || wsId === 'prototype') continue
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue
+      const obj = entry as { granted?: unknown; denied?: unknown }
+      if (Array.isArray(obj.granted)) {
+        const set = new Set(
+          obj.granted.filter((item): item is string => typeof item === 'string' && item.includes('|') && item.length <= 1024),
+        )
+        if (set.size > 0) this.granted.set(wsId, set)
+      }
+      if (Array.isArray(obj.denied)) {
+        const set = new Set(
+          obj.denied.filter((item): item is string => typeof item === 'string' && item.includes('|') && item.length <= 1024),
+        )
+        if (set.size > 0) this.denied.set(wsId, set)
       }
     }
   }

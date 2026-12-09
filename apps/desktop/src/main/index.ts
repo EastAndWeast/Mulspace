@@ -194,6 +194,7 @@ async function bootstrap(): Promise<void> {
     sessionCookieStore,
     passwordVault,
     historyService,
+    join(dataDir, 'site-permissions.json'),
   )
   windowManager.setCrashLogger(logCrashEvent)
   activeWindowManager = windowManager
@@ -1136,6 +1137,19 @@ function registerIpcHandlers(deps: {
   ipcMain.on(IPC_CHANNELS.TAB_PASSWORD_CANDIDATE, (event, payload: unknown) => {
     void windowManager.handleTabPasswordCandidate(event.sender, event.senderFrame, payload)
   })
+  ipcMain.on(IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_GET, (event) => {
+    try {
+      event.returnValue = windowManager.getNotificationPermissionForSender(
+        event.sender,
+        event.senderFrame,
+      )
+    } catch {
+      event.returnValue = 'denied'
+    }
+  })
+  safeIpcHandle(IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_REQUEST, (event) =>
+    windowManager.requestNotificationPermissionForSender(event.sender, event.senderFrame),
+  )
   safeIpcHandle(IPC_CHANNELS.PASSWORD_LIST, (_e, workspaceId: WorkspaceId) =>
     passwordVault.listStatus(assertSafeId(workspaceId, 'workspaceId')),
   )

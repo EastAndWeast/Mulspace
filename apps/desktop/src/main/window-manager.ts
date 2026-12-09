@@ -25,6 +25,7 @@ import {
   type TranslatePageMode,
   type TranslatePageResult,
   type ViewportBounds,
+  type WebNotificationPermissionState,
   type WindowId,
   type Workspace,
   type WorkspaceId,
@@ -56,8 +57,9 @@ import {
   type WebFrameMain,
 } from 'electron'
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { rm } from 'node:fs/promises'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import {
   computeEffectiveTabBounds,
   enterHtmlFullscreenState,
@@ -88,9 +90,11 @@ import type { HistoryService } from './history-service.js'
 import { normalizeCredentialOrigin, PasswordVault } from './password-vault.js'
 import {
   AUTO_ALLOWED_PERMISSIONS,
+  isSecureNotificationOrigin,
   normalizePermissionOrigin,
   PERMISSION_LABELS,
   PROMPTABLE_PERMISSIONS,
+  resolveNotificationPermissionState,
   WorkspacePermissionStore,
 } from './permission-policy.js'
 import { SessionCookieStore } from './session-cookie-store.js'
@@ -186,7 +190,7 @@ export class BrowserWindowManager
   private readonly failedTabUrls = new Map<TabId, string>()
   private readonly tabNavSeq = new Map<TabId, number>()
   private readonly permissionStore = new WorkspacePermissionStore()
-  private readonly pendingPermissionPrompts = new Map<string, Promise<boolean>>()
+  private readonly pendingPermissionPrompts = new Map<string, Promise<WebNotificationPermissionState>>()
   private readonly pendingExternalProtocolPrompts = new Map<string, Promise<boolean>>()
   private readonly recentExternalProtocolRequests = new Map<string, number>()
   private readonly lastAppliedIsolation = new Map<WorkspaceId, string>()
@@ -234,7 +238,9 @@ export class BrowserWindowManager
     private readonly sessionCookieStore: SessionCookieStore,
     private readonly passwordVault: PasswordVault,
     private readonly historyService?: HistoryService,
+    private readonly permissionsFilePath?: string,
   ) {
+    this.loadPersistedPermissions()
     this.downloadManager = new DownloadManager({
       getDownloadsDir: () => app.getPath('downloads'),
       onChange: (records) => {
@@ -521,6 +527,7 @@ export class BrowserWindowManager
         this.closePartitionConnections(partition)
       }
       this.permissionStore.clearWorkspace(workspaceId)
+      this.persistPermissions()
       this.lastAppliedIsolation.delete(workspaceId)
       this.restoredSessionWorkspaces.delete(workspaceId)
       const cookieTimer = this.sessionCookieSaveTimers.get(workspaceId)
@@ -1817,18 +1824,96 @@ export class BrowserWindowManager
     this.zoomPercentByTab.delete(tabId)
   }
 
+  private loadPersistedPermissions(): void {
+    if (!this.permissionsFilePath) return
+    try {
+      const raw = readFileSync(this.permissionsFilePath, 'utf8')
+      this.permissionStore.importPersistedData(JSON.parse(raw) as unknown)
+    } catch {
+      // Missing or invalid permissions file starts clean
+    }
+  }
+
+  private persistPermissions(): void {
+    if (!this.permissionsFilePath) return
+    try {
+      mkdirSync(dirname(this.permissionsFilePath), { recursive: true })
+      const tmpPath = `${this.permissionsFilePath}.tmp`
+      writeFileSync(
+        tmpPath,
+        JSON.stringify(this.permissionStore.exportPersistedData(), null, 2),
+        { encoding: 'utf8', mode: 0o600 },
+      )
+      renameSync(tmpPath, this.permissionsFilePath)
+    } catch {
+      // Ignore transient disk write failure
+    }
+  }
+
+  getNotificationPermissionForSender(
+    sender: WebContents,
+    senderFrame?: WebFrameMain | null,
+  ): WebNotificationPermissionState {
+    try {
+      if (sender.isDestroyed()) return 'denied'
+      const tabId = this.webContentsIdToTabId.get(sender.id)
+      const workspaceId = tabId ? this.tabIdToWorkspaceId.get(tabId) : undefined
+      if (!workspaceId) return 'denied'
+      const topOrigin = normalizePermissionOrigin(sender.getURL())
+      const frameOrigin = normalizePermissionOrigin(senderFrame?.url, sender.getURL())
+      if (!frameOrigin || (topOrigin && frameOrigin !== topOrigin)) {
+        return 'denied'
+      }
+      return resolveNotificationPermissionState(this.permissionStore, workspaceId, frameOrigin, sender.id)
+    } catch {
+      return 'denied'
+    }
+  }
+
+  async requestNotificationPermissionForSender(
+    sender: WebContents,
+    senderFrame?: WebFrameMain | null,
+  ): Promise<WebNotificationPermissionState> {
+    if (sender.isDestroyed()) return 'denied'
+    const tabId = this.webContentsIdToTabId.get(sender.id)
+    const workspaceId = tabId ? this.tabIdToWorkspaceId.get(tabId) : undefined
+    if (!workspaceId) return 'denied'
+    const topOrigin = normalizePermissionOrigin(sender.getURL())
+    const frameOrigin = normalizePermissionOrigin(senderFrame?.url, sender.getURL())
+    if (!frameOrigin || (topOrigin && frameOrigin !== topOrigin)) {
+      return 'denied'
+    }
+    if (!isSecureNotificationOrigin(frameOrigin)) {
+      return 'denied'
+    }
+    const existing = this.permissionStore.getDecision(workspaceId, frameOrigin, 'notifications', sender.id)
+    if (existing === 'granted') return 'granted'
+    if (existing === 'denied') return 'denied'
+    return this.promptWorkspacePermissionWithState(workspaceId, frameOrigin, 'notifications', sender.id)
+  }
+
   private async promptWorkspacePermission(
     workspaceId: WorkspaceId,
     rawOrigin: string,
     permission: string,
     tabKey?: number,
   ): Promise<boolean> {
+    const state = await this.promptWorkspacePermissionWithState(workspaceId, rawOrigin, permission, tabKey)
+    return state === 'granted'
+  }
+
+  private async promptWorkspacePermissionWithState(
+    workspaceId: WorkspaceId,
+    rawOrigin: string,
+    permission: string,
+    tabKey?: number,
+  ): Promise<WebNotificationPermissionState> {
     const origin = normalizePermissionOrigin(rawOrigin) || rawOrigin
     const cacheKey = `${workspaceId}|${tabKey ?? 'global'}|${origin}|${permission}`
     const existing = this.pendingPermissionPrompts.get(cacheKey)
     if (existing) return existing
 
-    const task = (async () => {
+    const task = (async (): Promise<WebNotificationPermissionState> => {
       const ws = this.workspaceService.get(workspaceId)
       const label = PERMISSION_LABELS[permission] ?? permission
       const host = (() => {
@@ -1844,17 +1929,18 @@ export class BrowserWindowManager
         title: '网页权限请求',
         message: `工作区「${ws?.name ?? workspaceId}」中的网站 ${host} 请求「${label}」权限`,
         detail: '权限策略按工作区独立隔离，「仅本次允许」仅对当前标签页本次会话有效。',
-        buttons: ['拒绝', '仅本次允许', '在本工作区允许'],
+        buttons: ['在本工作区允许', '仅本次允许', '拒绝', '暂不决定'],
         defaultId: 0,
-        cancelId: 0,
+        cancelId: 3,
       }
       const res = win && !win.isDestroyed()
         ? await dialog.showMessageBox(win, options)
         : await dialog.showMessageBox(options)
 
-      if (res.response === 2) {
+      if (res.response === 0) {
         this.permissionStore.grant(workspaceId, origin, permission)
-        return true
+        this.persistPermissions()
+        return 'granted'
       }
       if (res.response === 1) {
         if (tabKey !== undefined) {
@@ -1862,10 +1948,14 @@ export class BrowserWindowManager
         } else {
           this.permissionStore.grantOnce(workspaceId, 'session', origin, permission)
         }
-        return true
+        return 'granted'
       }
-      this.permissionStore.deny(workspaceId, origin, permission)
-      return false
+      if (res.response === 2) {
+        this.permissionStore.deny(workspaceId, origin, permission)
+        this.persistPermissions()
+        return 'denied'
+      }
+      return 'default'
     })().finally(() => {
       this.pendingPermissionPrompts.delete(cacheKey)
     })
@@ -1983,6 +2073,7 @@ export class BrowserWindowManager
 
       if (res.response === 2 && sourceOrigin) {
         this.permissionStore.grant(workspaceId, sourceOrigin, permKey)
+        this.persistPermissions()
         return true
       }
       return res.response === 1

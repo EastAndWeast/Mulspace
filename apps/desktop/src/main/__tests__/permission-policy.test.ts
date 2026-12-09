@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   isSecureNotificationOrigin,
   normalizePermissionOrigin,
+  resolveNotificationPermissionState,
   WorkspacePermissionStore,
 } from '../permission-policy.js'
 
@@ -89,5 +90,60 @@ describe('permission-policy', () => {
 
     store.clearWorkspace('ws_1')
     expect(store.checkPermission('ws_1', 'clipboard-read', 'https://app.example.com/')).toBe(false)
+  })
+
+  it('exposes 3-state notification permission (default/granted/denied), honors SW temporary grants, and round-trips persistence', () => {
+    const store = new WorkspacePermissionStore()
+
+    // Unvisited secure origin must report 'default' for Web Notification API while checkPermission stays fail-closed
+    expect(
+      resolveNotificationPermissionState(store, 'ws_1', 'https://web-push-book.gauntface.com', 101),
+    ).toBe('default')
+    expect(
+      resolveNotificationPermissionState(store, 'ws_1', 'http://localhost:8080', 101),
+    ).toBe('default')
+    expect(
+      resolveNotificationPermissionState(store, 'ws_1', 'http://insecure.example.com', 101),
+    ).toBe('denied')
+
+    // Temporary grant on tab 101 allows Service Worker check (tabKey = undefined) in ws_1 only
+    store.grantOnce('ws_1', 101, 'https://web-push-book.gauntface.com/demos/notification-examples/', 'notifications')
+    expect(
+      resolveNotificationPermissionState(store, 'ws_1', 'https://web-push-book.gauntface.com', undefined),
+    ).toBe('granted')
+    expect(
+      store.checkPermission('ws_1', 'notifications', 'https://web-push-book.gauntface.com/', undefined, undefined, undefined),
+    ).toBe(true)
+    expect(
+      store.checkPermission('ws_2', 'notifications', 'https://web-push-book.gauntface.com/', undefined, undefined, undefined),
+    ).toBe(false)
+
+    // Closing the tab clears the temporary grant so SW is back to default/blocked
+    store.clearTabTemporaryGrants(101)
+    expect(
+      resolveNotificationPermissionState(store, 'ws_1', 'https://web-push-book.gauntface.com', undefined),
+    ).toBe('default')
+    expect(
+      store.checkPermission('ws_1', 'notifications', 'https://web-push-book.gauntface.com/', undefined, undefined, undefined),
+    ).toBe(false)
+
+    // Explicit grant & deny persist across store restarts; temporary grants do not
+    store.grant('ws_1', 'https://web-push-book.gauntface.com', 'notifications')
+    store.deny('ws_2', 'https://spam.example.com', 'notifications')
+    const exported = store.exportPersistedData()
+
+    const reloaded = new WorkspacePermissionStore()
+    reloaded.importPersistedData(exported)
+    reloaded.importPersistedData({ schemaVersion: 1, workspaces: { __proto__: { granted: ['x|y'] } } })
+
+    expect(
+      resolveNotificationPermissionState(reloaded, 'ws_1', 'https://web-push-book.gauntface.com', 201),
+    ).toBe('granted')
+    expect(
+      resolveNotificationPermissionState(reloaded, 'ws_2', 'https://spam.example.com', 202),
+    ).toBe('denied')
+    expect(
+      resolveNotificationPermissionState(reloaded, 'ws_2', 'https://web-push-book.gauntface.com', 202),
+    ).toBe('default')
   })
 })

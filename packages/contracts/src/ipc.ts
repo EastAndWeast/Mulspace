@@ -86,6 +86,8 @@ export type { TranslatePageMode }
 
 export type TabZoomMode = 'in' | 'out' | 'reset'
 
+export type WebNotificationPermissionState = 'default' | 'granted' | 'denied'
+
 export type RailToolsMenuAction =
   | 'security'
   | 'extensions'
@@ -289,6 +291,8 @@ export const IPC_CHANNELS = {
   PASSWORD_PROMPT_DISMISS: 'wb:password:prompt-dismiss',
   PASSWORD_REMOVE_NEVER_SAVE: 'wb:password:remove-never-save',
   TAB_PASSWORD_CANDIDATE: 'wb:tab:password-candidate',
+  TAB_NOTIFICATION_PERMISSION_GET: 'wb:tab:notification-permission-get',
+  TAB_NOTIFICATION_PERMISSION_REQUEST: 'wb:tab:notification-permission-request',
 } as const
 
 export interface BrowserApi {
