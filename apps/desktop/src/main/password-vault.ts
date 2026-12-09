@@ -68,13 +68,59 @@ function sortByRecency(entries: StoredPasswordEntry[]): StoredPasswordEntry[] {
   return [...entries].sort((a, b) => (b.lastUsedAt ?? b.updatedAt) - (a.lastUsedAt ?? a.updatedAt))
 }
 
+function cloneWorkspaceData(data: WorkspaceVaultData): WorkspaceVaultData {
+  return {
+    schemaVersion: 1,
+    workspaceId: data.workspaceId,
+    entries: data.entries.map((entry) => ({ ...entry })),
+    neverSaveOrigins: [...data.neverSaveOrigins],
+  }
+}
+
+function isTransientFileLockError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException | undefined)?.code
+  return code === 'EPERM' || code === 'EACCES' || code === 'EBUSY'
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+export interface PasswordVaultFsOps {
+  rename?: (oldPath: string, newPath: string) => Promise<void>
+  sleep?: (ms: number) => Promise<void>
+}
+
 export class PasswordVault {
   private readonly cache = new Map<WorkspaceId, WorkspaceVaultData>()
+  private readonly writeQueues = new Map<WorkspaceId, Promise<void>>()
+  private readonly renameFn: (oldPath: string, newPath: string) => Promise<void>
+  private readonly sleepFn: (ms: number) => Promise<void>
 
   constructor(
     private readonly vaultDir: string,
     private readonly cipher?: VaultCipher,
-  ) {}
+    fsOps?: PasswordVaultFsOps,
+  ) {
+    this.renameFn = fsOps?.rename ?? rename
+    this.sleepFn = fsOps?.sleep ?? defaultSleep
+  }
+
+  private withWorkspaceWriteLock<T>(workspaceId: WorkspaceId, fn: () => Promise<T>): Promise<T> {
+    const prev = this.writeQueues.get(workspaceId) ?? Promise.resolve()
+    const run = prev.catch(() => undefined).then(fn)
+    const tail = run.then(
+      () => undefined,
+      () => undefined,
+    )
+    this.writeQueues.set(workspaceId, tail)
+    void tail.finally(() => {
+      if (this.writeQueues.get(workspaceId) === tail) {
+        this.writeQueues.delete(workspaceId)
+      }
+    })
+    return run
+  }
 
   isAvailable(): boolean {
     return Boolean(this.cipher)
@@ -159,6 +205,17 @@ export class PasswordVault {
     return loaded
   }
 
+  private async writeEncryptedFile(filePath: string, encrypted: string): Promise<void> {
+    const fh = await open(filePath, 'w', 0o600)
+    try {
+      await fh.writeFile(encrypted, 'utf8')
+      await fh.sync()
+    } finally {
+      await fh.close().catch(() => undefined)
+    }
+    await chmod(filePath, 0o600).catch(() => undefined)
+  }
+
   private async persistWorkspace(workspaceId: WorkspaceId, data: WorkspaceVaultData): Promise<void> {
     if (!this.cipher) {
       throw new Error('系统密钥链加密不可用，已禁止明文保存密码')
@@ -167,20 +224,37 @@ export class PasswordVault {
     const encrypted = this.cipher.encrypt(JSON.stringify(data))
 
     await mkdir(this.vaultDir, { recursive: true, mode: 0o700 })
-    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`
-    const fh = await open(tmpPath, 'w', 0o600)
+    const tmpPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`
     try {
-      await fh.writeFile(encrypted, 'utf8')
-      await fh.sync()
+      await this.writeEncryptedFile(tmpPath, encrypted)
+      const retryDelaysMs = [40, 80, 160, 320]
+      let renamed = false
+      let lastErr: unknown
+      for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+        try {
+          await this.renameFn(tmpPath, filePath)
+          renamed = true
+          break
+        } catch (err) {
+          lastErr = err
+          if (!isTransientFileLockError(err)) {
+            throw err
+          }
+          if (attempt < retryDelaysMs.length) {
+            await this.sleepFn(retryDelaysMs[attempt]!)
+          }
+        }
+      }
+      if (!renamed) {
+        if (isTransientFileLockError(lastErr)) {
+          // Fallback for Windows AV/Defender locks on newly created temp files
+          await this.writeEncryptedFile(filePath, encrypted)
+        } else {
+          throw lastErr
+        }
+      }
     } finally {
-      await fh.close().catch(() => undefined)
-    }
-    try {
-      await chmod(tmpPath, 0o600).catch(() => undefined)
-      await rename(tmpPath, filePath)
-    } catch (err) {
       await rm(tmpPath, { force: true }).catch(() => undefined)
-      throw err
     }
     this.cache.set(workspaceId, data)
   }
@@ -249,8 +323,16 @@ export class PasswordVault {
       return 'save'
     }
     if (existing.password === password) {
-      existing.lastUsedAt = Date.now()
-      await this.persistWorkspace(workspaceId, data).catch(() => undefined)
+      await this.withWorkspaceWriteLock(workspaceId, async () => {
+        const latest = await this.loadWorkspace(workspaceId)
+        const nextData = cloneWorkspaceData(latest)
+        const target = nextData.entries.find(
+          (e) => e.origin === norm.origin && e.username === normalizedUser && e.password === password,
+        )
+        if (!target) return
+        target.lastUsedAt = Date.now()
+        await this.persistWorkspace(workspaceId, nextData).catch(() => undefined)
+      }).catch(() => undefined)
       return 'exact-match'
     }
     return 'update'
@@ -272,80 +354,105 @@ export class PasswordVault {
       throw new Error('密码长度须在 1 到 1024 个字符之间')
     }
 
-    const data = await this.loadWorkspace(input.workspaceId)
-    data.neverSaveOrigins = data.neverSaveOrigins.filter((o) => o !== norm.origin)
+    return this.withWorkspaceWriteLock(input.workspaceId, async () => {
+      const nextData = cloneWorkspaceData(await this.loadWorkspace(input.workspaceId))
+      nextData.neverSaveOrigins = nextData.neverSaveOrigins.filter((o) => o !== norm.origin)
 
-    const now = Date.now()
-    const cleanTitle = input.title?.trim() || undefined
-    const existing = data.entries.find(
-      (e) => e.origin === norm.origin && e.username === username,
-    )
+      const now = Date.now()
+      const cleanTitle = input.title?.trim().slice(0, 256) || undefined
+      const existing = nextData.entries.find(
+        (e) => e.origin === norm.origin && e.username === username,
+      )
 
-    let saved: StoredPasswordEntry
-    if (existing) {
-      existing.password = input.password
-      if (cleanTitle) existing.title = cleanTitle
-      existing.updatedAt = now
-      saved = existing
-    } else {
-      saved = {
-        id: `pw_${randomUUID()}`,
-        workspaceId: input.workspaceId,
-        origin: norm.origin,
-        host: norm.host,
-        username,
-        password: input.password,
-        ...(cleanTitle ? { title: cleanTitle } : {}),
-        createdAt: now,
-        updatedAt: now,
+      let saved: StoredPasswordEntry
+      if (existing) {
+        existing.password = input.password
+        if (cleanTitle) existing.title = cleanTitle
+        existing.updatedAt = now
+        saved = existing
+      } else {
+        saved = {
+          id: `pw_${randomUUID()}`,
+          workspaceId: input.workspaceId,
+          origin: norm.origin,
+          host: norm.host,
+          username,
+          password: input.password,
+          ...(cleanTitle ? { title: cleanTitle } : {}),
+          createdAt: now,
+          updatedAt: now,
+        }
+        nextData.entries.push(saved)
       }
-      data.entries.push(saved)
-    }
 
-    await this.persistWorkspace(input.workspaceId, data)
-    return toSummary(saved)
+      await this.persistWorkspace(input.workspaceId, nextData)
+      return toSummary(saved)
+    })
   }
 
   async deleteCredential(workspaceId: WorkspaceId, entryId: string): Promise<PasswordVaultStatus> {
-    const data = await this.loadWorkspace(workspaceId)
-    const nextEntries = data.entries.filter((e) => e.id !== entryId)
-    if (nextEntries.length !== data.entries.length) {
-      data.entries = nextEntries
-      await this.persistWorkspace(workspaceId, data)
-    }
-    return {
-      available: this.isAvailable(),
-      entries: sortByRecency(data.entries).map(toSummary),
-      neverSaveOrigins: [...data.neverSaveOrigins],
-    }
+    return this.withWorkspaceWriteLock(workspaceId, async () => {
+      const current = await this.loadWorkspace(workspaceId)
+      const nextEntries = current.entries.filter((e) => e.id !== entryId)
+      if (nextEntries.length !== current.entries.length) {
+        const nextData: WorkspaceVaultData = {
+          ...cloneWorkspaceData(current),
+          entries: nextEntries.map((entry) => ({ ...entry })),
+        }
+        await this.persistWorkspace(workspaceId, nextData)
+        return {
+          available: this.isAvailable(),
+          entries: sortByRecency(nextData.entries).map(toSummary),
+          neverSaveOrigins: [...nextData.neverSaveOrigins],
+        }
+      }
+      return {
+        available: this.isAvailable(),
+        entries: sortByRecency(current.entries).map(toSummary),
+        neverSaveOrigins: [...current.neverSaveOrigins],
+      }
+    })
   }
 
   async addNeverSaveOrigin(workspaceId: WorkspaceId, rawUrl: string): Promise<void> {
     if (!this.cipher) return
     const norm = normalizeCredentialOrigin(rawUrl)
     if (!norm) return
-    const data = await this.loadWorkspace(workspaceId)
-    if (!data.neverSaveOrigins.includes(norm.origin)) {
-      data.neverSaveOrigins.push(norm.origin)
-      await this.persistWorkspace(workspaceId, data)
-    }
+    await this.withWorkspaceWriteLock(workspaceId, async () => {
+      const current = await this.loadWorkspace(workspaceId)
+      if (!current.neverSaveOrigins.includes(norm.origin)) {
+        const nextData = cloneWorkspaceData(current)
+        nextData.neverSaveOrigins.push(norm.origin)
+        await this.persistWorkspace(workspaceId, nextData)
+      }
+    })
   }
 
   async removeNeverSaveOrigin(
     workspaceId: WorkspaceId,
     origin: string,
   ): Promise<PasswordVaultStatus> {
-    const data = await this.loadWorkspace(workspaceId)
-    const next = data.neverSaveOrigins.filter((o) => o !== origin)
-    if (next.length !== data.neverSaveOrigins.length) {
-      data.neverSaveOrigins = next
-      await this.persistWorkspace(workspaceId, data)
-    }
-    return {
-      available: this.isAvailable(),
-      entries: sortByRecency(data.entries).map(toSummary),
-      neverSaveOrigins: [...data.neverSaveOrigins],
-    }
+    return this.withWorkspaceWriteLock(workspaceId, async () => {
+      const current = await this.loadWorkspace(workspaceId)
+      const next = current.neverSaveOrigins.filter((o) => o !== origin)
+      if (next.length !== current.neverSaveOrigins.length) {
+        const nextData: WorkspaceVaultData = {
+          ...cloneWorkspaceData(current),
+          neverSaveOrigins: next,
+        }
+        await this.persistWorkspace(workspaceId, nextData)
+        return {
+          available: this.isAvailable(),
+          entries: sortByRecency(nextData.entries).map(toSummary),
+          neverSaveOrigins: [...nextData.neverSaveOrigins],
+        }
+      }
+      return {
+        available: this.isAvailable(),
+        entries: sortByRecency(current.entries).map(toSummary),
+        neverSaveOrigins: [...current.neverSaveOrigins],
+      }
+    })
   }
 
   async getDecryptedCredential(
@@ -364,21 +471,29 @@ export class PasswordVault {
 
   async touchLastUsed(workspaceId: WorkspaceId, entryId: string): Promise<void> {
     if (!this.cipher) return
-    let data: WorkspaceVaultData
-    try {
-      data = await this.loadWorkspace(workspaceId)
-    } catch (err) {
-      if (err instanceof PasswordVaultLockedError) return
-      throw err
-    }
-    const found = data.entries.find((e) => e.id === entryId && e.workspaceId === workspaceId)
-    if (!found) return
-    found.lastUsedAt = Date.now()
-    await this.persistWorkspace(workspaceId, data).catch(() => undefined)
+    await this.withWorkspaceWriteLock(workspaceId, async () => {
+      let data: WorkspaceVaultData
+      try {
+        data = await this.loadWorkspace(workspaceId)
+      } catch (err) {
+        if (err instanceof PasswordVaultLockedError) return
+        throw err
+      }
+      if (!data.entries.some((e) => e.id === entryId && e.workspaceId === workspaceId)) {
+        return
+      }
+      const nextData = cloneWorkspaceData(data)
+      const found = nextData.entries.find((e) => e.id === entryId && e.workspaceId === workspaceId)
+      if (!found) return
+      found.lastUsedAt = Date.now()
+      await this.persistWorkspace(workspaceId, nextData).catch(() => undefined)
+    })
   }
 
   async clearWorkspace(workspaceId: WorkspaceId): Promise<void> {
-    this.cache.delete(workspaceId)
-    await rm(this.getFilePath(workspaceId), { force: true }).catch(() => undefined)
+    await this.withWorkspaceWriteLock(workspaceId, async () => {
+      this.cache.delete(workspaceId)
+      await rm(this.getFilePath(workspaceId), { force: true }).catch(() => undefined)
+    })
   }
 }

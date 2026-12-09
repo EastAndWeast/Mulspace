@@ -52,6 +52,7 @@ function normalizePersistedTab(tab: Tab): Tab {
 }
 
 export const CURRENT_SEARCH_ENGINE_DEFAULT_VERSION = 2
+export const CURRENT_WEBRTC_POLICY_DEFAULT_VERSION = 2
 
 export function createDefaultAppSettings(): AppSettings {
   return {
@@ -65,6 +66,7 @@ export function createDefaultAppSettings(): AppSettings {
     autoDownloadUpdates: true,
     defaultSearchEngine: 'baidu',
     searchEngineDefaultVersion: CURRENT_SEARCH_ENGINE_DEFAULT_VERSION,
+    webrtcPolicyDefaultVersion: CURRENT_WEBRTC_POLICY_DEFAULT_VERSION,
     mcpHost: {
       enabled: false,
       port: 0,
@@ -104,7 +106,7 @@ function createInitialSeedState(now = Date.now()): PersistedBrowserState {
     seedColor: '#1F5AE0',
     partition: 'persist:ws-ws_default_1',
     isolation: {
-      webrtcPolicy: 'disable_non_proxied_udp',
+      webrtcPolicy: 'default',
     },
     proxy: {
       mode: 'system',
@@ -375,11 +377,15 @@ export class JsonStorageRepository implements IStorageRepository {
     const isLegacySearchDefault =
       typeof rawSettings?.searchEngineDefaultVersion !== 'number' ||
       rawSettings.searchEngineDefaultVersion < CURRENT_SEARCH_ENGINE_DEFAULT_VERSION
+    const isLegacyWebRtcDefault =
+      typeof rawSettings?.webrtcPolicyDefaultVersion !== 'number' ||
+      rawSettings.webrtcPolicyDefaultVersion < CURRENT_WEBRTC_POLICY_DEFAULT_VERSION
 
     const mergedSettings: AppSettings = {
       ...defaults,
       ...(rawSettings ?? {}),
       searchEngineDefaultVersion: CURRENT_SEARCH_ENGINE_DEFAULT_VERSION,
+      webrtcPolicyDefaultVersion: CURRENT_WEBRTC_POLICY_DEFAULT_VERSION,
       mcpHost: {
         ...defaults.mcpHost,
         ...(rawSettings?.mcpHost ?? {}),
@@ -403,11 +409,28 @@ export class JsonStorageRepository implements IStorageRepository {
       }
     }
 
+    const migratedWorkspaces = isLegacyWebRtcDefault
+      ? parsed.workspaces.map((ws) => {
+          const proxyMode = ws.proxy?.mode
+          const usesWorkspaceProxy = proxyMode === 'custom' || proxyMode === 'managed-node'
+          if (!usesWorkspaceProxy && ws.isolation?.webrtcPolicy === 'disable_non_proxied_udp') {
+            return {
+              ...ws,
+              isolation: {
+                ...ws.isolation,
+                webrtcPolicy: 'default' as const,
+              },
+            }
+          }
+          return ws
+        })
+      : parsed.workspaces
+
     const state = this.decryptSecretsFromDisk({
       schemaVersion: 1,
-      workspaces: parsed.workspaces,
+      workspaces: migratedWorkspaces,
       tabsByWorkspace: this.normalizeLoadedTabsByWorkspace(parsed.tabsByWorkspace),
-      lastActiveWorkspaceId: parsed.lastActiveWorkspaceId ?? parsed.workspaces[0]!.id,
+      lastActiveWorkspaceId: parsed.lastActiveWorkspaceId ?? migratedWorkspaces[0]!.id,
       settings: mergedSettings,
       proxySubscriptions: parsed.proxySubscriptions ?? [],
       proxyNodes: parsed.proxyNodes ?? [],
@@ -418,7 +441,7 @@ export class JsonStorageRepository implements IStorageRepository {
       multab: mergedMultab,
     })
 
-    return { state, migrated: isLegacySearchDefault }
+    return { state, migrated: isLegacySearchDefault || isLegacyWebRtcDefault }
   }
 
   private parseStateJson(raw: string): PersistedBrowserState | null {

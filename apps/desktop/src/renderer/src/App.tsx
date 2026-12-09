@@ -355,6 +355,8 @@ export function App() {
   const [originPasswordCount, setOriginPasswordCount] = useState(0)
   const [pendingPasswordPrompt, setPendingPasswordPrompt] = useState<PasswordSavePrompt | null>(null)
   const [promptUsername, setPromptUsername] = useState('')
+  const [savingPasswordPrompt, setSavingPasswordPrompt] = useState(false)
+  const savingPasswordPromptRef = useRef(false)
   const [passwordRefreshSeq, setPasswordRefreshSeq] = useState(0)
   const [chromeToast, setChromeToast] = useState<string | null>(null)
   const [recording, setRecording] = useState(false)
@@ -2097,16 +2099,27 @@ export function App() {
                 />
                 <Button
                   variant="filled"
+                  disabled={savingPasswordPrompt}
                   onClick={async () => {
-                    const saved = await window.browserApi.acceptPasswordPrompt(
-                      activePasswordPrompt.promptId,
-                      promptUsername,
-                    )
-                    if (saved) {
-                      setPasswordRefreshSeq((n) => n + 1)
-                      showChromeToast(
-                        `已加密保存「${saved.username || saved.host}」到当前工作区`,
+                    if (savingPasswordPromptRef.current) return
+                    savingPasswordPromptRef.current = true
+                    setSavingPasswordPrompt(true)
+                    try {
+                      const saved = await window.browserApi.acceptPasswordPrompt(
+                        activePasswordPrompt.promptId,
+                        promptUsername,
                       )
+                      if (saved) {
+                        setPasswordRefreshSeq((n) => n + 1)
+                        showChromeToast(
+                          `已加密保存「${saved.username || saved.host}」到当前工作区`,
+                        )
+                      }
+                    } catch (err) {
+                      showChromeToast(formatIpcError(err))
+                    } finally {
+                      savingPasswordPromptRef.current = false
+                      setSavingPasswordPrompt(false)
                     }
                   }}
                 >
@@ -2996,9 +3009,13 @@ export function App() {
               if (res.ok) {
                 setPasswordsOpen(false)
                 setPasswordRefreshSeq((n) => n + 1)
-                showChromeToast(
-                  res.filledUsername ? '已填充账号与密码' : '已填充密码',
-                )
+                const msg =
+                  res.filledUsername && res.filledPassword
+                    ? '已填充账号与密码'
+                    : res.filledUsername
+                      ? '已填充账号'
+                      : '已填充密码'
+                showChromeToast(msg)
               } else {
                 showChromeToast(res.error || '当前页面无法填充密码')
               }

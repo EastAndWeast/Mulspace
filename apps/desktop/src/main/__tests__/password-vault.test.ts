@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rename, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -174,5 +174,137 @@ describe('PasswordVault', () => {
     })
     const recovered = await v2.listStatus('ws_lock')
     expect(recovered.entries.map((e) => e.username).sort()).toEqual(['alice', 'bob'])
+  })
+
+  it('does not mutate cached entries when persistence fails', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-pw-fail-'))
+    tempDirs.push(dir)
+
+    const vault = new PasswordVault(dir, TEST_CIPHER, {
+      rename: async () => {
+        const err = new Error('disk full') as NodeJS.ErrnoException
+        err.code = 'ENOSPC'
+        throw err
+      },
+    })
+
+    await expect(
+      vault.saveCredential({
+        workspaceId: 'ws_fail',
+        origin: 'https://example.com',
+        username: 'alice',
+        password: 'Password!1',
+      }),
+    ).rejects.toThrow('disk full')
+
+    const status = await vault.listStatus('ws_fail')
+    expect(status.entries).toHaveLength(0)
+  })
+
+  it('retries transient EPERM/EBUSY rename locks and succeeds without leaking temp files', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-pw-retry-'))
+    tempDirs.push(dir)
+
+    let attempts = 0
+    const sleepCalls: number[] = []
+    const vault = new PasswordVault(dir, TEST_CIPHER, {
+      rename: async (oldPath, newPath) => {
+        attempts += 1
+        if (attempts <= 2) {
+          const err = new Error('file locked by AV') as NodeJS.ErrnoException
+          err.code = attempts === 1 ? 'EPERM' : 'EBUSY'
+          throw err
+        }
+        return rename(oldPath, newPath)
+      },
+      sleep: async (ms) => {
+        sleepCalls.push(ms)
+      },
+    })
+
+    const saved = await vault.saveCredential({
+      workspaceId: 'ws_retry',
+      origin: 'https://login.example.com',
+      username: 'alice',
+      password: 'Password!Retry',
+    })
+
+    expect(saved.username).toBe('alice')
+    expect(attempts).toBe(3)
+    expect(sleepCalls).toEqual([40, 80])
+    const files = await readdir(dir)
+    expect(files).toEqual(['passwords-ws_retry.enc'])
+  })
+
+  it('falls back to direct write when rename keeps hitting EPERM and cleans up temp file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-pw-fallback-'))
+    tempDirs.push(dir)
+
+    let attempts = 0
+    const sleepCalls: number[] = []
+    const vault = new PasswordVault(dir, TEST_CIPHER, {
+      rename: async () => {
+        attempts += 1
+        const err = new Error('persistent EPERM') as NodeJS.ErrnoException
+        err.code = 'EPERM'
+        throw err
+      },
+      sleep: async (ms) => {
+        sleepCalls.push(ms)
+      },
+    })
+
+    const saved = await vault.saveCredential({
+      workspaceId: 'ws_fallback',
+      origin: 'https://login.example.com',
+      username: 'bob',
+      password: 'Password!Fallback',
+    })
+
+    expect(saved.username).toBe('bob')
+    expect(attempts).toBe(5)
+    expect(sleepCalls).toEqual([40, 80, 160, 320])
+    const files = await readdir(dir)
+    expect(files).toEqual(['passwords-ws_fallback.enc'])
+
+    const reloaded = new PasswordVault(dir, TEST_CIPHER)
+    const status = await reloaded.listStatus('ws_fallback')
+    expect(status.entries).toHaveLength(1)
+    expect(status.entries[0]!.username).toBe('bob')
+  })
+
+  it('serializes concurrent saves on the same workspace and truncates long titles', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-pw-conc-'))
+    tempDirs.push(dir)
+
+    const vault = new PasswordVault(dir, TEST_CIPHER)
+    const longTitle = 'T'.repeat(400)
+
+    const results = await Promise.all([
+      vault.saveCredential({
+        workspaceId: 'ws_conc',
+        origin: 'https://one.example.com',
+        username: 'user1',
+        password: 'Password!1',
+        title: longTitle,
+      }),
+      vault.saveCredential({
+        workspaceId: 'ws_conc',
+        origin: 'https://two.example.com',
+        username: 'user2',
+        password: 'Password!2',
+      }),
+      vault.saveCredential({
+        workspaceId: 'ws_conc',
+        origin: 'https://three.example.com',
+        username: 'user3',
+        password: 'Password!3',
+      }),
+    ])
+
+    expect(results[0]!.title?.length).toBe(256)
+    const reloaded = new PasswordVault(dir, TEST_CIPHER)
+    const status = await reloaded.listStatus('ws_conc')
+    expect(status.entries.map((e) => e.username).sort()).toEqual(['user1', 'user2', 'user3'])
   })
 })

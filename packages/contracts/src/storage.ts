@@ -22,6 +22,7 @@ export interface AppSettings {
   autoDownloadUpdates: boolean
   defaultSearchEngine: SearchEngineId
   searchEngineDefaultVersion?: number
+  webrtcPolicyDefaultVersion?: number
   captureSaveDir?: string
   translateTargetLang?: string
   translateMode?: TranslatePageMode

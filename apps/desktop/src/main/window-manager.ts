@@ -20,6 +20,7 @@ import {
   type SearchEngineId,
   type Tab,
   type TabId,
+  type TabPasswordAutofillList,
   type TabSnapshot,
   type TabZoomMode,
   type TranslatePageMode,
@@ -3150,8 +3151,65 @@ export class BrowserWindowManager
       origin: pending.prompt.origin,
       username,
       password: pending.password,
-      title: tab?.title,
+      title: tab?.title?.trim().slice(0, 256) || undefined,
     })
+  }
+
+  private resolveTrustedTabOrigin(
+    sender: WebContents,
+    senderFrame: WebFrameMain | null,
+  ): {
+    workspaceId: WorkspaceId
+    tabId: TabId
+    norm: { origin: string; host: string; isInsecureHttp: boolean }
+  } | null {
+    if (sender.isDestroyed()) return null
+    if (!senderFrame || senderFrame !== sender.mainFrame) return null
+    if (!this.passwordVault.isAvailable()) return null
+
+    const tabId = this.webContentsIdToTabId.get(sender.id)
+    if (!tabId) return null
+    const workspaceId = this.tabIdToWorkspaceId.get(tabId)
+    if (!workspaceId) return null
+    if (this.pendingCertErrors.has(tabId)) return null
+
+    const norm = normalizeCredentialOrigin(sender.getURL())
+    if (!norm) return null
+    const currentHost = norm.host.replace(/:\d+$/, '').toLowerCase()
+    if (this.allowedInsecureCertByTab.get(tabId)?.hostname === currentHost) {
+      return null
+    }
+    return { workspaceId, tabId, norm }
+  }
+
+  async listPasswordAutofillForSender(
+    sender: WebContents,
+    senderFrame: WebFrameMain | null,
+  ): Promise<TabPasswordAutofillList> {
+    const ctx = this.resolveTrustedTabOrigin(sender, senderFrame)
+    if (!ctx) {
+      return { workspaceName: '', entries: [] }
+    }
+    const entries = await this.passwordVault.listForOrigin(ctx.workspaceId, ctx.norm.origin)
+    const workspaceName = this.workspaceService.get(ctx.workspaceId)?.name ?? '当前工作区'
+    return { workspaceName, entries }
+  }
+
+  async fillPasswordAutofillForSender(
+    sender: WebContents,
+    senderFrame: WebFrameMain | null,
+    entryId: string,
+  ): Promise<PasswordFillResult> {
+    const ctx = this.resolveTrustedTabOrigin(sender, senderFrame)
+    if (!ctx) {
+      return {
+        ok: false,
+        filledUsername: false,
+        filledPassword: false,
+        error: '当前页面状态不允许自动填充密码',
+      }
+    }
+    return this.fillPasswordIntoTab(ctx.workspaceId, ctx.tabId, entryId)
   }
 
   async dismissPasswordPrompt(promptId: string, neverForOrigin = false): Promise<void> {
@@ -3249,28 +3307,29 @@ export class BrowserWindowManager
         el.dispatchEvent(new Event('input', { bubbles: true }));
         el.dispatchEvent(new Event('change', { bubbles: true }));
       };
-      const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isEditableVisible);
-      const pwEl = pwInputs[0];
-      if (!pwEl) {
-        return { ok: false, filledUsername: false, filledPassword: false, error: '当前页面未检测到可输入的密码框' };
-      }
-      let filledUsername = false;
-      if (user) {
-        const scope = pwEl.form || document;
+      const isUsernameCandidateEl = (inp) => {
+        if (!isEditableVisible(inp)) return false;
+        const t = (inp.getAttribute('type') || 'text').toLowerCase();
+        if (!['', 'text', 'email', 'tel'].includes(t)) return false;
+        const role = (inp.getAttribute('role') || '').toLowerCase();
+        if (role === 'searchbox') return false;
+        const auto = (inp.getAttribute('autocomplete') || '').toLowerCase();
+        if (auto === 'one-time-code') return false;
+        const hint = [inp.name, inp.id, inp.placeholder, inp.getAttribute('aria-label') || '', auto].join(' ');
+        if (/otp|captcha|code|verify|sms|totp|search|query|keyword|filter|搜索|查找/i.test(hint)) return false;
+        return true;
+      };
+      const isPasswordCandidateEl = (inp) =>
+        Boolean(inp && inp.tagName === 'INPUT' && (inp.getAttribute('type') || '').toLowerCase() === 'password' && isEditableVisible(inp));
+      const findBestUsernameEl = (scope, beforeEl) => {
         const allInputs = Array.from(scope.querySelectorAll('input'));
-        const pwIdx = allInputs.indexOf(pwEl);
+        const limitIdx = beforeEl ? allInputs.indexOf(beforeEl) : -1;
         const candidates = [];
         for (let i = 0; i < allInputs.length; i += 1) {
           const inp = allInputs[i];
-          if (inp === pwEl) continue;
-          if (pwIdx >= 0 && i > pwIdx) continue;
-          if (!isEditableVisible(inp)) continue;
-          const t = (inp.getAttribute('type') || 'text').toLowerCase();
-          if (!['', 'text', 'email', 'tel', 'search'].includes(t)) continue;
-          const auto = (inp.getAttribute('autocomplete') || '').toLowerCase();
-          if (auto === 'one-time-code') continue;
-          const hint = [inp.name, inp.id, inp.placeholder, inp.getAttribute('aria-label') || '', auto].join(' ');
-          if (/otp|captcha|code|verify|sms|totp/i.test(hint)) continue;
+          if (beforeEl && inp === beforeEl) continue;
+          if (limitIdx >= 0 && i > limitIdx) continue;
+          if (!isUsernameCandidateEl(inp)) continue;
           candidates.push(inp);
         }
         const preferred = candidates.find((inp) => {
@@ -3278,14 +3337,56 @@ export class BrowserWindowManager
           const t = (inp.getAttribute('type') || '').toLowerCase();
           return auto.includes('username') || auto.includes('email') || t === 'email';
         });
-        const userEl = preferred || candidates[candidates.length - 1];
-        if (userEl) {
-          setNativeValue(userEl, user);
-          filledUsername = true;
+        return preferred || candidates[candidates.length - 1] || null;
+      };
+      const allPwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isEditableVisible);
+      const activeEl = document.activeElement instanceof HTMLInputElement ? document.activeElement : null;
+      let pwEl = null;
+      let userEl = null;
+
+      if (activeEl && isPasswordCandidateEl(activeEl)) {
+        pwEl = activeEl;
+        userEl = findBestUsernameEl(pwEl.form || document, pwEl);
+      } else if (activeEl && isUsernameCandidateEl(activeEl)) {
+        userEl = activeEl;
+        const scope = userEl.form || document;
+        const scopedPws = Array.from(scope.querySelectorAll('input[type="password"]')).filter(isEditableVisible);
+        const scopedInputs = Array.from(scope.querySelectorAll('input'));
+        const userIdx = scopedInputs.indexOf(userEl);
+        pwEl =
+          scopedPws.find((pw) => {
+            const idx = scopedInputs.indexOf(pw);
+            return userIdx < 0 || idx > userIdx;
+          }) ||
+          scopedPws[0] ||
+          allPwInputs[0] ||
+          null;
+      } else {
+        pwEl = allPwInputs[0] || null;
+        if (pwEl) {
+          userEl = findBestUsernameEl(pwEl.form || document, pwEl);
+        } else if (user) {
+          userEl = findBestUsernameEl(document, null);
         }
       }
-      setNativeValue(pwEl, pass);
-      return { ok: true, filledUsername, filledPassword: true };
+
+      if (!pwEl && (!user || !userEl)) {
+        return { ok: false, filledUsername: false, filledPassword: false, error: '当前页面未检测到可输入的账号或密码框' };
+      }
+      let filledUsername = false;
+      let filledPassword = false;
+      if (user && userEl) {
+        setNativeValue(userEl, user);
+        filledUsername = true;
+      }
+      if (pwEl) {
+        setNativeValue(pwEl, pass);
+        filledPassword = true;
+      }
+      if (!filledUsername && !filledPassword) {
+        return { ok: false, filledUsername: false, filledPassword: false, error: '当前页面未检测到可输入的账号或密码框' };
+      }
+      return { ok: true, filledUsername, filledPassword };
     })(${JSON.stringify(cred.entry.username)}, ${JSON.stringify(cred.password)}, ${JSON.stringify(cred.entry.origin)})`
 
     try {

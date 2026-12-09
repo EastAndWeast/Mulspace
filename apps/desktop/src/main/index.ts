@@ -1137,6 +1137,16 @@ function registerIpcHandlers(deps: {
   ipcMain.on(IPC_CHANNELS.TAB_PASSWORD_CANDIDATE, (event, payload: unknown) => {
     void windowManager.handleTabPasswordCandidate(event.sender, event.senderFrame, payload)
   })
+  rawHandle(IPC_CHANNELS.TAB_PASSWORD_AUTOFILL_LIST, (event) =>
+    windowManager.listPasswordAutofillForSender(event.sender, event.senderFrame),
+  )
+  rawHandle(IPC_CHANNELS.TAB_PASSWORD_AUTOFILL_FILL, (event, entryId: string) =>
+    windowManager.fillPasswordAutofillForSender(
+      event.sender,
+      event.senderFrame,
+      assertSafeId(entryId, 'entryId'),
+    ),
+  )
   ipcMain.on(IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_GET, (event) => {
     try {
       event.returnValue = windowManager.getNotificationPermissionForSender(
@@ -1147,7 +1157,7 @@ function registerIpcHandlers(deps: {
       event.returnValue = 'denied'
     }
   })
-  safeIpcHandle(IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_REQUEST, (event) =>
+  rawHandle(IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_REQUEST, (event) =>
     windowManager.requestNotificationPermissionForSender(event.sender, event.senderFrame),
   )
   safeIpcHandle(IPC_CHANNELS.PASSWORD_LIST, (_e, workspaceId: WorkspaceId) =>

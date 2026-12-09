@@ -44,3 +44,8 @@ export interface PasswordVaultStatus {
   entries: PasswordEntrySummary[]
   neverSaveOrigins: string[]
 }
+
+export interface TabPasswordAutofillList {
+  workspaceName: string
+  entries: PasswordEntrySummary[]
+}

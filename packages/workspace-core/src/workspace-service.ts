@@ -181,11 +181,15 @@ export class WorkspaceService implements IKernelModule {
 
     const now = Date.now()
     const id = `ws_${randomUUID().slice(0, 8)}`
+    const proxy = validateProxyBinding(input.proxy, { mode: 'system' })
+    const defaultWebRtcPolicy =
+      proxy.mode === 'custom' || proxy.mode === 'managed-node'
+        ? 'disable_non_proxied_udp'
+        : 'default'
     const isolation = validateIsolationInput(input.isolation, {
-      webrtcPolicy: 'disable_non_proxied_udp',
+      webrtcPolicy: defaultWebRtcPolicy,
       persistSessionCookies: true,
     })
-    const proxy = validateProxyBinding(input.proxy, { mode: 'system' })
 
     const workspace: Workspace = {
       id,

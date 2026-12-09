@@ -165,7 +165,7 @@ export function PasswordsDialog({
         origin: currentOrigin.origin,
         username: addUsername,
         password: addPassword,
-        title: activeTab?.title,
+        title: activeTab?.title ? activeTab.title.trim().slice(0, 256) : undefined,
       })
       setAddUsername('')
       setAddPassword('')

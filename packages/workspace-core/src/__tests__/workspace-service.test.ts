@@ -34,17 +34,22 @@ describe('WorkspaceService', () => {
 
     const wsA = await service.create({ name: 'Twitter 运营号 A', icon: '🐦', seedColor: '#1DA1F2' })
     const wsB = await service.create({ name: 'Twitter 运营号 B', icon: '🦉', seedColor: '#10B981' })
+    const wsProxied = await service.create({
+      name: '代理隔离空间',
+      proxy: { mode: 'custom', customUrl: 'http://127.0.0.1:7890' },
+    })
 
     expect(wsA.partition).toBe(`persist:ws-${wsA.id}`)
     expect(wsB.partition).toBe(`persist:ws-${wsB.id}`)
     expect(wsA.partition).not.toBe(wsB.partition)
-    expect(wsA.isolation.webrtcPolicy).toBe('disable_non_proxied_udp')
+    expect(wsA.isolation.webrtcPolicy).toBe('default')
+    expect(wsProxied.isolation.webrtcPolicy).toBe('disable_non_proxied_udp')
     expect(wsA.proxy.mode).toBe('system')
     expect(wsA.agentPolicy.allowCrossWorkspaceRead).toBe(false)
 
     // Reorder workspaces and verify order updates
-    const reordered = await service.reorder([wsB.id, wsA.id, initial[0]!.id])
-    expect(reordered.map((w) => w.id)).toEqual([wsB.id, wsA.id, initial[0]!.id])
+    const reordered = await service.reorder([wsB.id, wsA.id, initial[0]!.id, wsProxied.id])
+    expect(reordered.map((w) => w.id)).toEqual([wsB.id, wsA.id, initial[0]!.id, wsProxied.id])
 
     // Delete down to 1 workspace, then deleting the last one must throw
     for (const ws of service.list().slice(1)) {
@@ -76,7 +81,7 @@ describe('WorkspaceService', () => {
     await expect(
       service.update(ws.id, { isolation: { userAgent: { toString: 1 } as never } }),
     ).rejects.toThrow(/userAgent/)
-    expect(service.get(ws.id)?.isolation.webrtcPolicy).toBe('disable_non_proxied_udp')
+    expect(service.get(ws.id)?.isolation.webrtcPolicy).toBe('default')
     expect(service.get(ws.id)?.isolation.userAgent).toBeUndefined()
 
     const off = kernel.events.on('workspace:updated', () => {

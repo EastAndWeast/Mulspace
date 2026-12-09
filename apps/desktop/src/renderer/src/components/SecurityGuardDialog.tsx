@@ -64,7 +64,7 @@ export function SecurityGuardDialog({
   const [userAgent, setUserAgent] = useState('')
   const [uaPresetId, setUaPresetId] = useState('default')
   const [acceptLanguage, setAcceptLanguage] = useState('')
-  const [webrtcPolicy, setWebrtcPolicy] = useState<WebRtcPolicy>('disable_non_proxied_udp')
+  const [webrtcPolicy, setWebrtcPolicy] = useState<WebRtcPolicy>('default')
   const [persistSessionCookies, setPersistSessionCookies] = useState(true)
   const [busy, setBusy] = useState(false)
   const [confirmClearOpen, setConfirmClearOpen] = useState(false)
@@ -166,6 +166,9 @@ export function SecurityGuardDialog({
         <div className="wb-setting-row">
           <div className="wb-setting-row__main">
             <span className="wb-setting-row__title">防 IP 泄露（WebRTC）</span>
+            <span className="wb-setting-row__sub">
+              开启后将禁止 WebRTC 直连 UDP，可防止代理模式下泄露真实 IP；直连或系统网络下开启可能导致直播视频、监控画面或在线会议黑屏。
+            </span>
           </div>
           <button
             type="button"

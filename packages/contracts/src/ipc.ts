@@ -27,6 +27,7 @@ import type {
   PasswordSavePrompt,
   PasswordVaultStatus,
   SavePasswordCredentialInput,
+  TabPasswordAutofillList,
 } from './password.js'
 import type {
   ApplyCustomPackResult,
@@ -291,6 +292,8 @@ export const IPC_CHANNELS = {
   PASSWORD_PROMPT_DISMISS: 'wb:password:prompt-dismiss',
   PASSWORD_REMOVE_NEVER_SAVE: 'wb:password:remove-never-save',
   TAB_PASSWORD_CANDIDATE: 'wb:tab:password-candidate',
+  TAB_PASSWORD_AUTOFILL_LIST: 'wb:tab:password-autofill-list',
+  TAB_PASSWORD_AUTOFILL_FILL: 'wb:tab:password-autofill-fill',
   TAB_NOTIFICATION_PERMISSION_GET: 'wb:tab:notification-permission-get',
   TAB_NOTIFICATION_PERMISSION_REQUEST: 'wb:tab:notification-permission-request',
 } as const

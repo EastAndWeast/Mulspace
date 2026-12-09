@@ -311,4 +311,71 @@ describe('JsonStorageRepository', () => {
     expect(googleLoaded.settings.defaultSearchEngine).toBe('google')
     expect(googleLoaded.multab?.searchEngine).toBe('google')
   })
+
+  it('migrates legacy disable_non_proxied_udp default only for non-proxied workspaces', async () => {
+    const legacyDir = await createTempDir()
+    const seedRepo = new JsonStorageRepository(legacyDir)
+    const seeded = await seedRepo.loadState()
+    const baseWs = seeded.workspaces[0]!
+
+    const legacyPayload = {
+      ...seeded,
+      settings: {
+        ...seeded.settings,
+      },
+      workspaces: [
+        {
+          ...baseWs,
+          id: 'ws_system',
+          proxy: { mode: 'system' },
+          isolation: { webrtcPolicy: 'disable_non_proxied_udp' },
+        },
+        {
+          ...baseWs,
+          id: 'ws_direct',
+          proxy: { mode: 'direct' },
+          isolation: { webrtcPolicy: 'disable_non_proxied_udp' },
+        },
+        {
+          ...baseWs,
+          id: 'ws_custom',
+          proxy: { mode: 'custom', customUrl: 'http://127.0.0.1:7890' },
+          isolation: { webrtcPolicy: 'disable_non_proxied_udp' },
+        },
+        {
+          ...baseWs,
+          id: 'ws_managed',
+          proxy: { mode: 'managed-node', nodeId: 'node_1' },
+          isolation: { webrtcPolicy: 'disable_non_proxied_udp' },
+        },
+      ],
+    }
+    delete legacyPayload.settings.webrtcPolicyDefaultVersion
+    await writeFile(join(legacyDir, 'browser-state.json'), JSON.stringify(legacyPayload), 'utf8')
+
+    const migratedRepo = new JsonStorageRepository(legacyDir)
+    const migrated = await migratedRepo.loadState()
+    expect(migrated.settings.webrtcPolicyDefaultVersion).toBe(2)
+    expect(migrated.workspaces.find((w) => w.id === 'ws_system')?.isolation.webrtcPolicy).toBe('default')
+    expect(migrated.workspaces.find((w) => w.id === 'ws_direct')?.isolation.webrtcPolicy).toBe('default')
+    expect(migrated.workspaces.find((w) => w.id === 'ws_custom')?.isolation.webrtcPolicy).toBe(
+      'disable_non_proxied_udp',
+    )
+    expect(migrated.workspaces.find((w) => w.id === 'ws_managed')?.isolation.webrtcPolicy).toBe(
+      'disable_non_proxied_udp',
+    )
+
+    // Subsequent explicit user opt-in back to disable_non_proxied_udp on a system workspace is preserved
+    const updatedSystemWs = {
+      ...migrated.workspaces.find((w) => w.id === 'ws_system')!,
+      isolation: { webrtcPolicy: 'disable_non_proxied_udp' as const },
+    }
+    await migratedRepo.saveWorkspace(updatedSystemWs)
+    await migratedRepo.flushNow()
+
+    const reloaded = await new JsonStorageRepository(legacyDir).loadState()
+    expect(reloaded.workspaces.find((w) => w.id === 'ws_system')?.isolation.webrtcPolicy).toBe(
+      'disable_non_proxied_udp',
+    )
+  })
 })

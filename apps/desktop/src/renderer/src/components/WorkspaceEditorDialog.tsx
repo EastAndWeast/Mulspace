@@ -61,9 +61,6 @@ export function WorkspaceEditorDialog({
           name: name.trim(),
           icon,
           seedColor,
-          isolation: {
-            webrtcPolicy: 'disable_non_proxied_udp',
-          },
         })
       }
       onClose()
