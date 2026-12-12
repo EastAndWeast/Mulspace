@@ -100,8 +100,9 @@ import {
 } from './permission-policy.js'
 import { SessionCookieStore } from './session-cookie-store.js'
 import {
-  applyClientHintHeaders,
+  applyRequestUserAgentAndClientHints,
   precomputeClientHints,
+  resolveEffectiveUserAgentForUrl,
   resolveWindowOpenDecision,
   type PrecomputedClientHints,
 } from './user-agent.js'
@@ -289,6 +290,24 @@ export class BrowserWindowManager
     return next
   }
 
+  private syncWebContentsUserAgentForUrl(
+    wc: WebContents,
+    workspaceId: WorkspaceId,
+    targetUrl?: string,
+  ): void {
+    if (wc.isDestroyed()) return
+    const ws = this.workspaceService.get(workspaceId)
+    const baseUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
+    const nextUa = resolveEffectiveUserAgentForUrl(baseUa, targetUrl)
+    try {
+      if (wc.getUserAgent() !== nextUa) {
+        wc.setUserAgent(nextUa)
+      }
+    } catch {
+      // Ignore transient WebContents UA update error
+    }
+  }
+
   private scheduleTabLoadUrl(
     tabId: TabId,
     wc: WebContents,
@@ -299,6 +318,10 @@ export class BrowserWindowManager
     setImmediate(() => {
       if (wc.isDestroyed()) return
       if (this.tabNavSeq.get(tabId) !== seq) return
+      const wsId = this.tabIdToWorkspaceId.get(tabId)
+      if (wsId) {
+        this.syncWebContentsUserAgentForUrl(wc, wsId, targetUrl)
+      }
       if (options?.stopFirst) {
         try {
           wc.stop()
@@ -491,7 +514,9 @@ export class BrowserWindowManager
           if (wsId !== workspace.id) continue
           const view = this.tabViews.get(tabId)
           if (view && !view.webContents.isDestroyed()) {
-            view.webContents.setUserAgent(ua)
+            view.webContents.setUserAgent(
+              resolveEffectiveUserAgentForUrl(ua, view.webContents.getURL()),
+            )
             view.webContents.setWebRTCIPHandlingPolicy(workspace.isolation.webrtcPolicy)
           }
         }
@@ -1524,7 +1549,7 @@ export class BrowserWindowManager
 
     view.webContents.setWebRTCIPHandlingPolicy(workspace.isolation.webrtcPolicy)
     view.webContents.setAudioMuted(Boolean(tab.muted))
-    view.webContents.setUserAgent(effectiveUa)
+    view.webContents.setUserAgent(resolveEffectiveUserAgentForUrl(effectiveUa, initialUrl))
 
     this.tabViews.set(tab.id, view)
     this.webContentsIdToTabId.set(view.webContents.id, tab.id)
@@ -2145,10 +2170,22 @@ export class BrowserWindowManager
 
     ses.webRequest.onBeforeSendHeaders((details, callback) => {
       try {
+        const ws = this.workspaceService.get(workspaceId)
+        const baseUa = ws?.isolation.userAgent?.trim() || this.getDefaultUserAgent()
+        const webContentsUrl =
+          details.webContents && !details.webContents.isDestroyed()
+            ? details.webContents.getURL()
+            : undefined
         callback({
-          requestHeaders: applyClientHintHeaders(
+          requestHeaders: applyRequestUserAgentAndClientHints(
             details.requestHeaders,
+            baseUa,
             this.getClientHintsForWorkspace(workspaceId),
+            {
+              requestUrl: details.url,
+              webContentsUrl,
+              referrer: details.referrer,
+            },
           ),
         })
       } catch {
@@ -2384,6 +2421,9 @@ export class BrowserWindowManager
         )
         return
       }
+      if (resolvedWorkspace) {
+        this.syncWebContentsUserAgentForUrl(activeView.webContents, resolvedWorkspace.id, targetUrl)
+      }
       this.bumpTabNavSeq(tabId)
       void activeView.webContents.loadURL(targetUrl).catch(() => undefined)
     }
@@ -2415,6 +2455,10 @@ export class BrowserWindowManager
     this.bumpTabNavSeq(tabId)
     const failedUrl = this.failedTabUrls.get(tabId)
     if (failedUrl && view.webContents.getURL().startsWith('data:text/html')) {
+      const wsId = this.tabIdToWorkspaceId.get(tabId)
+      if (wsId) {
+        this.syncWebContentsUserAgentForUrl(view.webContents, wsId, failedUrl)
+      }
       void view.webContents
         .loadURL(
           failedUrl,
@@ -4116,13 +4160,18 @@ export class BrowserWindowManager
 
     if (childWc && !childWc.isDestroyed()) {
       try {
-        childWc.setUserAgent(effectiveUa)
+        childWc.setUserAgent(resolveEffectiveUserAgentForUrl(effectiveUa, initialUrl))
         if (ws?.isolation.webrtcPolicy) {
           childWc.setWebRTCIPHandlingPolicy(ws.isolation.webrtcPolicy)
         }
       } catch {
         // Ignore transient WebContents setup error
       }
+      childWc.on('did-start-navigation', (details) => {
+        if (details.isMainFrame && details.url && !details.url.startsWith('data:')) {
+          this.syncWebContentsUserAgentForUrl(childWc, workspaceId, details.url)
+        }
+      })
       childWc.on('will-navigate', (event, navUrl) => {
         if (navUrl.startsWith('data:text/html')) return
         if (!isSafeWebNavigationUrl(navUrl, { allowAboutBlank: true, allowBlob: true })) {
@@ -4152,6 +4201,7 @@ export class BrowserWindowManager
             loadDeferredPopupHtml(html)
             return
           }
+          this.syncWebContentsUserAgentForUrl(childWc, workspaceId, navUrl)
         }
         updateOriginBar(navUrl)
       })
@@ -4175,6 +4225,10 @@ export class BrowserWindowManager
             navUrl,
             childWc.getURL(),
           )
+          return
+        }
+        if (/^https?:\/\//i.test(navUrl)) {
+          this.syncWebContentsUserAgentForUrl(childWc, workspaceId, navUrl)
         }
       })
       childWc.on('did-navigate', (_e, navUrl) => updateOriginBar(navUrl))
@@ -4310,6 +4364,7 @@ export class BrowserWindowManager
     wc.on('did-start-navigation', (details) => {
       if (details.isMainFrame && details.url && !details.url.startsWith('data:')) {
         this.bumpTabNavSeq(tabId)
+        this.syncWebContentsUserAgentForUrl(wc, workspaceId, details.url)
       }
     })
 
@@ -4440,7 +4495,9 @@ export class BrowserWindowManager
         if (blockReason) {
           event.preventDefault()
           this.renderProxyBlockedErrorPage(workspaceId, tabId, wc, navUrl, blockReason)
+          return
         }
+        this.syncWebContentsUserAgentForUrl(wc, workspaceId, navUrl)
       }
     })
 
@@ -4459,7 +4516,12 @@ export class BrowserWindowManager
         }
         return
       }
-      if (!this.isTabAiGuarded(tabId)) return
+      if (!this.isTabAiGuarded(tabId)) {
+        if (/^https?:\/\//i.test(navUrl)) {
+          this.syncWebContentsUserAgentForUrl(wc, workspaceId, navUrl)
+        }
+        return
+      }
       if (!/^https?:\/\//i.test(navUrl)) {
         event.preventDefault()
         return
@@ -4467,10 +4529,13 @@ export class BrowserWindowManager
       try {
         if (isBlockedPrivateOrLocalHost(new URL(navUrl).hostname)) {
           event.preventDefault()
+          return
         }
       } catch {
         event.preventDefault()
+        return
       }
+      this.syncWebContentsUserAgentForUrl(wc, workspaceId, navUrl)
     })
 
     wc.on('did-navigate', () => syncNav(false))

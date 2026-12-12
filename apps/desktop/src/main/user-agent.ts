@@ -115,6 +115,73 @@ const OAUTH_POPUP_HOSTS = new Set([
   'login.live.com',
 ])
 
+const GOOGLE_SIGNIN_COMPAT_HOSTS = new Set([
+  'accounts.google.com',
+  'accounts.youtube.com',
+])
+
+const FIREFOX_UA_WINDOWS =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0'
+const FIREFOX_UA_MAC =
+  'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0'
+const FIREFOX_UA_LINUX =
+  'Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0'
+
+export function isGoogleSignInCompatUrl(rawUrl?: string): boolean {
+  if (!rawUrl) return false
+  try {
+    const parsed = new URL(rawUrl)
+    return parsed.protocol === 'https:' && GOOGLE_SIGNIN_COMPAT_HOSTS.has(parsed.hostname.toLowerCase())
+  } catch {
+    return false
+  }
+}
+
+export function buildPlatformFirefoxUserAgent(baseUa: string): string {
+  if (/Firefox\/\d+/i.test(baseUa) && !/Chrome\/|Edg\//i.test(baseUa)) {
+    return baseUa
+  }
+  if (/Windows NT/i.test(baseUa)) return FIREFOX_UA_WINDOWS
+  if (/Macintosh|Mac OS X/i.test(baseUa)) return FIREFOX_UA_MAC
+  return FIREFOX_UA_LINUX
+}
+
+export function resolveEffectiveUserAgentForUrl(
+  workspaceBaseUa: string,
+  targetUrl?: string,
+): string {
+  return isGoogleSignInCompatUrl(targetUrl)
+    ? buildPlatformFirefoxUserAgent(workspaceBaseUa)
+    : workspaceBaseUa
+}
+
+export function applyRequestUserAgentAndClientHints(
+  requestHeaders: Record<string, string>,
+  workspaceBaseUa: string,
+  workspaceHints: PrecomputedClientHints,
+  contextUrls: {
+    requestUrl?: string
+    webContentsUrl?: string
+    referrer?: string
+  },
+): Record<string, string> {
+  const needsGoogleCompat =
+    isGoogleSignInCompatUrl(contextUrls.requestUrl) ||
+    isGoogleSignInCompatUrl(contextUrls.webContentsUrl) ||
+    isGoogleSignInCompatUrl(contextUrls.referrer)
+
+  if (!needsGoogleCompat) {
+    return applyClientHintHeaders(requestHeaders, workspaceHints)
+  }
+
+  const stripped = applyClientHintHeaders(requestHeaders, { isFirefox: true })
+  const next = stripped === requestHeaders ? { ...requestHeaders } : stripped
+  const uaKey =
+    Object.keys(next).find((k) => k.toLowerCase() === 'user-agent') ?? 'User-Agent'
+  next[uaKey] = buildPlatformFirefoxUserAgent(workspaceBaseUa)
+  return next
+}
+
 export function isStrictOAuthPopupUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl)

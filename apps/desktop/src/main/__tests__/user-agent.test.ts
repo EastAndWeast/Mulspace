@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import {
   applyClientHintHeaders,
+  applyRequestUserAgentAndClientHints,
   buildCleanChromeUserAgent,
+  isGoogleSignInCompatUrl,
   parseAuthPopupOptions,
+  precomputeClientHints,
+  resolveEffectiveUserAgentForUrl,
   resolveWindowOpenDecision,
 } from '../user-agent.js'
 
@@ -263,5 +267,73 @@ describe('resolveWindowOpenDecision', () => {
       action: 'external',
       url: 'mailto:support@example.com',
     })
+  })
+})
+
+describe('Google Sign-In UA compatibility helpers', () => {
+  const winChromeUa =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
+  const macChromeUa =
+    'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
+  const linuxChromeUa =
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'
+
+  it('matches only HTTPS Google Sign-In hosts', () => {
+    expect(isGoogleSignInCompatUrl('https://accounts.google.com/v3/signin/identifier')).toBe(true)
+    expect(isGoogleSignInCompatUrl('https://accounts.youtube.com/accounts/SetSID')).toBe(true)
+    expect(isGoogleSignInCompatUrl('http://accounts.google.com/v3/signin/identifier')).toBe(false)
+    expect(isGoogleSignInCompatUrl('https://www.google.com/search?q=mulspace')).toBe(false)
+    expect(isGoogleSignInCompatUrl('https://accounts.google.com.evil.example/')).toBe(false)
+  })
+
+  it('switches to platform-matched Firefox UA on Google Sign-In and restores Chrome UA elsewhere', () => {
+    expect(
+      resolveEffectiveUserAgentForUrl(winChromeUa, 'https://accounts.google.com/v3/signin/identifier'),
+    ).toContain('Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0')
+    expect(
+      resolveEffectiveUserAgentForUrl(macChromeUa, 'https://accounts.google.com/o/oauth2/v2/auth'),
+    ).toContain('Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0')
+    expect(
+      resolveEffectiveUserAgentForUrl(linuxChromeUa, 'https://accounts.google.com/'),
+    ).toContain('X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0')
+    expect(resolveEffectiveUserAgentForUrl(winChromeUa, 'https://www.google.com/')).toBe(winChromeUa)
+  })
+
+  it('overrides User-Agent and strips Sec-CH-UA headers on Google Sign-In requests/subresources', () => {
+    const hints = precomputeClientHints(winChromeUa)
+
+    const onGoogle = applyRequestUserAgentAndClientHints(
+      {
+        'user-agent': winChromeUa,
+        'Sec-CH-UA': '"Chromium";v="146"',
+        'Sec-CH-UA-Platform': '"Windows"',
+        'Sec-CH-UA-Mobile': '?0',
+        Accept: 'text/html',
+      },
+      winChromeUa,
+      hints,
+      { requestUrl: 'https://accounts.google.com/v3/signin/_/lookup' },
+    )
+    expect(onGoogle['user-agent']).toContain('Firefox/136.0')
+    expect(onGoogle['Sec-CH-UA']).toBeUndefined()
+    expect(onGoogle['Sec-CH-UA-Platform']).toBeUndefined()
+    expect(onGoogle['Sec-CH-UA-Mobile']).toBeUndefined()
+    expect(onGoogle.Accept).toBe('text/html')
+
+    const onNormal = applyRequestUserAgentAndClientHints(
+      {
+        'User-Agent': winChromeUa,
+        'Sec-CH-UA': '"Chromium";v="146", "Not:A-Brand";v="24"',
+        'Sec-CH-UA-Platform': '"Linux"',
+      },
+      winChromeUa,
+      hints,
+      { requestUrl: 'https://www.google.com/search?q=test' },
+    )
+    expect(onNormal['User-Agent']).toBe(winChromeUa)
+    expect(onNormal['Sec-CH-UA']).toBe(
+      '"Chromium";v="146", "Google Chrome";v="146", "Not:A-Brand";v="24"',
+    )
+    expect(onNormal['Sec-CH-UA-Platform']).toBe('"Windows"')
   })
 })
