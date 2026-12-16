@@ -1,5 +1,6 @@
 import type { BatchJob } from './ai.js'
 import type { InstalledExtension } from './extension.js'
+import type { MeetingCopilotState } from './meeting.js'
 import type { FeatureModulesState } from './module.js'
 import type { MultabState } from './multab.js'
 import type { ProxyEngineStatus } from './proxy.js'
@@ -34,6 +35,7 @@ export interface KernelEventMap {
   'update:state-changed': { state: UpdateState }
   'multab:updated': { state: MultabState }
   'modules:updated': { state: FeatureModulesState }
+  'meeting:updated': { state: MeetingCopilotState }
 }
 
 export type Unsubscribe = () => void

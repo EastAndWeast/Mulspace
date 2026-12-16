@@ -12,6 +12,8 @@ import type {
   LLMProviderConfig,
   McpHostConfig,
   McpServerConfig,
+  MeetingCopilotConfig,
+  MeetingSpeakOptions,
   MultabPrefsPatch,
   MultabRolePackId,
   MultabTodoCard,
@@ -953,6 +955,7 @@ const VALID_BUILTIN_MODULE_IDS = new Set<BuiltinFeatureModuleId>([
   'screen-capture',
   'multab-todo',
   'chrome-extensions',
+  'meeting-copilot',
 ])
 
 export function assertBuiltinModuleId(raw: unknown): BuiltinFeatureModuleId {
@@ -960,6 +963,84 @@ export function assertBuiltinModuleId(raw: unknown): BuiltinFeatureModuleId {
     throw new IpcValidationError(`未知功能模块 ID: ${String(raw)}`)
   }
   return raw as BuiltinFeatureModuleId
+}
+
+export function validateMeetingConfigPatch(raw: unknown): Partial<MeetingCopilotConfig> {
+  const obj = assertPlainObject(raw, 'meetingConfigPatch')
+  const out: Partial<MeetingCopilotConfig> = {}
+  if (obj.translateEngine === 'free' || obj.translateEngine === 'ai-provider') {
+    out.translateEngine = obj.translateEngine
+  }
+  if ('providerId' in obj) {
+    out.providerId =
+      obj.providerId === undefined || obj.providerId === null || obj.providerId === ''
+        ? undefined
+        : assertSafeId(obj.providerId, 'meetingConfig.providerId')
+  }
+  if (
+    obj.asrEngine === 'auto' ||
+    obj.asrEngine === 'gemini-audio' ||
+    obj.asrEngine === 'openai-audio'
+  ) {
+    out.asrEngine = obj.asrEngine
+  }
+  if (obj.ttsEngine === 'free-tts' || obj.ttsEngine === 'openai-tts') {
+    out.ttsEngine = obj.ttsEngine
+  }
+  if (obj.ttsVoice !== undefined) {
+    out.ttsVoice = assertString(obj.ttsVoice, 'meetingConfig.ttsVoice', { maxLen: 32 })
+  }
+  if (typeof obj.ttsRate === 'number' && Number.isFinite(obj.ttsRate)) {
+    out.ttsRate = Math.max(0.75, Math.min(1.4, obj.ttsRate))
+  }
+  if (obj.tone === 'business' || obj.tone === 'technical' || obj.tone === 'casual') {
+    out.tone = obj.tone
+  }
+  if (obj.autoMuteMicDuringTts !== undefined) {
+    out.autoMuteMicDuringTts = assertBoolean(
+      obj.autoMuteMicDuringTts,
+      'meetingConfig.autoMuteMicDuringTts',
+    )
+  }
+  if (obj.autoSpeakAfterTranslate !== undefined) {
+    out.autoSpeakAfterTranslate = assertBoolean(
+      obj.autoSpeakAfterTranslate,
+      'meetingConfig.autoSpeakAfterTranslate',
+    )
+  }
+  if (obj.autoEnableMeetCaptions !== undefined) {
+    out.autoEnableMeetCaptions = assertBoolean(
+      obj.autoEnableMeetCaptions,
+      'meetingConfig.autoEnableMeetCaptions',
+    )
+  }
+  if (typeof obj.overlayOpacity === 'number' && Number.isFinite(obj.overlayOpacity)) {
+    out.overlayOpacity = Math.max(0.55, Math.min(1, obj.overlayOpacity))
+  }
+  if (
+    obj.captionFontSize === 'sm' ||
+    obj.captionFontSize === 'md' ||
+    obj.captionFontSize === 'lg'
+  ) {
+    out.captionFontSize = obj.captionFontSize
+  }
+  return out
+}
+
+export function validateMeetingSpeakOptions(raw: unknown): MeetingSpeakOptions {
+  if (raw === undefined || raw === null) return {}
+  const obj = assertPlainObject(raw, 'meetingSpeakOptions')
+  return {
+    ...(obj.synthesize !== undefined
+      ? { synthesize: assertBoolean(obj.synthesize, 'speakOptions.synthesize') }
+      : {}),
+    ...(obj.speakToMeet !== undefined
+      ? { speakToMeet: assertBoolean(obj.speakToMeet, 'speakOptions.speakToMeet') }
+      : {}),
+    ...(obj.sendToChat !== undefined
+      ? { sendToChat: assertBoolean(obj.sendToChat, 'speakOptions.sendToChat') }
+      : {}),
+  }
 }
 
 export function validateModuleConfigPatch(

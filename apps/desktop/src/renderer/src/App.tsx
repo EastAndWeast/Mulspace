@@ -25,6 +25,7 @@ import type {
   DownloadRecord,
   FeatureModuleConfigValue,
   FeatureModulesState,
+  MeetingCopilotState,
   MultabItem,
   MultabPrefsPatch,
   MultabRolePackId,
@@ -52,6 +53,7 @@ import {
   Download,
   FileText,
   Globe,
+  Headphones,
   History,
   Home,
   KeyRound,
@@ -122,6 +124,11 @@ const HistoryDialog = lazy(() =>
 )
 const AppMarketDialog = lazy(() =>
   import('./components/AppMarketDialog.js').then((m) => ({ default: m.AppMarketDialog })),
+)
+const MeetingCopilotDialog = lazy(() =>
+  import('./components/MeetingCopilotDialog.js').then((m) => ({
+    default: m.MeetingCopilotDialog,
+  })),
 )
 const MultabItemDialog = lazy(() =>
   import('./components/MultabItemDialog.js').then((m) => ({ default: m.MultabItemDialog })),
@@ -351,6 +358,7 @@ export function App() {
   const [editingWorkspace, setEditingWorkspace] = useState<Workspace | null>(null)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [updateDialogOpen, setUpdateDialogOpen] = useState(false)
+  const lastAutoPromptedUpdateRef = useRef<string | null>(null)
   const [feedbackDialogOpen, setFeedbackDialogOpen] = useState(false)
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false)
   const [securityDialogOpen, setSecurityDialogOpen] = useState(false)
@@ -358,6 +366,8 @@ export function App() {
   const [marketInitialTab, setMarketInitialTab] = useState<AppMarketTab>('installed')
   const [aiHubOpen, setAiHubOpen] = useState(false)
   const [captureDialogOpen, setCaptureDialogOpen] = useState(false)
+  const [meetingDialogOpen, setMeetingDialogOpen] = useState(false)
+  const [meetingState, setMeetingState] = useState<MeetingCopilotState | null>(null)
   const [captureSaveDir, setCaptureSaveDir] = useState('')
   const [cropImageDataUrl, setCropImageDataUrl] = useState<string | null>(null)
   const [capturedPreview, setCapturedPreview] = useState<CapturedPreviewItem | null>(null)
@@ -500,12 +510,24 @@ export function App() {
         setMarketDialogOpen(true)
       }
     })
+    void window.browserApi.getMeetingCopilotState().then(setMeetingState).catch(() => undefined)
+    const offMeetingState = window.browserApi.onMeetingStateUpdated(setMeetingState)
+    const offOpenMeetingDialog = window.browserApi.onOpenMeetingDialog(() => {
+      if (meetingModuleEnabledRef.current) {
+        setMeetingDialogOpen(true)
+      } else {
+        setMarketInitialTab('installed')
+        setMarketDialogOpen(true)
+      }
+    })
     return () => {
       offSnapshot()
       offMultab()
       offPasswordPrompt()
       offDownloads()
       offOpenProxyDialog()
+      offMeetingState()
+      offOpenMeetingDialog()
     }
   }, [])
 
@@ -542,12 +564,15 @@ export function App() {
   const captureModuleEnabled = isModuleEnabled('screen-capture')
   const todoModuleEnabled = isModuleEnabled('multab-todo')
   const extModuleEnabled = isModuleEnabled('chrome-extensions')
+  const meetingModuleEnabled = isModuleEnabled('meeting-copilot')
   const showHomeTodoWidget =
     todoModuleEnabled && moduleById.get('multab-todo')?.config?.showHomeWidget !== false
   const showExtToolbarIcons =
     extModuleEnabled && moduleById.get('chrome-extensions')?.config?.showToolbarIcons !== false
   const proxyModuleEnabledRef = useRef(proxyModuleEnabled)
   proxyModuleEnabledRef.current = proxyModuleEnabled
+  const meetingModuleEnabledRef = useRef(meetingModuleEnabled)
+  meetingModuleEnabledRef.current = meetingModuleEnabled
 
   useEffect(() => {
     if (!aiModuleEnabled) {
@@ -562,13 +587,52 @@ export function App() {
       setCropImageDataUrl(null)
       setCapturedPreview(null)
     }
+    if (!meetingModuleEnabled) {
+      setMeetingDialogOpen(false)
+    }
   }, [
     aiModuleEnabled,
     proxyModuleEnabled,
     passwordModuleEnabled,
     translateModuleEnabled,
     captureModuleEnabled,
+    meetingModuleEnabled,
   ])
+
+  useEffect(() => {
+    const u = snapshot?.updateState
+    if (!u || u.managedByStore) return
+    if (u.status !== 'available' && u.status !== 'downloaded') return
+    const targetVer = u.latestVersion
+    if (!targetVer) return
+    const mode = u.remindMode ?? 'silent'
+    if (mode === 'silent') return
+    const promptKey = `${mode}:${targetVer}`
+    if (lastAutoPromptedUpdateRef.current === promptKey) return
+    if (mode === 'prompt') {
+      try {
+        if (window.localStorage.getItem('wb_dismissed_update_prompt_ver') === targetVer) {
+          return
+        }
+      } catch {
+        // ignore storage errors
+      }
+    }
+    lastAutoPromptedUpdateRef.current = promptKey
+    setUpdateDialogOpen(true)
+  }, [snapshot?.updateState])
+
+  const closeUpdateDialog = useCallback((): void => {
+    const u = snapshot?.updateState
+    if (u?.latestVersion && u.remindMode === 'prompt') {
+      try {
+        window.localStorage.setItem('wb_dismissed_update_prompt_ver', u.latestVersion)
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setUpdateDialogOpen(false)
+  }, [snapshot?.updateState])
 
   const openMarketDialog = useCallback((tab: AppMarketTab = 'installed'): void => {
     setMarketInitialTab(tab)
@@ -646,6 +710,9 @@ export function App() {
           break
         case 'chrome-extensions':
           openMarketDialog('extensions')
+          break
+        case 'meeting-copilot':
+          setMeetingDialogOpen(true)
           break
         default:
           break
@@ -1453,6 +1520,7 @@ export function App() {
     marketDialogOpen ||
     aiHubOpen ||
     captureDialogOpen ||
+    meetingDialogOpen ||
     Boolean(cropImageDataUrl) ||
     Boolean(capturedPreview) ||
     Boolean(previewImageAttachment) ||
@@ -2339,6 +2407,31 @@ export function App() {
             </div>
           ) : null}
 
+          {!snapshot.updateState.managedByStore &&
+          snapshot.updateState.remindMode === 'force' &&
+          (snapshot.updateState.status === 'available' ||
+            snapshot.updateState.status === 'downloaded') &&
+          !updateDialogOpen ? (
+            <div className="wb-update-force-banner" role="region" aria-label="重要版本更新提醒">
+              <div className="wb-update-force-banner__lead">
+                <ArrowUpCircle size={15} />
+                <strong>
+                  {snapshot.updateState.remindTitle ||
+                    `发现重要更新 v${snapshot.updateState.latestVersion}`}
+                </strong>
+                <span>
+                  {snapshot.updateState.remindMessage ||
+                    `当前版本 v${snapshot.updateState.currentVersion}，推荐升级到 v${snapshot.updateState.latestVersion}`}
+                </span>
+              </div>
+              <div className="wb-update-force-banner__actions">
+                <Button variant="filled" onClick={() => setUpdateDialogOpen(true)}>
+                  {snapshot.updateState.status === 'downloaded' ? '立即重启安装' : '查看并升级'}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+
           <div className="wb-content-row">
             <div
               ref={viewportRef}
@@ -2810,6 +2903,21 @@ export function App() {
               </button>
               ) : null}
 
+              {meetingModuleEnabled ? (
+              <button
+                type="button"
+                className={`wb-statusbar__btn ${
+                  meetingDialogOpen || meetingState?.active ? 'is-active' : ''
+                }`}
+                title="Google Meet 实时双语同传与 AI 语音表达助手"
+                onClick={() => setMeetingDialogOpen(true)}
+              >
+                <Headphones size={13} />
+                <span>{meetingState?.active ? '同传中' : '同传'}</span>
+                <span className="wb-beta-pill">Beta</span>
+              </button>
+              ) : null}
+
               <button
                 type="button"
                 className={`wb-statusbar__btn wb-statusbar__btn--icon ${activeTab?.pinned ? 'is-active' : ''}`}
@@ -3105,7 +3213,7 @@ export function App() {
             open={updateDialogOpen}
             updateState={snapshot.updateState}
             settings={snapshot.settings}
-            onClose={() => setUpdateDialogOpen(false)}
+            onClose={closeUpdateDialog}
             onUpdateSettings={async (patch) => {
               await window.browserApi.updateSettings(patch)
             }}
@@ -3382,6 +3490,28 @@ export function App() {
               onDownloadDataUrl={async (dataUrl, item, dims) => {
                 await downloadCapturedScreenshot(dataUrl, item.prefix, item.label, dims)
               }}
+            />
+          </ModuleErrorBoundary>
+        ) : null}
+
+        {meetingDialogOpen && meetingModuleEnabled && meetingState ? (
+          <ModuleErrorBoundary
+            moduleId="meeting-copilot"
+            moduleName="会议同传助手"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setMeetingDialogOpen(false)}
+          >
+            <MeetingCopilotDialog
+              open={meetingDialogOpen}
+              state={meetingState}
+              activeWorkspace={activeWorkspace}
+              activeTab={activeTab}
+              providers={snapshot.settings.llmProviders}
+              onClose={() => setMeetingDialogOpen(false)}
+              onOpenAiHub={() => setAiHubOpen(true)}
+              onToast={showChromeToast}
             />
           </ModuleErrorBoundary>
         ) : null}

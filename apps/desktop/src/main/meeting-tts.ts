@@ -1,0 +1,364 @@
+import { LLMClient, type LLMChatMessage } from '@wb/ai-runtime'
+import type {
+  LLMProviderConfig,
+  MeetingTone,
+  MeetingTranscriptEntry,
+  MeetingTtsPreviewResult,
+} from '@wb/contracts'
+
+export type MeetingFetchLike = (input: string, init?: RequestInit) => Promise<Response>
+
+const TONE_LABELS: Record<MeetingTone, string> = {
+  business: '专业、礼貌的商务会议英文（concise and professional business English）',
+  technical: '清晰、准确的技术/工程讨论英文（clear technical and engineering English）',
+  casual: '自然、友好的日常团队口语英文（natural, friendly conversational English）',
+}
+
+/** Split text into bounded chunks suitable for TTS HTTP endpoints. */
+export function splitTextForTts(text: string, maxLen = 175): string[] {
+  const clean = text.replace(/\s+/g, ' ').trim()
+  if (!clean) return []
+  if (clean.length <= maxLen) return [clean]
+
+  const chunks: string[] = []
+  let remaining = clean
+  while (remaining.length > maxLen) {
+    const windowSlice = remaining.slice(0, maxLen)
+    let splitIdx = -1
+    for (let i = windowSlice.length - 1; i >= Math.floor(maxLen * 0.4); i -= 1) {
+      if (/[.!?;,。！？；，]/.test(windowSlice[i]!)) {
+        splitIdx = i + 1
+        break
+      }
+    }
+    if (splitIdx === -1) {
+      const spaceIdx = windowSlice.lastIndexOf(' ')
+      if (spaceIdx >= Math.floor(maxLen * 0.4)) {
+        splitIdx = spaceIdx + 1
+      }
+    }
+    if (splitIdx === -1) {
+      splitIdx = maxLen
+    }
+    const piece = remaining.slice(0, splitIdx).trim()
+    if (piece) chunks.push(piece)
+    remaining = remaining.slice(splitIdx).trim()
+  }
+  if (remaining) chunks.push(remaining)
+  return chunks
+}
+
+function createAbortSignal(ms: number): AbortSignal | undefined {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined
+}
+
+export function extractJsonObjectFromText<T>(rawText: string): T | null {
+  const trimmed = rawText.trim()
+  if (!trimmed) return null
+  const fencedMatch = /```(?:json)?\s*([\s\S]*?)```/i.exec(trimmed)
+  const candidate = fencedMatch?.[1]?.trim() || trimmed
+  const firstBrace = candidate.indexOf('{')
+  const lastBrace = candidate.lastIndexOf('}')
+  if (firstBrace === -1 || lastBrace <= firstBrace) return null
+  try {
+    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as T
+  } catch {
+    return null
+  }
+}
+
+export async function synthesizeEnglishFreeTts(
+  text: string,
+  options?: { voice?: string; fetchFn?: MeetingFetchLike },
+): Promise<MeetingTtsPreviewResult> {
+  const fetchFn = options?.fetchFn ?? fetch
+  const chunks = splitTextForTts(text, 175)
+  if (chunks.length === 0) {
+    throw new Error('没有可合成为语音的英文内容')
+  }
+  const lang = options?.voice === 'en-GB' ? 'en-GB' : 'en'
+  const buffers: Buffer[] = []
+
+  for (const chunk of chunks) {
+    let chunkBuf: Buffer | null = null
+    const clients = ['gtx', 'tw-ob']
+    for (const client of clients) {
+      try {
+        const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=${client}&tl=${encodeURIComponent(
+          lang,
+        )}&q=${encodeURIComponent(chunk)}`
+        const res = await fetchFn(url, {
+          headers: {
+            Accept: 'audio/mpeg, audio/*;q=0.9',
+            'User-Agent':
+              'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+          signal: createAbortSignal(10_000),
+        })
+        if (!res.ok) continue
+        const bytes = Buffer.from(await res.arrayBuffer())
+        if (bytes.byteLength > 128) {
+          chunkBuf = bytes
+          break
+        }
+      } catch {
+        // Try next client fallback
+      }
+    }
+    if (!chunkBuf) {
+      throw new Error('免费英文语音合成服务暂时不可用，请检查网络或代理设置')
+    }
+    buffers.push(chunkBuf)
+  }
+
+  return {
+    audioBase64: Buffer.concat(buffers).toString('base64'),
+    mimeType: 'audio/mpeg',
+  }
+}
+
+export async function synthesizeOpenAiTts(
+  text: string,
+  provider: LLMProviderConfig,
+  voice: string,
+  fetchFn: MeetingFetchLike = fetch,
+): Promise<MeetingTtsPreviewResult> {
+  const base = (provider.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
+  const openAiVoice = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'].includes(voice)
+    ? voice
+    : 'alloy'
+  try {
+    const res = await fetchFn(`${base}/audio/speech`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+      },
+      body: JSON.stringify({
+        model: 'tts-1',
+        input: text.slice(0, 2000),
+        voice: openAiVoice,
+        response_format: 'mp3',
+      }),
+      signal: createAbortSignal(15_000),
+    })
+    if (res.ok) {
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.byteLength > 128) {
+        return {
+          audioBase64: buf.toString('base64'),
+          mimeType: 'audio/mpeg',
+        }
+      }
+    }
+  } catch {
+    // Fall back silently to free TTS so live meeting speech never gets stuck
+  }
+  return synthesizeEnglishFreeTts(text, { voice, fetchFn })
+}
+
+function buildContextLines(history: MeetingTranscriptEntry[]): string {
+  const recent = history.slice(-6)
+  if (recent.length === 0) return '（暂无上文）'
+  return recent
+    .map((e) => `${e.speaker}: ${e.sourceText} -> ${e.translatedText}`)
+    .join('\n')
+}
+
+export async function translateWithLlm(
+  provider: LLMProviderConfig,
+  params: {
+    text: string
+    direction: 'en-to-zh' | 'zh-to-en'
+    tone: MeetingTone
+    recentHistory: MeetingTranscriptEntry[]
+    fetchFn?: MeetingFetchLike
+  },
+): Promise<{ translated: string; alternatives: string[] }> {
+  const client = new LLMClient()
+  const fetchFn = params.fetchFn ?? fetch
+  const contextText = buildContextLines(params.recentHistory)
+
+  const messages: LLMChatMessage[] =
+    params.direction === 'en-to-zh'
+      ? [
+          {
+            role: 'system',
+            content:
+              '你是跨国实时会议同声传译员。请把参会者的英文口语片段准确、自然地翻译成简体中文口语，结合会议上下文保留专业术语。只输出中文译文，不要加引号、前缀或解释。',
+          },
+          {
+            role: 'user',
+            content: `最近对话上下文：\n${contextText}\n\n请翻译以下英文句子为简体中文：\n${params.text}`,
+          },
+        ]
+      : [
+          {
+            role: 'system',
+            content: `你是跨国实时会议中译英口语助手。请将用户的中文意思转换成${TONE_LABELS[params.tone]}，结合会议上下文保持地道、自然、适合直接开口念或播报。\n请严格返回 JSON 格式：{"en":"主推荐英文表达","alternatives":["可选表达1","可选表达2"]}，不要包含多余说明。`,
+          },
+          {
+            role: 'user',
+            content: `最近对话上下文：\n${contextText}\n\n我要说的话（中文）：\n${params.text}`,
+          },
+        ]
+
+  const wrappedFetch: typeof fetch = (input, init) =>
+    fetchFn(
+      typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
+      init,
+    )
+  const res = await client.chat(provider, messages, [], wrappedFetch)
+  const raw = res.content.trim()
+  if (!raw) {
+    throw new Error('AI 翻译返回为空')
+  }
+
+  if (params.direction === 'en-to-zh') {
+    return { translated: raw, alternatives: [] }
+  }
+
+  const parsed = extractJsonObjectFromText<{ en?: unknown; alternatives?: unknown }>(raw)
+  if (parsed && typeof parsed.en === 'string' && parsed.en.trim()) {
+    const alts = Array.isArray(parsed.alternatives)
+      ? parsed.alternatives
+          .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+          .slice(0, 3)
+      : []
+    return { translated: parsed.en.trim(), alternatives: alts }
+  }
+
+  return { translated: raw.replace(/^["']|["']$/g, '').trim(), alternatives: [] }
+}
+
+export async function transcribeAndTranslateWithGemini(
+  provider: LLMProviderConfig,
+  params: {
+    audioBase64: string
+    mimeType: string
+    tone: MeetingTone
+    recentHistory: MeetingTranscriptEntry[]
+    fetchFn?: MeetingFetchLike
+  },
+): Promise<{ zh: string; en: string; alternatives: string[] }> {
+  const fetchFn = params.fetchFn ?? fetch
+  const base = (
+    provider.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
+  ).replace(/\/+$/, '')
+  const model = provider.model || 'gemini-2.5-flash'
+  const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(
+    provider.apiKey ?? '',
+  )}`
+
+  const cleanMime = params.mimeType.split(';')[0]?.trim() || 'audio/webm'
+  const contextText = buildContextLines(params.recentHistory)
+  const prompt = `请听取这段用户说的话（主要是中文，可能夹杂英文专业词汇）：
+1. 准确转写原话为中文（字段 zh）。
+2. 将其翻译成适合在视频会议上直接讲的${TONE_LABELS[params.tone]}（字段 en），再提供 1~2 个可选英文说法（字段 alternatives）。
+最近会议上下文：\n${contextText}
+请严格只输出 JSON 对象：{"zh":"...","en":"...","alternatives":["..."]}`
+
+  const res = await fetchFn(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: cleanMime, data: params.audioBase64 } },
+          ],
+        },
+      ],
+    }),
+    signal: createAbortSignal(20_000),
+  })
+
+  if (!res.ok) {
+    const snippet = await res.text().catch(() => '')
+    throw new Error(`Gemini 语音识别失败 (${res.status}): ${snippet.slice(0, 200)}`)
+  }
+
+  const json = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+  }
+  const textOut = (json.candidates?.[0]?.content?.parts ?? [])
+    .map((p) => p.text ?? '')
+    .join('')
+    .trim()
+
+  const parsed = extractJsonObjectFromText<{
+    zh?: unknown
+    en?: unknown
+    alternatives?: unknown
+  }>(textOut)
+
+  if (!parsed || typeof parsed.zh !== 'string' || typeof parsed.en !== 'string') {
+    throw new Error('Gemini 语音识别未返回有效双语结果，请重试或改用中文输入')
+  }
+
+  const zh = parsed.zh.trim()
+  const en = parsed.en.trim()
+  if (!zh || !en) {
+    throw new Error('未检测到清晰中文语音，请靠近麦克风再试一次')
+  }
+
+  const alternatives = Array.isArray(parsed.alternatives)
+    ? parsed.alternatives
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .slice(0, 3)
+    : []
+
+  return { zh, en, alternatives }
+}
+
+export async function transcribeWithOpenAiCompatible(
+  provider: LLMProviderConfig,
+  params: {
+    audioBase64: string
+    mimeType: string
+    fetchFn?: MeetingFetchLike
+  },
+): Promise<string> {
+  const fetchFn = params.fetchFn ?? fetch
+  const base = (provider.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
+  const cleanMime = params.mimeType.split(';')[0]?.trim() || 'audio/webm'
+  const ext = cleanMime.includes('wav')
+    ? 'wav'
+    : cleanMime.includes('mp4') || cleanMime.includes('m4a')
+      ? 'm4a'
+      : cleanMime.includes('mpeg') || cleanMime.includes('mp3')
+        ? 'mp3'
+        : 'webm'
+
+  const buf = Buffer.from(params.audioBase64, 'base64')
+  const form = new FormData()
+  form.append('file', new Blob([buf], { type: cleanMime }), `speech.${ext}`)
+  const modelName = /bigmodel\.cn/i.test(base) ? 'glm-asr' : 'whisper-1'
+  form.append('model', modelName)
+  form.append('language', 'zh')
+
+  const res = await fetchFn(`${base}/audio/transcriptions`, {
+    method: 'POST',
+    headers: {
+      ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+    },
+    body: form,
+    signal: createAbortSignal(20_000),
+  })
+
+  if (!res.ok) {
+    const snippet = await res.text().catch(() => '')
+    throw new Error(`语音识别接口返回错误 (${res.status}): ${snippet.slice(0, 180)}`)
+  }
+
+  const data = (await res.json()) as { text?: string }
+  const text = data?.text?.trim()
+  if (!text) {
+    throw new Error('未识别到清晰语音，请再试一次')
+  }
+  return text
+}

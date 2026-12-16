@@ -14,6 +14,9 @@ import {
   type ImportProxySubscriptionInput,
   type McpHostConfig,
   type McpServerConfig,
+  type MeetingCopilotConfig,
+  type MeetingCopilotState,
+  type MeetingSpeakOptions,
   type MultabPrefsPatch,
   type MultabRolePackId,
   type MultabState,
@@ -388,6 +391,52 @@ const api: BrowserApi = {
   resetFeatureModules: () => ipcRenderer.invoke(IPC_CHANNELS.MODULES_RESET_DEFAULTS),
   reportFeatureModuleError: (moduleId: BuiltinFeatureModuleId, message: string) =>
     ipcRenderer.invoke(IPC_CHANNELS.MODULES_REPORT_ERROR, moduleId, message),
+  // Meeting Copilot (Google Meet)
+  getMeetingCopilotState: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_GET_STATE),
+  startMeetingCopilot: (workspaceId?: WorkspaceId, tabId?: TabId) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_START, workspaceId, tabId),
+  stopMeetingCopilot: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_STOP),
+  updateMeetingCopilotConfig: (patch: Partial<MeetingCopilotConfig>) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_UPDATE_CONFIG, patch),
+  setMeetingOverlayVisible: (visible: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_SET_OVERLAY_VISIBLE, visible),
+  translateMeetingOutgoing: (zhText: string, options?: MeetingSpeakOptions) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_TRANSLATE_OUTGOING, zhText, options),
+  transcribeAndTranslateMeetingAudio: (
+    audioBase64: string,
+    mimeType: string,
+    options?: MeetingSpeakOptions,
+  ) =>
+    ipcRenderer.invoke(
+      IPC_CHANNELS.MEETING_TRANSCRIBE_AND_TRANSLATE_AUDIO,
+      audioBase64,
+      mimeType,
+      options,
+    ),
+  speakMeetingTextToMeet: (enText: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_SPEAK_TEXT_TO_MEET, enText),
+  previewMeetingTts: (enText: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_PREVIEW_TTS, enText),
+  sendMeetingTextToChat: (text: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_SEND_TO_CHAT, text),
+  setMeetingRealMicMuted: (muted: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_SET_REAL_MIC_MUTED, muted),
+  triggerMeetCaptions: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_ENABLE_CAPTIONS),
+  clearMeetingTranscript: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_CLEAR_TRANSCRIPT),
+  generateMeetingSummary: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_GENERATE_SUMMARY),
+  openMeetingConfigDialog: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG),
+  onMeetingStateUpdated: (listener: (state: MeetingCopilotState) => void) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, state: MeetingCopilotState): void => {
+      listener(state)
+    }
+    ipcRenderer.on(IPC_CHANNELS.MEETING_STATE_UPDATED, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.MEETING_STATE_UPDATED, wrapped)
+  },
+  onOpenMeetingDialog: (listener: () => void) => {
+    const wrapped = (): void => listener()
+    ipcRenderer.on(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG, wrapped)
+  },
 }
 
 contextBridge.exposeInMainWorld('browserApi', api)

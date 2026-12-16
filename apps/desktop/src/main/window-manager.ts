@@ -9,6 +9,7 @@ import {
   type BrowserWindowSnapshot,
   type CapturePageMode,
   type CapturePageResult,
+  type MeetingCopilotState,
   type OmniboxPopupAction,
   type OmniboxPopupAnchor,
   type OmniboxPopupState,
@@ -20,6 +21,7 @@ import {
   type SearchEngineId,
   type Tab,
   type TabId,
+  type TabMeetingCommand,
   type TabPasswordAutofillList,
   type TabSnapshot,
   type TabZoomMode,
@@ -43,6 +45,7 @@ import type { ITabViewAdapter, TabLifecycleManager } from '@wb/tab-lifecycle'
 import { defaultThemeRegistry } from '@wb/themes'
 import type { UpdateService } from '@wb/updater'
 import type { WorkspaceService } from '@wb/workspace-core'
+import type { MeetingCopilotService } from './meeting-copilot-service.js'
 import {
   app,
   BaseWindow,
@@ -233,6 +236,8 @@ export class BrowserWindowManager
   private agentService?: AgentService
   private updateService?: UpdateService
   private moduleRegistry?: FeatureModuleRegistry
+  private meetingCopilotService?: MeetingCopilotService
+  private readonly auxiliaryTrustedChromeIds = new Set<number>()
   private readonly downloadManager: DownloadManager
 
   constructor(
@@ -478,6 +483,7 @@ export class BrowserWindowManager
     agentService: AgentService
     updateService: UpdateService
     moduleRegistry?: FeatureModuleRegistry
+    meetingCopilotService?: MeetingCopilotService
   }): void {
     this.tabLifecycle = deps.tabLifecycle
     this.proxyService = deps.proxyService
@@ -485,6 +491,7 @@ export class BrowserWindowManager
     this.agentService = deps.agentService
     this.updateService = deps.updateService
     this.moduleRegistry = deps.moduleRegistry
+    this.meetingCopilotService = deps.meetingCopilotService
 
     const broadcastAll = (immediate = true): void => {
       for (const winId of this.windows.keys()) {
@@ -647,6 +654,13 @@ export class BrowserWindowManager
       for (const win of this.windows.values()) {
         if (!win.chromeView.webContents.isDestroyed()) {
           win.chromeView.webContents.send(IPC_CHANNELS.MULTAB_UPDATED, state)
+        }
+      }
+    })
+    this.kernel.events.on('meeting:updated', ({ state }) => {
+      for (const win of this.windows.values()) {
+        if (!win.chromeView.webContents.isDestroyed()) {
+          win.chromeView.webContents.send(IPC_CHANNELS.MEETING_STATE_UPDATED, state)
         }
       }
     })
@@ -1282,9 +1296,22 @@ export class BrowserWindowManager
     win.focus()
   }
 
+  registerAuxiliaryChromeWebContents(webContentsId: number): void {
+    this.auxiliaryTrustedChromeIds.add(webContentsId)
+  }
+
+  unregisterAuxiliaryChromeWebContents(webContentsId: number): void {
+    this.auxiliaryTrustedChromeIds.delete(webContentsId)
+  }
+
   isTrustedChromeSender(sender: WebContents, senderFrame: WebFrameMain | null): boolean {
     if (sender.isDestroyed()) return false
-    if (!this.chromeWebContentsToWindowId.has(sender.id)) return false
+    if (
+      !this.chromeWebContentsToWindowId.has(sender.id) &&
+      !this.auxiliaryTrustedChromeIds.has(sender.id)
+    ) {
+      return false
+    }
     if (!senderFrame || senderFrame !== sender.mainFrame) return false
 
     const frameUrl = senderFrame.url || sender.getURL()
@@ -1788,6 +1815,10 @@ export class BrowserWindowManager
         view.webContents.invalidate()
       }
       await this.flushPendingTabLoad(tabId, view)
+    }
+    const wsId = this.tabIdToWorkspaceId.get(tabId)
+    if (wsId && !view.webContents.isDestroyed()) {
+      this.meetingCopilotService?.onTabNavigatedOrActivated(tabId, wsId, view.webContents.getURL())
     }
   }
 
@@ -4357,6 +4388,7 @@ export class BrowserWindowManager
           inPage,
         })
       }
+      this.meetingCopilotService?.onTabNavigatedOrActivated(tabId, workspaceId, currentUrl)
     }
 
     wc.on('enter-html-full-screen', () => {
@@ -4820,5 +4852,68 @@ export class BrowserWindowManager
       )
       Menu.buildFromTemplate(items).popup({ window: targetWin.baseWindow })
     })
+  }
+
+  sendTabMeetingCommand(tabId: TabId, command: TabMeetingCommand): boolean {
+    const view = this.tabViews.get(tabId)
+    if (!view || view.webContents.isDestroyed()) return false
+    view.webContents.send(IPC_CHANNELS.TAB_MEETING_COMMAND, command)
+    return true
+  }
+
+  getTabInfo(tabId: TabId): { workspaceId: WorkspaceId; url: string } | null {
+    const workspaceId = this.tabIdToWorkspaceId.get(tabId)
+    if (!workspaceId) return null
+    const view = this.tabViews.get(tabId)
+    const tab = this.tabLifecycle?.getTab(workspaceId, tabId)
+    const url =
+      view && !view.webContents.isDestroyed()
+        ? view.webContents.getURL() || tab?.url || ''
+        : tab?.url || ''
+    return { workspaceId, url }
+  }
+
+  findTabByWebContentsId(
+    webContentsId: number,
+  ): { tabId: TabId; workspaceId: WorkspaceId; url: string } | null {
+    const tabId = this.webContentsIdToTabId.get(webContentsId)
+    if (!tabId) return null
+    const info = this.getTabInfo(tabId)
+    if (!info) return null
+    return { tabId, ...info }
+  }
+
+  getActiveTabForMeeting(): { workspaceId: WorkspaceId; tabId: TabId } | null {
+    const focusedWin = this.getFocusedManagedWindow() ?? this.windows.values().next().value
+    if (focusedWin?.attachedTabId) {
+      const wsId = this.tabIdToWorkspaceId.get(focusedWin.attachedTabId)
+      const view = this.tabViews.get(focusedWin.attachedTabId)
+      const url = view && !view.webContents.isDestroyed() ? view.webContents.getURL() : ''
+      if (wsId && /^https:\/\/meet\.google\.com\b/i.test(url)) {
+        return { workspaceId: wsId, tabId: focusedWin.attachedTabId }
+      }
+    }
+    for (const [tabId, view] of this.tabViews.entries()) {
+      if (view.webContents.isDestroyed()) continue
+      if (/^https:\/\/meet\.google\.com\b/i.test(view.webContents.getURL())) {
+        const wsId = this.tabIdToWorkspaceId.get(tabId)
+        if (wsId) return { workspaceId: wsId, tabId }
+      }
+    }
+    if (focusedWin?.attachedTabId) {
+      const wsId = this.tabIdToWorkspaceId.get(focusedWin.attachedTabId)
+      if (wsId) return { workspaceId: wsId, tabId: focusedWin.attachedTabId }
+    }
+    return null
+  }
+
+  broadcastOpenMeetingDialog(): void {
+    const targetWin = this.getFocusedManagedWindow() ?? this.windows.values().next().value
+    if (!targetWin || targetWin.baseWindow.isDestroyed()) return
+    targetWin.baseWindow.show()
+    targetWin.baseWindow.focus()
+    if (!targetWin.chromeView.webContents.isDestroyed()) {
+      targetWin.chromeView.webContents.send(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG)
+    }
   }
 }

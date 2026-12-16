@@ -6,6 +6,7 @@ export type BuiltinFeatureModuleId =
   | 'screen-capture'
   | 'multab-todo'
   | 'chrome-extensions'
+  | 'meeting-copilot'
 
 export type FeatureModuleKind =
   | 'builtin-feature'
@@ -70,4 +71,5 @@ export interface FeatureModulesState {
 export interface TabPreloadModuleFlags {
   passwordCapture: boolean
   passwordAutofill: boolean
+  meetingCopilot: boolean
 }

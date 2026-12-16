@@ -3,6 +3,7 @@ import type {
   IPC_CHANNELS,
   PasswordEntrySummary,
   PasswordFillResult,
+  TabMeetingCommand,
   TabPasswordAutofillList,
   TabPreloadModuleFlags,
   WebNotificationPermissionState,
@@ -20,11 +21,18 @@ const TAB_NOTIFICATION_PERMISSION_GET_CHANNEL: typeof IPC_CHANNELS.TAB_NOTIFICAT
   'wb:tab:notification-permission-get'
 const TAB_NOTIFICATION_PERMISSION_REQUEST_CHANNEL: typeof IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_REQUEST =
   'wb:tab:notification-permission-request'
+const TAB_MEETING_CAPTION_CHANNEL: typeof IPC_CHANNELS.TAB_MEETING_CAPTION =
+  'wb:tab:meeting-caption'
+const TAB_MEETING_STATUS_CHANNEL: typeof IPC_CHANNELS.TAB_MEETING_STATUS =
+  'wb:tab:meeting-status'
+const TAB_MEETING_COMMAND_CHANNEL: typeof IPC_CHANNELS.TAB_MEETING_COMMAND =
+  'wb:tab:meeting-command'
 
 if (window === window.top) {
   let preloadModuleFlags: TabPreloadModuleFlags = {
     passwordCapture: true,
     passwordAutofill: true,
+    meetingCopilot: true,
   }
   try {
     const raw = ipcRenderer.sendSync(TAB_GET_ENABLED_MODULES_CHANNEL) as Partial<TabPreloadModuleFlags> | undefined
@@ -32,6 +40,7 @@ if (window === window.top) {
       preloadModuleFlags = {
         passwordCapture: raw.passwordCapture !== false,
         passwordAutofill: raw.passwordAutofill !== false,
+        meetingCopilot: raw.meetingCopilot !== false,
       }
     }
   } catch {
@@ -867,3 +876,425 @@ function installWebNotificationShim(): void {
 }
 
 installWebNotificationShim()
+
+function installGoogleMeetCopilotBridge(): void {
+  if (window !== window.top) return
+  if (!/^meet\.google\.com$/i.test(window.location.hostname)) return
+  try {
+    const raw = ipcRenderer.sendSync(TAB_GET_ENABLED_MODULES_CHANNEL) as
+      | Partial<TabPreloadModuleFlags>
+      | undefined
+    if (raw && raw.meetingCopilot === false) return
+  } catch {
+    // Keep default enabled if sync check fails
+  }
+
+  const randomHex = Array.from(crypto.getRandomValues(new Uint8Array(12)), (b) =>
+    b.toString(16).padStart(2, '0'),
+  ).join('')
+  const handshakeToken = `__wbMeetPort_${randomHex}`
+
+  let mainWorldPort: MessagePort | null = null
+  let hookState = {
+    hookInstalled: false,
+    micStreamReady: false,
+    captionsDetected: false,
+    aiSpeaking: false,
+    realMicMutedByCopilot: false,
+  }
+
+  const pushStatus = (): void => {
+    try {
+      ipcRenderer.send(TAB_MEETING_STATUS_CHANNEL, {
+        ...hookState,
+        url: window.location.href,
+      })
+    } catch {
+      // ignore if preload tearing down
+    }
+  }
+
+  const onHandshakeMessage = (ev: MessageEvent): void => {
+    if (ev.source !== window || ev.data !== handshakeToken || !ev.ports?.[0]) return
+    window.removeEventListener('message', onHandshakeMessage, true)
+    const port = ev.ports[0]
+    mainWorldPort = port
+    port.onmessage = (msgEv: MessageEvent): void => {
+      const data = msgEv.data as Record<string, unknown> | undefined
+      if (!data || data.type !== 'status') return
+      hookState = {
+        hookInstalled: Boolean(data.hookInstalled),
+        micStreamReady: Boolean(data.micStreamReady),
+        captionsDetected: hookState.captionsDetected,
+        aiSpeaking: Boolean(data.aiSpeaking),
+        realMicMutedByCopilot: Boolean(data.realMicMutedByCopilot),
+      }
+      pushStatus()
+    }
+    port.start()
+  }
+  window.addEventListener('message', onHandshakeMessage, true)
+
+  const bridgeScript = `(() => {
+    if (window.__wbMeetVirtualMicInstalled) return;
+    window.__wbMeetVirtualMicInstalled = true;
+
+    const channel = new MessageChannel();
+    const port = channel.port1;
+    let audioCtx = null;
+    let destNode = null;
+    let realMicGain = null;
+    let monitorGain = null;
+    let manualMuted = false;
+    let activePlayCount = 0;
+
+    const sendStatus = () => {
+      try {
+        port.postMessage({
+          type: 'status',
+          hookInstalled: true,
+          micStreamReady: Boolean(destNode),
+          aiSpeaking: activePlayCount > 0,
+          realMicMutedByCopilot: manualMuted || activePlayCount > 0,
+        });
+      } catch {}
+    };
+
+    const syncRealMicGain = () => {
+      if (!realMicGain || !audioCtx) return;
+      const shouldMute = manualMuted || activePlayCount > 0;
+      try {
+        realMicGain.gain.setTargetAtTime(shouldMute ? 0 : 1, audioCtx.currentTime, 0.015);
+      } catch {
+        realMicGain.gain.value = shouldMute ? 0 : 1;
+      }
+    };
+
+    const ensureAudioGraph = () => {
+      const AudioCtx = window.AudioContext || window.webkitAudioContext;
+      if (!AudioCtx) return null;
+      if (!audioCtx) {
+        audioCtx = new AudioCtx();
+      }
+      if (audioCtx.state === 'suspended') {
+        void audioCtx.resume().catch(() => undefined);
+      }
+      if (!destNode) {
+        destNode = audioCtx.createMediaStreamDestination();
+      }
+      if (!realMicGain) {
+        realMicGain = audioCtx.createGain();
+        realMicGain.gain.value = 1;
+        realMicGain.connect(destNode);
+      }
+      if (!monitorGain) {
+        monitorGain = audioCtx.createGain();
+        monitorGain.gain.value = 0.22;
+        monitorGain.connect(audioCtx.destination);
+      }
+      return audioCtx;
+    };
+
+    const decodeBase64ToArrayBuffer = (b64) => {
+      const bin = atob(b64);
+      const len = bin.length;
+      const bytes = new Uint8Array(len);
+      for (let i = 0; i < len; i += 1) {
+        bytes[i] = bin.charCodeAt(i);
+      }
+      return bytes.buffer;
+    };
+
+    port.onmessage = async (ev) => {
+      const msg = ev.data;
+      if (!msg || typeof msg !== 'object') return;
+      if (msg.type === 'probe-status') {
+        sendStatus();
+        return;
+      }
+      if (msg.type === 'set-real-mic-muted') {
+        manualMuted = Boolean(msg.muted);
+        ensureAudioGraph();
+        syncRealMicGain();
+        sendStatus();
+        return;
+      }
+      if (msg.type === 'inject-audio' && typeof msg.audioBase64 === 'string') {
+        const ctx = ensureAudioGraph();
+        if (!ctx || !destNode) return;
+        try {
+          if (ctx.state === 'suspended') {
+            await ctx.resume();
+          }
+          const arrayBuf = decodeBase64ToArrayBuffer(msg.audioBase64);
+          const audioBuf = await ctx.decodeAudioData(arrayBuf);
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuf;
+          source.playbackRate.value =
+            typeof msg.rate === 'number' && msg.rate >= 0.75 && msg.rate <= 1.4 ? msg.rate : 1.0;
+
+          if (msg.muteRealMic !== false) {
+            activePlayCount += 1;
+            syncRealMicGain();
+          }
+          sendStatus();
+
+          source.connect(destNode);
+          if (monitorGain) {
+            source.connect(monitorGain);
+          }
+          source.onended = () => {
+            if (msg.muteRealMic !== false) {
+              activePlayCount = Math.max(0, activePlayCount - 1);
+              syncRealMicGain();
+            }
+            sendStatus();
+          };
+          source.start(0);
+        } catch {
+          activePlayCount = Math.max(0, activePlayCount - 1);
+          syncRealMicGain();
+          sendStatus();
+        }
+      }
+    };
+    port.start();
+    window.postMessage(${JSON.stringify(handshakeToken)}, '*', [channel.port2]);
+
+    const md = navigator.mediaDevices;
+    if (md && typeof md.getUserMedia === 'function') {
+      const origGetUserMedia = md.getUserMedia.bind(md);
+      md.getUserMedia = async function wrappedGetUserMedia(constraints) {
+        const stream = await origGetUserMedia(constraints);
+        if (!constraints || !constraints.audio) {
+          return stream;
+        }
+        try {
+          const ctx = ensureAudioGraph();
+          if (!ctx || !destNode || !realMicGain) {
+            return stream;
+          }
+          const audioTracks = stream.getAudioTracks();
+          if (audioTracks.length === 0) {
+            return stream;
+          }
+          const micOnlyStream = new MediaStream(audioTracks);
+          const micSource = ctx.createMediaStreamSource(micOnlyStream);
+          micSource.connect(realMicGain);
+
+          const outTracks = [
+            ...stream.getVideoTracks(),
+            ...destNode.stream.getAudioTracks().map((t) => t.clone()),
+          ];
+          const mixed = new MediaStream(outTracks);
+          for (const outAudio of mixed.getAudioTracks()) {
+            const origStop = outAudio.stop.bind(outAudio);
+            outAudio.stop = function wrappedStop() {
+              try {
+                micSource.disconnect();
+              } catch {}
+              audioTracks.forEach((t) => {
+                try {
+                  t.stop();
+                } catch {}
+              });
+              return origStop();
+            };
+          }
+          sendStatus();
+          return mixed;
+        } catch {
+          return stream;
+        }
+      };
+    }
+
+    sendStatus();
+  })();`
+
+  try {
+    void webFrame.executeJavaScript(bridgeScript).catch(() => undefined)
+  } catch {
+    // Ignore if webFrame is unavailable
+  }
+
+  const tryEnableMeetCaptions = (): void => {
+    const selectors = [
+      'button[aria-label*="Turn on captions" i]',
+      'button[aria-label*="captions" i]',
+      'button[aria-label*="开启字幕"]',
+      'button[aria-label*="字幕"]',
+    ]
+    for (const sel of selectors) {
+      const btns = Array.from(document.querySelectorAll(sel)) as HTMLButtonElement[]
+      for (const btn of btns) {
+        const pressed = btn.getAttribute('aria-pressed')
+        if (pressed === 'false' || (!pressed && /turn on|开启/i.test(btn.getAttribute('aria-label') || ''))) {
+          btn.click()
+          return
+        }
+      }
+    }
+  }
+
+  const trySendMeetChat = async (text: string): Promise<void> => {
+    const findChatTextarea = (): HTMLTextAreaElement | null => {
+      const candidates = Array.from(document.querySelectorAll('textarea')) as HTMLTextAreaElement[]
+      return (
+        candidates.find((ta) => {
+          const label = `${ta.getAttribute('aria-label') || ''} ${ta.placeholder || ''} ${ta.name || ''}`
+          return /message|chat|消息|发送/i.test(label)
+        }) ?? null
+      )
+    }
+
+    let textarea = findChatTextarea()
+    if (!textarea) {
+      const chatBtn = document.querySelector(
+        'button[aria-label*="Chat with everyone" i], button[aria-label*="与所有人聊天"], button[data-panel-id="2"]',
+      ) as HTMLButtonElement | null
+      if (chatBtn) {
+        chatBtn.click()
+        await new Promise((r) => window.setTimeout(r, 280))
+        textarea = findChatTextarea()
+      }
+    }
+    if (!textarea) return
+
+    textarea.focus()
+    const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set
+    if (setter) {
+      setter.call(textarea, text)
+    } else {
+      textarea.value = text
+    }
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    textarea.dispatchEvent(new Event('change', { bubbles: true }))
+
+    await new Promise((r) => window.setTimeout(r, 60))
+    const sendBtn = document.querySelector(
+      'button[aria-label*="Send a message" i], button[aria-label*="发送消息"], button[aria-label="发送"]',
+    ) as HTMLButtonElement | null
+    if (sendBtn && !sendBtn.disabled) {
+      sendBtn.click()
+      return
+    }
+    textarea.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', bubbles: true, cancelable: true }),
+    )
+  }
+
+  ipcRenderer.on(TAB_MEETING_COMMAND_CHANNEL, (_ev, cmd: TabMeetingCommand) => {
+    if (!cmd || typeof cmd !== 'object') return
+    if (cmd.type === 'enable-captions') {
+      tryEnableMeetCaptions()
+      return
+    }
+    if (cmd.type === 'send-chat') {
+      void trySendMeetChat(cmd.text)
+      return
+    }
+    if (mainWorldPort) {
+      mainWorldPort.postMessage(cmd)
+    }
+  })
+
+  // Live Google Meet CC Caption Observer
+  window.addEventListener('DOMContentLoaded', () => {
+    let lastCaptionKey = ''
+    let captionScanTimer: number | null = null
+
+    const scanCaptions = (): void => {
+      captionScanTimer = null
+      const regionCandidates = Array.from(
+        document.querySelectorAll(
+          'div[role="region"][aria-label*="Captions" i], div[role="region"][aria-label*="字幕"], div[jsname="dsyhDe"], div[aria-live="polite"]',
+        ),
+      ) as HTMLElement[]
+
+      let foundText = ''
+      let foundSpeaker = '对方'
+
+      for (const region of regionCandidates) {
+        if (!region || region.closest('[role="alert"]')) continue
+        const style = window.getComputedStyle(region)
+        if (style.display === 'none' || style.visibility === 'hidden') continue
+        const rect = region.getBoundingClientRect()
+        if (rect.width < 120 || rect.height < 20) continue
+
+        // Prefer Meet's caption utterance lines if present
+        const textNodes = Array.from(
+          region.querySelectorAll('div[jsname="tgaKEf"], .bh44bd, .VbkSUe'),
+        ) as HTMLElement[]
+
+        if (textNodes.length > 0) {
+          const latestBlock = textNodes[textNodes.length - 1]!
+          const raw = (latestBlock.innerText || latestBlock.textContent || '').trim()
+          if (raw.length >= 2) {
+            foundText = raw
+            const parent = latestBlock.parentElement
+            const speakerEl = parent?.querySelector('.NWpY1d, .KcIKyf, .zs7s8d, img[alt]') as HTMLElement | null
+            if (speakerEl) {
+              const sp = (speakerEl.innerText || speakerEl.getAttribute('alt') || '').trim()
+              if (sp && sp.length < 48) foundSpeaker = sp
+            }
+          }
+        } else {
+          const lines = (region.innerText || '')
+            .split(/\n+/)
+            .map((s) => s.trim())
+            .filter(Boolean)
+          if (lines.length >= 2) {
+            const candidateSpeaker = lines[lines.length - 2]!
+            const candidateText = lines[lines.length - 1]!
+            if (candidateText.length >= 2 && candidateSpeaker.length <= 40) {
+              foundSpeaker = candidateSpeaker
+              foundText = candidateText
+            }
+          } else if (lines.length === 1 && lines[0]!.length >= 3) {
+            foundText = lines[0]!
+          }
+        }
+
+        if (foundText) break
+      }
+
+      if (!foundText) return
+      if (/^(you're muted|microphone muted|live captions|字幕|正在开启字幕)/i.test(foundText)) {
+        return
+      }
+
+      if (!hookState.captionsDetected) {
+        hookState.captionsDetected = true
+        pushStatus()
+      }
+
+      const key = `${foundSpeaker}|${foundText}`
+      if (key === lastCaptionKey) return
+      lastCaptionKey = key
+
+      ipcRenderer.send(TAB_MEETING_CAPTION_CHANNEL, {
+        speaker: foundSpeaker,
+        text: foundText,
+        url: window.location.href,
+      })
+    }
+
+    const scheduleScan = (): void => {
+      if (captionScanTimer !== null) return
+      captionScanTimer = window.setTimeout(scanCaptions, 180)
+    }
+
+    const observer = new MutationObserver(scheduleScan)
+    if (document.body) {
+      observer.observe(document.body, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+      })
+    }
+    pushStatus()
+  })
+}
+
+installGoogleMeetCopilotBridge()

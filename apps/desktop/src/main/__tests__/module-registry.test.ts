@@ -70,9 +70,10 @@ describe('FeatureModuleRegistry', () => {
     expect(registry.getTabPreloadFlags()).toEqual({
       passwordCapture: true,
       passwordAutofill: false,
+      meetingCopilot: true,
     })
 
-    // Turn on Pure Mode -> disables every module & turns off both preload flags
+    // Turn on Pure Mode -> disables every module & turns off preload flags
     const pureState = await registry.setPureMode(true)
     expect(pureState.pureMode).toBe(true)
     expect(pureState.modules.every((m) => !m.enabled)).toBe(true)
@@ -80,6 +81,7 @@ describe('FeatureModuleRegistry', () => {
     expect(registry.getTabPreloadFlags()).toEqual({
       passwordCapture: false,
       passwordAutofill: false,
+      meetingCopilot: false,
     })
 
     // Reload from disk while in Pure Mode -> stays in Pure Mode
@@ -96,6 +98,7 @@ describe('FeatureModuleRegistry', () => {
     expect(reloaded.getTabPreloadFlags()).toEqual({
       passwordCapture: true,
       passwordAutofill: false,
+      meetingCopilot: true,
     })
   })
 

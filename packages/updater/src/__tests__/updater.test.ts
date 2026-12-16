@@ -9,6 +9,7 @@ import {
   isNewerVersion,
   matchReleaseAsset,
   normalizeSha512Hex,
+  parseReleaseUpdatePolicy,
   parseSha512Manifest,
   sanitizeUpdateAssetName,
   SHA512_MANIFEST_ASSET_NAME,
@@ -461,5 +462,58 @@ describe('updater', () => {
     } finally {
       await rm(dir, { recursive: true, force: true })
     }
+  })
+
+  it('parses per-release remindMode policy directives and exposes them on UpdateState', async () => {
+    const parsedForce = parseReleaseUpdatePolicy(
+      '<!-- mulspace-update: {"remindMode":"force","remindTitle":"重要更新","remindMessage":"建议立刻升级"} -->\n\n## What is Changed\n- Meeting Copilot',
+    )
+    expect(parsedForce).toEqual({
+      remindMode: 'force',
+      remindTitle: '重要更新',
+      remindMessage: '建议立刻升级',
+      cleanNotes: '## What is Changed\n- Meeting Copilot',
+    })
+
+    expect(parseReleaseUpdatePolicy('[prompt-update]\nBug fixes').remindMode).toBe('prompt')
+    expect(parseReleaseUpdatePolicy('Regular release').remindMode).toBe('silent')
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url.endsWith('/releases/latest')) {
+        return new Response(
+          JSON.stringify({
+            tag_name: 'v1.0.32',
+            name: 'Mulspace v1.0.32',
+            body: '<!-- mulspace-update: {"remindMode":"force","remindTitle":"重磅功能上线","remindMessage":"新增会议同传 (Beta)"} -->\n\n- Added feature',
+            html_url: 'https://github.com/EastAndWeast/Mulspace/releases/tag/v1.0.32',
+            assets: [
+              {
+                name: 'Mulspace-1.0.32-mac-arm64.zip',
+                browser_download_url:
+                  'https://github.com/EastAndWeast/Mulspace/releases/download/v1.0.32/Mulspace-1.0.32-mac-arm64.zip',
+                size: 1024,
+              },
+            ],
+          }),
+          { status: 200 },
+        )
+      }
+      return new Response('', { status: 404 })
+    }
+
+    const service = new UpdateService({
+      currentVersion: '1.0.31',
+      disableScheduler: true,
+      fetchFn: mockFetch,
+      platform: 'darwin',
+      arch: 'arm64',
+    })
+    const state = await service.checkForUpdates()
+    expect(state.status).toBe('available')
+    expect(state.remindMode).toBe('force')
+    expect(state.remindTitle).toBe('重磅功能上线')
+    expect(state.remindMessage).toBe('新增会议同传 (Beta)')
+    expect(state.releaseNotes).toBe('- Added feature')
   })
 })

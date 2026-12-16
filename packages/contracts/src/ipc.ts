@@ -24,6 +24,13 @@ import type {
   FeatureModulesState,
 } from './module.js'
 import type {
+  MeetingCopilotConfig,
+  MeetingCopilotState,
+  MeetingSpeakOptions,
+  MeetingSpeakResult,
+  MeetingTtsPreviewResult,
+} from './meeting.js'
+import type {
   HistoryEntry,
   OmniboxPopupAction,
   OmniboxPopupState,
@@ -320,6 +327,26 @@ export const IPC_CHANNELS = {
   MODULES_RESET_DEFAULTS: 'wb:modules:reset-defaults',
   MODULES_REPORT_ERROR: 'wb:modules:report-error',
   TAB_GET_ENABLED_MODULES: 'wb:tab:get-enabled-modules',
+  // Meeting Copilot (Google Meet real-time translation & virtual mic)
+  MEETING_GET_STATE: 'wb:meeting:get-state',
+  MEETING_START: 'wb:meeting:start',
+  MEETING_STOP: 'wb:meeting:stop',
+  MEETING_UPDATE_CONFIG: 'wb:meeting:update-config',
+  MEETING_SET_OVERLAY_VISIBLE: 'wb:meeting:set-overlay-visible',
+  MEETING_TRANSLATE_OUTGOING: 'wb:meeting:translate-outgoing',
+  MEETING_TRANSCRIBE_AND_TRANSLATE_AUDIO: 'wb:meeting:transcribe-and-translate-audio',
+  MEETING_SPEAK_TEXT_TO_MEET: 'wb:meeting:speak-text-to-meet',
+  MEETING_PREVIEW_TTS: 'wb:meeting:preview-tts',
+  MEETING_SEND_TO_CHAT: 'wb:meeting:send-to-chat',
+  MEETING_SET_REAL_MIC_MUTED: 'wb:meeting:set-real-mic-muted',
+  MEETING_ENABLE_CAPTIONS: 'wb:meeting:enable-captions',
+  MEETING_CLEAR_TRANSCRIPT: 'wb:meeting:clear-transcript',
+  MEETING_GENERATE_SUMMARY: 'wb:meeting:generate-summary',
+  MEETING_OPEN_CONFIG_DIALOG: 'wb:meeting:open-config-dialog',
+  MEETING_STATE_UPDATED: 'wb:meeting:state-updated',
+  TAB_MEETING_CAPTION: 'wb:tab:meeting-caption',
+  TAB_MEETING_STATUS: 'wb:tab:meeting-status',
+  TAB_MEETING_COMMAND: 'wb:tab:meeting-command',
 } as const
 
 export interface BrowserApi {
@@ -533,4 +560,26 @@ export interface BrowserApi {
   setFeatureModulesPureMode(enabled: boolean): Promise<FeatureModulesState>
   resetFeatureModules(): Promise<FeatureModulesState>
   reportFeatureModuleError(moduleId: BuiltinFeatureModuleId, message: string): Promise<FeatureModulesState>
+  // Meeting Copilot (Google Meet)
+  getMeetingCopilotState(): Promise<MeetingCopilotState>
+  startMeetingCopilot(workspaceId?: WorkspaceId, tabId?: TabId): Promise<MeetingCopilotState>
+  stopMeetingCopilot(): Promise<MeetingCopilotState>
+  updateMeetingCopilotConfig(patch: Partial<MeetingCopilotConfig>): Promise<MeetingCopilotState>
+  setMeetingOverlayVisible(visible: boolean): Promise<MeetingCopilotState>
+  translateMeetingOutgoing(zhText: string, options?: MeetingSpeakOptions): Promise<MeetingSpeakResult>
+  transcribeAndTranslateMeetingAudio(
+    audioBase64: string,
+    mimeType: string,
+    options?: MeetingSpeakOptions,
+  ): Promise<MeetingSpeakResult>
+  speakMeetingTextToMeet(enText: string): Promise<boolean>
+  previewMeetingTts(enText: string): Promise<MeetingTtsPreviewResult>
+  sendMeetingTextToChat(text: string): Promise<boolean>
+  setMeetingRealMicMuted(muted: boolean): Promise<boolean>
+  triggerMeetCaptions(): Promise<boolean>
+  clearMeetingTranscript(): Promise<MeetingCopilotState>
+  generateMeetingSummary(): Promise<string>
+  openMeetingConfigDialog(): Promise<void>
+  onMeetingStateUpdated(listener: (state: MeetingCopilotState) => void): () => void
+  onOpenMeetingDialog(listener: () => void): () => void
 }

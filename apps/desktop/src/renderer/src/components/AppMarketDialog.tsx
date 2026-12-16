@@ -82,6 +82,7 @@ const OPENABLE_FEATURE_IDS = new Set<BuiltinFeatureModuleId>([
   'page-translate',
   'screen-capture',
   'chrome-extensions',
+  'meeting-copilot',
 ])
 
 const PHASE2_DISCOVER_PACKS = [

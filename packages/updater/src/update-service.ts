@@ -7,6 +7,7 @@ import {
   type IKernelContext,
   type IKernelModule,
   type UpdateAsset,
+  type UpdateRemindMode,
   type UpdateState,
 } from '@wb/contracts'
 import { matchReleaseAsset } from './asset-matcher.js'
@@ -91,6 +92,75 @@ export function sanitizeUpdateAssetName(name: string): string | null {
   const lower = base.toLowerCase()
   if (!ALLOWED_ASSET_EXTENSIONS.some((ext) => lower.endsWith(ext))) return null
   return base
+}
+
+const RELEASE_POLICY_COMMENT_RE = /<!--\s*mulspace-update\s*:\s*([\s\S]*?)-->/i
+
+export interface ParsedReleaseUpdatePolicy {
+  remindMode: UpdateRemindMode
+  remindTitle?: string
+  remindMessage?: string
+  cleanNotes?: string
+}
+
+/**
+ * Extracts author-controlled push reminder metadata from GitHub release notes.
+ * Supports `<!-- mulspace-update: {"remindMode":"force",...} -->` or `[force-update]` / `[prompt-update]`.
+ */
+export function parseReleaseUpdatePolicy(rawBody?: string): ParsedReleaseUpdatePolicy {
+  if (!rawBody || typeof rawBody !== 'string') {
+    return { remindMode: 'silent' }
+  }
+
+  let remindMode: UpdateRemindMode = 'silent'
+  let remindTitle: string | undefined
+  let remindMessage: string | undefined
+
+  const match = RELEASE_POLICY_COMMENT_RE.exec(rawBody)
+  if (match && match[1]) {
+    try {
+      const parsed = JSON.parse(match[1].trim()) as {
+        remindMode?: unknown
+        remindTitle?: unknown
+        remindMessage?: unknown
+      }
+      if (
+        parsed.remindMode === 'silent' ||
+        parsed.remindMode === 'prompt' ||
+        parsed.remindMode === 'force'
+      ) {
+        remindMode = parsed.remindMode
+      }
+      if (typeof parsed.remindTitle === 'string' && parsed.remindTitle.trim()) {
+        remindTitle = parsed.remindTitle.trim().slice(0, 120)
+      }
+      if (typeof parsed.remindMessage === 'string' && parsed.remindMessage.trim()) {
+        remindMessage = parsed.remindMessage.trim().slice(0, 500)
+      }
+    } catch {
+      // Ignore malformed JSON directive
+    }
+  }
+
+  const stripped = rawBody
+    .replace(RELEASE_POLICY_COMMENT_RE, '')
+    .replace(/\[(?:force-update|prompt-update|remind-update)\]/gi, '')
+    .trim()
+
+  if (remindMode === 'silent') {
+    if (/\[force-update\]/i.test(rawBody)) {
+      remindMode = 'force'
+    } else if (/\[(?:prompt-update|remind-update)\]/i.test(rawBody)) {
+      remindMode = 'prompt'
+    }
+  }
+
+  return {
+    remindMode,
+    ...(remindTitle ? { remindTitle } : {}),
+    ...(remindMessage ? { remindMessage } : {}),
+    ...(stripped ? { cleanNotes: stripped } : {}),
+  }
 }
 
 interface GitHubReleasePayload {
@@ -250,6 +320,7 @@ export class UpdateService implements IKernelModule {
 
       const payload = (await res.json()) as GitHubReleasePayload
       const latestRaw = (payload.tag_name ?? '').replace(/^v/i, '') || this.options.currentVersion
+      const policy = parseReleaseUpdatePolicy(payload.body)
       const assets: UpdateAsset[] = (payload.assets ?? [])
         .filter((a) => a.name && a.browser_download_url)
         .map((a) => ({
@@ -295,7 +366,7 @@ export class UpdateService implements IKernelModule {
           currentVersion: this.options.currentVersion,
           latestVersion: latestRaw,
           releaseName: payload.name ?? `v${latestRaw}`,
-          releaseNotes: payload.body?.slice(0, 1500),
+          releaseNotes: policy.cleanNotes?.slice(0, 1500),
           releaseUrl: payload.html_url ?? `https://github.com/${this.repoSlug}/releases`,
           matchedAsset: null,
           publishedAt: payload.published_at,
@@ -307,6 +378,9 @@ export class UpdateService implements IKernelModule {
           downloadedFilePath: null,
           downloadedVersion: null,
           downloadedSha512: null,
+          remindMode: undefined,
+          remindTitle: undefined,
+          remindMessage: undefined,
         })
         return this.getState()
       }
@@ -318,7 +392,7 @@ export class UpdateService implements IKernelModule {
           currentVersion: this.options.currentVersion,
           latestVersion: latestRaw,
           releaseName: payload.name ?? `v${latestRaw}`,
-          releaseNotes: payload.body?.slice(0, 1500),
+          releaseNotes: policy.cleanNotes?.slice(0, 1500),
           releaseUrl: payload.html_url ?? `https://github.com/${this.repoSlug}/releases`,
           matchedAsset,
           publishedAt: payload.published_at,
@@ -330,6 +404,9 @@ export class UpdateService implements IKernelModule {
           downloadedFilePath: cachedFile.path,
           downloadedVersion: latestRaw,
           downloadedSha512: cachedFile.sha512,
+          remindMode: policy.remindMode,
+          remindTitle: policy.remindTitle,
+          remindMessage: policy.remindMessage,
         })
         return this.getState()
       }
@@ -339,7 +416,7 @@ export class UpdateService implements IKernelModule {
         currentVersion: this.options.currentVersion,
         latestVersion: latestRaw,
         releaseName: payload.name ?? `v${latestRaw}`,
-        releaseNotes: payload.body?.slice(0, 1500),
+        releaseNotes: policy.cleanNotes?.slice(0, 1500),
         releaseUrl: payload.html_url ?? `https://github.com/${this.repoSlug}/releases`,
         matchedAsset,
         publishedAt: payload.published_at,
@@ -351,6 +428,9 @@ export class UpdateService implements IKernelModule {
         downloadedFilePath: null,
         downloadedVersion: null,
         downloadedSha512: null,
+        remindMode: policy.remindMode,
+        remindTitle: policy.remindTitle,
+        remindMessage: policy.remindMessage,
       })
 
       if (

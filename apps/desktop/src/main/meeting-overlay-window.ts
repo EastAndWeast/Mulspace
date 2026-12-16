@@ -1,0 +1,183 @@
+import { BrowserWindow, screen, session, type WebContents } from 'electron'
+import { is } from '@electron-toolkit/utils'
+import { IPC_CHANNELS, type MeetingCopilotState } from '@wb/contracts'
+import { join } from 'node:path'
+
+export interface MeetingOverlayWindowOptions {
+  onUserClosed?: () => void
+  onWebContentsCreated?: (webContentsId: number) => void
+  onWebContentsDestroyed?: (webContentsId: number) => void
+  isTrustedChrome?: (wc: WebContents) => boolean
+}
+
+export class MeetingOverlayWindow {
+  private win: BrowserWindow | null = null
+  private loadPromise: Promise<void> | null = null
+  private lastState: MeetingCopilotState | null = null
+  private destroying = false
+  private permissionInstalled = false
+
+  constructor(private readonly options: MeetingOverlayWindowOptions = {}) {}
+
+  private ensureOverlayAudioPermission(): void {
+    if (this.permissionInstalled) return
+    this.permissionInstalled = true
+    const ses = session.defaultSession
+    const isAllowed = (webContents: WebContents | null | undefined, permission: string): boolean => {
+      if (!webContents || webContents.isDestroyed()) return false
+      if (permission !== 'media' && permission !== 'audioCapture') return false
+      if (this.options.isTrustedChrome?.(webContents)) return true
+      return Boolean(this.win && !this.win.isDestroyed() && webContents.id === this.win.webContents.id)
+    }
+    ses.setPermissionCheckHandler((webContents, permission) => isAllowed(webContents, permission))
+    ses.setPermissionRequestHandler((webContents, permission, callback) => {
+      callback(isAllowed(webContents, permission))
+    })
+  }
+
+  getWebContentsId(): number | null {
+    if (!this.win || this.win.isDestroyed()) return null
+    return this.win.webContents.id
+  }
+
+  isVisible(): boolean {
+    return Boolean(this.win && !this.win.isDestroyed() && this.win.isVisible())
+  }
+
+  async show(initialState?: MeetingCopilotState): Promise<void> {
+    if (initialState) {
+      this.lastState = initialState
+    }
+    const win = this.ensureWindow()
+    if (this.loadPromise) {
+      await this.loadPromise.catch(() => undefined)
+    }
+    if (win.isDestroyed()) return
+    win.showInactive()
+    win.setAlwaysOnTop(true, 'floating')
+    if (this.lastState && !win.webContents.isDestroyed()) {
+      win.webContents.send(IPC_CHANNELS.MEETING_STATE_UPDATED, this.lastState)
+    }
+  }
+
+  hide(): void {
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.hide()
+    }
+  }
+
+  sendState(state: MeetingCopilotState): void {
+    this.lastState = state
+    if (this.win && !this.win.isDestroyed() && !this.win.webContents.isDestroyed()) {
+      this.win.webContents.send(IPC_CHANNELS.MEETING_STATE_UPDATED, state)
+    }
+  }
+
+  destroy(): void {
+    this.destroying = true
+    if (this.win && !this.win.isDestroyed()) {
+      const wcId = this.win.webContents.id
+      this.options.onWebContentsDestroyed?.(wcId)
+      this.win.destroy()
+    }
+    this.win = null
+    this.loadPromise = null
+  }
+
+  private ensureWindow(): BrowserWindow {
+    if (this.win && !this.win.isDestroyed()) {
+      return this.win
+    }
+
+    this.ensureOverlayAudioPermission()
+
+    const workArea = screen.getPrimaryDisplay().workArea
+    const width = 680
+    const height = 264
+    const x = Math.round(workArea.x + (workArea.width - width) / 2)
+    const y = Math.round(workArea.y + workArea.height - height - 28)
+
+    const overlayWin = new BrowserWindow({
+      width,
+      height,
+      minWidth: 460,
+      minHeight: 168,
+      x,
+      y,
+      frame: false,
+      transparent: true,
+      alwaysOnTop: true,
+      resizable: true,
+      minimizable: false,
+      maximizable: false,
+      fullscreenable: false,
+      skipTaskbar: true,
+      hasShadow: true,
+      show: false,
+      webPreferences: {
+        preload: join(__dirname, '../preload/index.cjs'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+
+    const overlayWcId = overlayWin.webContents.id
+    this.options.onWebContentsCreated?.(overlayWcId)
+
+    overlayWin.setAlwaysOnTop(true, 'floating')
+    overlayWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+
+    overlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+    overlayWin.webContents.on('will-navigate', (event, navUrl) => {
+      const devUrl = is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined
+      if (devUrl) {
+        try {
+          if (new URL(navUrl).origin === new URL(devUrl).origin) return
+        } catch {
+          // block malformed
+        }
+      } else if (navUrl.startsWith('file://')) {
+        return
+      }
+      event.preventDefault()
+    })
+
+    overlayWin.on('close', (event) => {
+      if (this.destroying) return
+      event.preventDefault()
+      overlayWin.hide()
+      this.options.onUserClosed?.()
+    })
+
+    overlayWin.on('closed', () => {
+      this.options.onWebContentsDestroyed?.(overlayWcId)
+      if (this.win === overlayWin) {
+        this.win = null
+        this.loadPromise = null
+      }
+    })
+
+    overlayWin.webContents.once('did-finish-load', () => {
+      if (this.lastState && !overlayWin.webContents.isDestroyed()) {
+        overlayWin.webContents.send(IPC_CHANNELS.MEETING_STATE_UPDATED, this.lastState)
+      }
+    })
+
+    this.loadPromise = (async () => {
+      const devUrl = is.dev ? process.env['ELECTRON_RENDERER_URL'] : undefined
+      if (devUrl) {
+        const target = new URL(devUrl)
+        target.searchParams.set('surface', 'meeting-overlay')
+        await overlayWin.webContents.loadURL(target.toString())
+      } else {
+        await overlayWin.webContents.loadFile(join(__dirname, '../renderer/index.html'), {
+          query: { surface: 'meeting-overlay' },
+        })
+      }
+    })().catch(() => undefined)
+
+    this.win = overlayWin
+    return overlayWin
+  }
+}

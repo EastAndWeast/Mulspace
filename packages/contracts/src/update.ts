@@ -8,6 +8,8 @@ export type UpdateStatusKind =
   | 'up-to-date'
   | 'error'
 
+export type UpdateRemindMode = 'silent' | 'prompt' | 'force'
+
 export interface UpdateAsset {
   name: string
   downloadUrl: string
@@ -34,6 +36,9 @@ export interface UpdateState {
   downloadedVersion?: string | null
   downloadedSha512?: string | null
   managedByStore?: boolean
+  remindMode?: UpdateRemindMode
+  remindTitle?: string
+  remindMessage?: string
 }
 
 export interface UpdateInstallResult {

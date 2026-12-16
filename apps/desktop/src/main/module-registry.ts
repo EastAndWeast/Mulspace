@@ -166,6 +166,36 @@ export const BUILTIN_FEATURE_MANIFESTS: FeatureModuleManifest[] = [
       },
     ],
   },
+  {
+    id: 'meeting-copilot',
+    name: '会议同传助手 (Beta)',
+    version: '1.0.0',
+    kind: 'builtin-feature',
+    category: 'ai',
+    description: '跨国会议置顶中英双语字幕、中文转英文提词，以及 Google Meet 免驱动 AI 英文替你说。',
+    mountPoints: ['底部快捷工具栏', '置顶双语字幕窗', 'Google Meet 虚拟麦'],
+    defaultEnabled: true,
+    configSchema: [
+      {
+        key: 'defaultTone',
+        label: '默认英文表达语气',
+        type: 'select',
+        defaultValue: 'business',
+        options: [
+          { value: 'business', label: '商务专业' },
+          { value: 'technical', label: '技术讨论' },
+          { value: 'casual', label: '日常口语' },
+        ],
+      },
+      {
+        key: 'autoEnableMeetCaptions',
+        label: '启动同传时自动尝试开启 Meet 英文字幕',
+        description: '用于免费获取对方发言的英文原声字幕并实时翻译为中文。',
+        type: 'boolean',
+        defaultValue: true,
+      },
+    ],
+  },
 ]
 
 const MANIFEST_BY_ID = new Map<BuiltinFeatureModuleId, FeatureModuleManifest>(
@@ -369,6 +399,7 @@ export class FeatureModuleRegistry {
     return {
       passwordCapture: pwEnabled && capturePrompt,
       passwordAutofill: pwEnabled && inlineAutofill,
+      meetingCopilot: this.isEnabled('meeting-copilot'),
     }
   }
 

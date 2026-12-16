@@ -9,6 +9,7 @@ import {
   type ImportProxySubscriptionInput,
   type McpHostConfig,
   type McpServerConfig,
+  type MeetingTone,
   type MultabPrefsPatch,
   type MultabRolePackId,
   type OmniboxPopupAction,
@@ -87,6 +88,8 @@ import {
   validateLanguageCode,
   validateMcpHostConfigPatch,
   validateMcpServerConfig,
+  validateMeetingConfigPatch,
+  validateMeetingSpeakOptions,
   validateModuleConfigPatch,
   validateMultabPrefsPatch,
   validateMultabRolePackIds,
@@ -122,6 +125,8 @@ import { translateSingleText } from './translate-service.js'
 import { createElectronNetFetch } from './electron-net-fetch.js'
 import { getFeedbackDiagnostics, submitFeedback } from './feedback-service.js'
 import { FeatureModuleRegistry } from './module-registry.js'
+import { MeetingCopilotService } from './meeting-copilot-service.js'
+import { MeetingOverlayWindow } from './meeting-overlay-window.js'
 import { installDownloadedUpdate } from './update-installer.js'
 import { isAllowedOmniboxExternalProtocolUrl, isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
@@ -306,6 +311,65 @@ async function bootstrap(): Promise<void> {
   })
   await moduleRegistry.init()
 
+  let meetingCopilotService!: MeetingCopilotService
+  const meetingOverlayWindow = new MeetingOverlayWindow({
+    onUserClosed: () => {
+      meetingCopilotService?.onOverlayWindowClosed()
+    },
+    onWebContentsCreated: (wcId) => {
+      windowManager.registerAuxiliaryChromeWebContents(wcId)
+    },
+    onWebContentsDestroyed: (wcId) => {
+      windowManager.unregisterAuxiliaryChromeWebContents(wcId)
+    },
+    isTrustedChrome: (wc) => windowManager.isTrustedChromeSender(wc, wc.mainFrame),
+  })
+  meetingCopilotService = new MeetingCopilotService({
+    configFilePath: join(dataDir, 'meeting-copilot-config.json'),
+    events: kernel.events,
+    getProviders: () => currentSettings.llmProviders,
+    getActiveProviderId: () => currentSettings.activeLlmProviderId,
+    getWorkspaceFetch: (wsId) =>
+      wsId ? windowManager.createWorkspaceFetch(wsId) : createElectronNetFetch(),
+    sendTabCommand: (tId, cmd) => windowManager.sendTabMeetingCommand(tId, cmd),
+    getTabInfo: (tId) => windowManager.getTabInfo(tId),
+    onOverlayVisibilityRequest: (visible) => {
+      if (visible) {
+        void meetingOverlayWindow.show(meetingCopilotService.getState())
+      } else {
+        meetingOverlayWindow.hide()
+      }
+    },
+  })
+  await meetingCopilotService.init()
+  const meetingModCfg = moduleRegistry.getConfig('meeting-copilot')
+  if (
+    meetingModCfg.defaultTone === 'business' ||
+    meetingModCfg.defaultTone === 'technical' ||
+    meetingModCfg.defaultTone === 'casual'
+  ) {
+    meetingCopilotService.syncToneFromModuleConfig(
+      meetingModCfg.defaultTone,
+      meetingModCfg.autoEnableMeetCaptions !== false,
+    )
+  }
+  moduleRegistry.registerHooks('meeting-copilot', {
+    onDisable: async () => {
+      await meetingCopilotService.stop()
+    },
+    onConfigChange: (cfg) => {
+      const nextTone: MeetingTone =
+        cfg.defaultTone === 'technical' || cfg.defaultTone === 'casual' ? cfg.defaultTone : 'business'
+      meetingCopilotService.syncToneFromModuleConfig(
+        nextTone,
+        cfg.autoEnableMeetCaptions !== false,
+      )
+    },
+  })
+  kernel.events.on('meeting:updated', ({ state }) => {
+    meetingOverlayWindow.sendState(state)
+  })
+
   windowManager.attachServices({
     tabLifecycle,
     proxyService,
@@ -313,6 +377,7 @@ async function bootstrap(): Promise<void> {
     agentService,
     updateService,
     moduleRegistry,
+    meetingCopilotService,
   })
   kernel
     .use(workspaceService)
@@ -437,6 +502,7 @@ async function bootstrap(): Promise<void> {
     agentService,
     updateService,
     moduleRegistry,
+    meetingCopilotService,
     updateDownloadDir,
     wallpapersDir,
     crashLogPath,
@@ -534,6 +600,7 @@ async function bootstrap(): Promise<void> {
       maintenanceTimer = null
     }
     windowManager.markQuitting()
+    meetingOverlayWindow.destroy()
 
     const flushWork = (async () => {
       await Promise.allSettled([
@@ -566,6 +633,7 @@ function registerIpcHandlers(deps: {
   agentService: AgentService
   updateService: UpdateService
   moduleRegistry: FeatureModuleRegistry
+  meetingCopilotService: MeetingCopilotService
   updateDownloadDir: string
   wallpapersDir: string
   crashLogPath: string
@@ -583,6 +651,7 @@ function registerIpcHandlers(deps: {
     agentService,
     updateService,
     moduleRegistry,
+    meetingCopilotService,
     updateDownloadDir,
     wallpapersDir,
     crashLogPath,
@@ -1395,7 +1464,119 @@ function registerIpcHandlers(deps: {
     try {
       event.returnValue = moduleRegistry.getTabPreloadFlags()
     } catch {
-      event.returnValue = { passwordCapture: true, passwordAutofill: true }
+      event.returnValue = { passwordCapture: true, passwordAutofill: true, meetingCopilot: true }
+    }
+  })
+
+  // Meeting Copilot (Google Meet real-time translation & virtual mic)
+  safeIpcHandle(IPC_CHANNELS.MEETING_GET_STATE, () => meetingCopilotService.getState())
+  safeIpcHandle(IPC_CHANNELS.MEETING_START, (_e, workspaceId?: unknown, tabId?: unknown) => {
+    if (!moduleRegistry.isEnabled('meeting-copilot')) {
+      throw new Error('会议同传助手模块当前已在功能市场停用')
+    }
+    const target =
+      typeof tabId === 'string' && tabId.trim()
+        ? {
+            tabId: assertSafeId(tabId, 'tabId'),
+            workspaceId:
+              typeof workspaceId === 'string' && workspaceId.trim()
+                ? assertSafeId(workspaceId, 'workspaceId')
+                : undefined,
+          }
+        : windowManager.getActiveTabForMeeting()
+    return meetingCopilotService.start(
+      target?.workspaceId ??
+        (typeof workspaceId === 'string' && workspaceId.trim()
+          ? assertSafeId(workspaceId, 'workspaceId')
+          : undefined),
+      target?.tabId,
+    )
+  })
+  safeIpcHandle(IPC_CHANNELS.MEETING_STOP, () => meetingCopilotService.stop())
+  safeIpcHandle(IPC_CHANNELS.MEETING_UPDATE_CONFIG, (_e, patch: unknown) =>
+    meetingCopilotService.updateConfig(validateMeetingConfigPatch(patch)),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_SET_OVERLAY_VISIBLE, (_e, visible: unknown) => {
+    if (!moduleRegistry.isEnabled('meeting-copilot') && visible === true) {
+      throw new Error('会议同传助手模块当前已在功能市场停用')
+    }
+    return meetingCopilotService.setOverlayVisible(assertBoolean(visible, 'visible'))
+  })
+  safeIpcHandle(
+    IPC_CHANNELS.MEETING_TRANSLATE_OUTGOING,
+    (_e, zhText: unknown, options?: unknown) =>
+      meetingCopilotService.translateOutgoing(
+        assertString(zhText, 'zhText', { maxLen: 4000 }),
+        validateMeetingSpeakOptions(options),
+      ),
+  )
+  safeIpcHandle(
+    IPC_CHANNELS.MEETING_TRANSCRIBE_AND_TRANSLATE_AUDIO,
+    (_e, audioBase64: unknown, mimeType: unknown, options?: unknown) =>
+      meetingCopilotService.transcribeAndTranslateAudio(
+        assertString(audioBase64, 'audioBase64', { maxLen: 16 * 1024 * 1024 }),
+        assertString(mimeType, 'mimeType', { maxLen: 128 }),
+        validateMeetingSpeakOptions(options),
+      ),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_SPEAK_TEXT_TO_MEET, (_e, enText: unknown) =>
+    meetingCopilotService.speakTextToMeet(assertString(enText, 'enText', { maxLen: 4000 })),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_PREVIEW_TTS, (_e, enText: unknown) =>
+    meetingCopilotService.previewTts(assertString(enText, 'enText', { maxLen: 4000 })),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_SEND_TO_CHAT, (_e, text: unknown) =>
+    meetingCopilotService.sendTextToChat(assertString(text, 'text', { maxLen: 4000 })),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_SET_REAL_MIC_MUTED, (_e, muted: unknown) =>
+    meetingCopilotService.setRealMicMuted(assertBoolean(muted, 'muted')),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_ENABLE_CAPTIONS, () =>
+    meetingCopilotService.triggerMeetCaptions(),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_CLEAR_TRANSCRIPT, () =>
+    meetingCopilotService.clearTranscript(),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_GENERATE_SUMMARY, () =>
+    meetingCopilotService.generateSummary(),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG, () => {
+    windowManager.broadcastOpenMeetingDialog()
+  })
+
+  ipcMain.on(IPC_CHANNELS.TAB_MEETING_CAPTION, (event, rawPayload: unknown) => {
+    try {
+      if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return
+      const tab = windowManager.findTabByWebContentsId(event.sender.id)
+      if (!tab || !rawPayload || typeof rawPayload !== 'object') return
+      const payload = rawPayload as { speaker?: unknown; text?: unknown; url?: unknown }
+      if (typeof payload.text !== 'string') return
+      meetingCopilotService.handleTabCaption(tab.tabId, tab.workspaceId, {
+        speaker: typeof payload.speaker === 'string' ? payload.speaker.slice(0, 80) : '对方',
+        text: payload.text.slice(0, 2000),
+        url: typeof payload.url === 'string' ? payload.url.slice(0, 1024) : tab.url,
+      })
+    } catch {
+      // Ignore malformed tab caption event
+    }
+  })
+
+  ipcMain.on(IPC_CHANNELS.TAB_MEETING_STATUS, (event, rawPayload: unknown) => {
+    try {
+      if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return
+      const tab = windowManager.findTabByWebContentsId(event.sender.id)
+      if (!tab || !rawPayload || typeof rawPayload !== 'object') return
+      const p = rawPayload as Record<string, unknown>
+      meetingCopilotService.handleTabStatus(tab.tabId, tab.workspaceId, {
+        hookInstalled: Boolean(p.hookInstalled),
+        micStreamReady: Boolean(p.micStreamReady),
+        captionsDetected: Boolean(p.captionsDetected),
+        aiSpeaking: Boolean(p.aiSpeaking),
+        realMicMutedByCopilot: Boolean(p.realMicMutedByCopilot),
+        url: typeof p.url === 'string' ? p.url.slice(0, 1024) : tab.url,
+      })
+    } catch {
+      // Ignore malformed status event
     }
   })
 

@@ -48,17 +48,41 @@ export function UpdateDialog({
     }
   }
 
+  const isPendingUpdate =
+    updateState.status === 'available' ||
+    updateState.status === 'downloading' ||
+    updateState.status === 'downloaded'
+  const isForceRemind = isPendingUpdate && updateState.remindMode === 'force'
+  const showRemindBanner =
+    isPendingUpdate &&
+    (updateState.remindMode === 'force' || updateState.remindMode === 'prompt')
+
   return (
     <Dialog
       open={open}
-      title="软件更新中心"
+      title={isForceRemind ? '重要版本升级提醒' : '软件更新中心'}
       onClose={onClose}
       footer={
         <Button variant="filled" onClick={onClose}>
-          关闭
+          {showRemindBanner ? '稍后提醒' : '关闭'}
         </Button>
       }
     >
+      {showRemindBanner ? (
+        <div
+          className={`wb-update-remind-banner${isForceRemind ? ' is-force' : ''}`}
+          role="status"
+        >
+          <div className="wb-update-remind-banner__title">
+            {updateState.remindTitle ||
+              (isForceRemind ? `建议立即升级至 v${updateState.latestVersion}` : `发现新版本 v${updateState.latestVersion}`)}
+          </div>
+          {updateState.remindMessage ? (
+            <div className="wb-update-remind-banner__desc">{updateState.remindMessage}</div>
+          ) : null}
+        </div>
+      ) : null}
+
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
           <div>
