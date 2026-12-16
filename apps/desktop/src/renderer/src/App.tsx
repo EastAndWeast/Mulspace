@@ -3508,9 +3508,7 @@ export function App() {
               state={meetingState}
               activeWorkspace={activeWorkspace}
               activeTab={activeTab}
-              providers={snapshot.settings.llmProviders}
               onClose={() => setMeetingDialogOpen(false)}
-              onOpenAiHub={() => setAiHubOpen(true)}
               onToast={showChromeToast}
             />
           </ModuleErrorBoundary>

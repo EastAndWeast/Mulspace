@@ -33,6 +33,7 @@ if (window === window.top) {
     passwordCapture: true,
     passwordAutofill: true,
     meetingCopilot: true,
+    disableWebAuthn: false,
   }
   try {
     const raw = ipcRenderer.sendSync(TAB_GET_ENABLED_MODULES_CHANNEL) as Partial<TabPreloadModuleFlags> | undefined
@@ -41,6 +42,7 @@ if (window === window.top) {
         passwordCapture: raw.passwordCapture !== false,
         passwordAutofill: raw.passwordAutofill !== false,
         meetingCopilot: raw.meetingCopilot !== false,
+        disableWebAuthn: raw.disableWebAuthn === true,
       }
     }
   } catch {
@@ -944,9 +946,16 @@ function installGoogleMeetCopilotBridge(): void {
     let audioCtx = null;
     let destNode = null;
     let realMicGain = null;
+    let aiOutputGain = null;
     let monitorGain = null;
     let manualMuted = false;
     let activePlayCount = 0;
+    let outgoingMicMode = 'ai-only';
+    let outgoingRealMicVolume = 0.15;
+    let outgoingAiVolume = 1.0;
+    let incomingRemoteVolume = 1.0;
+    let remoteDuckTimer = null;
+    let nextScheduledTime = 0;
 
     const sendStatus = () => {
       try {
@@ -955,18 +964,59 @@ function installGoogleMeetCopilotBridge(): void {
           hookInstalled: true,
           micStreamReady: Boolean(destNode),
           aiSpeaking: activePlayCount > 0,
-          realMicMutedByCopilot: manualMuted || activePlayCount > 0,
+          realMicMutedByCopilot:
+            outgoingMicMode === 'ai-only' ||
+            manualMuted ||
+            (outgoingMicMode === 'ptt-mute' && activePlayCount > 0),
         });
       } catch {}
     };
 
     const syncRealMicGain = () => {
       if (!realMicGain || !audioCtx) return;
-      const shouldMute = manualMuted || activePlayCount > 0;
+      let targetGain = 1;
+      if (outgoingMicMode === 'ai-only') {
+        targetGain = 0;
+      } else if (outgoingMicMode === 'mix') {
+        targetGain = manualMuted ? 0 : Math.max(0, Math.min(1, outgoingRealMicVolume));
+      } else {
+        targetGain = manualMuted || activePlayCount > 0 ? 0 : 1;
+      }
       try {
-        realMicGain.gain.setTargetAtTime(shouldMute ? 0 : 1, audioCtx.currentTime, 0.015);
+        realMicGain.gain.setTargetAtTime(targetGain, audioCtx.currentTime, 0.015);
       } catch {
-        realMicGain.gain.value = shouldMute ? 0 : 1;
+        realMicGain.gain.value = targetGain;
+      }
+    };
+
+    const applyVolumeToRemoteElements = () => {
+      const vol = Math.max(0, Math.min(1, incomingRemoteVolume));
+      const nodes = document.querySelectorAll('audio, video');
+      for (const el of nodes) {
+        try {
+          if (el.tagName === 'VIDEO') {
+            if (!el.src && !el.srcObject) continue;
+            if (el.readyState === 0) continue;
+            if (el.muted && vol >= 0.99) continue;
+          }
+          if (el.tagName === 'AUDIO' || el.srcObject || el.src) {
+            el.volume = vol;
+            el.muted = vol <= 0.001;
+          }
+        } catch {}
+      }
+    };
+
+    const syncRemoteAudioVolume = () => {
+      applyVolumeToRemoteElements();
+      const vol = Math.max(0, Math.min(1, incomingRemoteVolume));
+      if (vol < 0.99) {
+        if (!remoteDuckTimer) {
+          remoteDuckTimer = setInterval(applyVolumeToRemoteElements, 1000);
+        }
+      } else if (remoteDuckTimer) {
+        clearInterval(remoteDuckTimer);
+        remoteDuckTimer = null;
       }
     };
 
@@ -984,8 +1034,13 @@ function installGoogleMeetCopilotBridge(): void {
       }
       if (!realMicGain) {
         realMicGain = audioCtx.createGain();
-        realMicGain.gain.value = 1;
         realMicGain.connect(destNode);
+      }
+      syncRealMicGain();
+      if (!aiOutputGain) {
+        aiOutputGain = audioCtx.createGain();
+        aiOutputGain.gain.value = Math.max(0, Math.min(1, outgoingAiVolume));
+        aiOutputGain.connect(destNode);
       }
       if (!monitorGain) {
         monitorGain = audioCtx.createGain();
@@ -1019,6 +1074,36 @@ function installGoogleMeetCopilotBridge(): void {
         sendStatus();
         return;
       }
+      if (msg.type === 'set-audio-mix') {
+        if (
+          msg.outgoingMicMode === 'ai-only' ||
+          msg.outgoingMicMode === 'ptt-mute' ||
+          msg.outgoingMicMode === 'mix'
+        ) {
+          outgoingMicMode = msg.outgoingMicMode;
+        }
+        if (typeof msg.outgoingRealMicVolume === 'number' && Number.isFinite(msg.outgoingRealMicVolume)) {
+          outgoingRealMicVolume = Math.max(0, Math.min(1, msg.outgoingRealMicVolume));
+        }
+        if (typeof msg.outgoingAiVolume === 'number' && Number.isFinite(msg.outgoingAiVolume)) {
+          outgoingAiVolume = Math.max(0, Math.min(1, msg.outgoingAiVolume));
+        }
+        if (typeof msg.incomingRemoteVolume === 'number' && Number.isFinite(msg.incomingRemoteVolume)) {
+          incomingRemoteVolume = Math.max(0, Math.min(1, msg.incomingRemoteVolume));
+        }
+        ensureAudioGraph();
+        if (aiOutputGain && audioCtx) {
+          try {
+            aiOutputGain.gain.setTargetAtTime(outgoingAiVolume, audioCtx.currentTime, 0.015);
+          } catch {
+            aiOutputGain.gain.value = outgoingAiVolume;
+          }
+        }
+        syncRealMicGain();
+        syncRemoteAudioVolume();
+        sendStatus();
+        return;
+      }
       if (msg.type === 'inject-audio' && typeof msg.audioBase64 === 'string') {
         const ctx = ensureAudioGraph();
         if (!ctx || !destNode) return;
@@ -1030,8 +1115,9 @@ function installGoogleMeetCopilotBridge(): void {
           const audioBuf = await ctx.decodeAudioData(arrayBuf);
           const source = ctx.createBufferSource();
           source.buffer = audioBuf;
-          source.playbackRate.value =
+          const rate =
             typeof msg.rate === 'number' && msg.rate >= 0.75 && msg.rate <= 1.4 ? msg.rate : 1.0;
+          source.playbackRate.value = rate;
 
           if (msg.muteRealMic !== false) {
             activePlayCount += 1;
@@ -1039,20 +1125,86 @@ function installGoogleMeetCopilotBridge(): void {
           }
           sendStatus();
 
-          source.connect(destNode);
+          source.connect(aiOutputGain || destNode);
           if (monitorGain) {
             source.connect(monitorGain);
           }
+          const now = ctx.currentTime;
+          const startAt = Math.max(now + 0.015, nextScheduledTime);
+          nextScheduledTime = startAt + audioBuf.duration / rate;
           source.onended = () => {
             if (msg.muteRealMic !== false) {
               activePlayCount = Math.max(0, activePlayCount - 1);
+              if (activePlayCount === 0) {
+                nextScheduledTime = 0;
+              }
               syncRealMicGain();
+            } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
+              nextScheduledTime = 0;
             }
             sendStatus();
           };
-          source.start(0);
+          source.start(startAt);
         } catch {
           activePlayCount = Math.max(0, activePlayCount - 1);
+          syncRealMicGain();
+          sendStatus();
+        }
+        return;
+      }
+      if (msg.type === 'inject-pcm' && typeof msg.pcmBase64 === 'string') {
+        const ctx = ensureAudioGraph();
+        if (!ctx || !destNode) return;
+        try {
+          if (ctx.state === 'suspended') {
+            await ctx.resume();
+          }
+          const rawBytes = decodeBase64ToArrayBuffer(msg.pcmBase64);
+          if (rawBytes.byteLength < 4) return;
+          const usableByteLen = rawBytes.byteLength - (rawBytes.byteLength % 2);
+          const int16 = new Int16Array(rawBytes, 0, usableByteLen / 2);
+          const float32 = new Float32Array(int16.length);
+          for (let i = 0; i < int16.length; i += 1) {
+            float32[i] = int16[i] / 32768;
+          }
+          const sr =
+            typeof msg.sampleRate === 'number' && Number.isFinite(msg.sampleRate)
+              ? Math.max(8000, Math.min(48000, Math.round(msg.sampleRate)))
+              : 24000;
+          const audioBuf = ctx.createBuffer(1, float32.length, sr);
+          audioBuf.copyToChannel(float32, 0);
+
+          const source = ctx.createBufferSource();
+          source.buffer = audioBuf;
+          if (msg.muteRealMic !== false) {
+            activePlayCount += 1;
+            syncRealMicGain();
+          }
+          sendStatus();
+
+          source.connect(aiOutputGain || destNode);
+          if (monitorGain) {
+            source.connect(monitorGain);
+          }
+          const now = ctx.currentTime;
+          const startAt = Math.max(now + 0.012, nextScheduledTime);
+          nextScheduledTime = startAt + audioBuf.duration;
+          source.onended = () => {
+            if (msg.muteRealMic !== false) {
+              activePlayCount = Math.max(0, activePlayCount - 1);
+              if (activePlayCount === 0) {
+                nextScheduledTime = 0;
+              }
+              syncRealMicGain();
+            } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
+              nextScheduledTime = 0;
+            }
+            sendStatus();
+          };
+          source.start(startAt);
+        } catch {
+          activePlayCount = Math.max(0, activePlayCount - 1);
+          if (activePlayCount === 0) nextScheduledTime = 0;
           syncRealMicGain();
           sendStatus();
         }
@@ -1282,7 +1434,7 @@ function installGoogleMeetCopilotBridge(): void {
 
     const scheduleScan = (): void => {
       if (captionScanTimer !== null) return
-      captionScanTimer = window.setTimeout(scanCaptions, 180)
+      captionScanTimer = window.setTimeout(scanCaptions, 60)
     }
 
     const observer = new MutationObserver(scheduleScan)
@@ -1298,3 +1450,75 @@ function installGoogleMeetCopilotBridge(): void {
 }
 
 installGoogleMeetCopilotBridge()
+
+function installGoogleSignInAndWebAuthnCompatShims(): void {
+  const proto = window.location.protocol
+  if (proto !== 'http:' && proto !== 'https:') return
+
+  let disableWebAuthn = false
+  try {
+    const raw = ipcRenderer.sendSync(TAB_GET_ENABLED_MODULES_CHANNEL) as
+      | Partial<TabPreloadModuleFlags>
+      | undefined
+    disableWebAuthn = raw?.disableWebAuthn === true
+  } catch {
+    disableWebAuthn = false
+  }
+
+  const host = window.location.hostname.toLowerCase()
+  const isGoogleSignInHost =
+    proto === 'https:' &&
+    (host === 'accounts.google.com' ||
+      host === 'accounts.youtube.com' ||
+      host === 'gds.google.com' ||
+      host === 'consent.google.com')
+
+  if (!disableWebAuthn && !isGoogleSignInHost) return
+
+  const compatScript = `(() => {
+    if (${JSON.stringify(disableWebAuthn)}) {
+      try {
+        const pkc = window.PublicKeyCredential;
+        if (pkc) {
+          pkc.isUserVerifyingPlatformAuthenticatorAvailable = () => Promise.resolve(false);
+          pkc.isConditionalMediationAvailable = () => Promise.resolve(false);
+        }
+      } catch {}
+    }
+
+    if (${JSON.stringify(isGoogleSignInHost)}) {
+      try {
+        const protoNav = Object.getPrototypeOf(navigator);
+        Object.defineProperty(navigator, 'userAgentData', {
+          configurable: true,
+          get: () => undefined,
+        });
+        Object.defineProperty(navigator, 'vendor', {
+          configurable: true,
+          get: () => '',
+        });
+        const currentUa = String(navigator.userAgent || '');
+        if (/Chrome\\/|Electron\\//i.test(currentUa)) {
+          const plat = String((protoNav && navigator.platform) || '');
+          const ffUa = /Win/i.test(plat) || /Windows NT/i.test(currentUa)
+            ? 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0'
+            : /Mac/i.test(plat) || /Macintosh|Mac OS X/i.test(currentUa)
+              ? 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:136.0) Gecko/20100101 Firefox/136.0'
+              : 'Mozilla/5.0 (X11; Linux x86_64; rv:136.0) Gecko/20100101 Firefox/136.0';
+          Object.defineProperty(navigator, 'userAgent', {
+            configurable: true,
+            get: () => ffUa,
+          });
+        }
+      } catch {}
+    }
+  })();`
+
+  try {
+    void webFrame.executeJavaScript(compatScript).catch(() => undefined)
+  } catch {
+    // Ignore if webFrame is unavailable on this document
+  }
+}
+
+installGoogleSignInAndWebAuthnCompatShims()

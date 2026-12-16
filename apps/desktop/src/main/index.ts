@@ -89,7 +89,9 @@ import {
   validateMcpHostConfigPatch,
   validateMcpServerConfig,
   validateMeetingConfigPatch,
+  validateMeetingRealtimeCommit,
   validateMeetingSpeakOptions,
+  validateMeetingTestStage,
   validateModuleConfigPatch,
   validateMultabPrefsPatch,
   validateMultabRolePackIds,
@@ -130,12 +132,15 @@ import { MeetingOverlayWindow } from './meeting-overlay-window.js'
 import { installDownloadedUpdate } from './update-installer.js'
 import { isAllowedOmniboxExternalProtocolUrl, isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
+import { shouldDisableWebAuthnForPlatform } from './webauthn-policy.js'
 import { BrowserWindowManager, normalizeNavigationInput } from './window-manager.js'
 import { MAX_WALLPAPER_DATA_URL_BYTES } from './workspace-icon-fetcher.js'
 
 // Allow web notification / alert sounds without requiring a prior gesture inside each tab
 app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required')
 app.commandLine.appendSwitch('disable-blink-features', 'AutomationControlled')
+// Avoid HTTP/3 QUIC UDP stalls on Google Sign-In / OAuth flows over proxy tunnels
+app.commandLine.appendSwitch('disable-quic')
 if (process.platform === 'win32') {
   app.setAppUserModelId('com.eastandweast.mulspace')
 }
@@ -327,8 +332,7 @@ async function bootstrap(): Promise<void> {
   meetingCopilotService = new MeetingCopilotService({
     configFilePath: join(dataDir, 'meeting-copilot-config.json'),
     events: kernel.events,
-    getProviders: () => currentSettings.llmProviders,
-    getActiveProviderId: () => currentSettings.activeLlmProviderId,
+    cipher: storageCipher,
     getWorkspaceFetch: (wsId) =>
       wsId ? windowManager.createWorkspaceFetch(wsId) : createElectronNetFetch(),
     sendTabCommand: (tId, cmd) => windowManager.sendTabMeetingCommand(tId, cmd),
@@ -339,6 +343,15 @@ async function bootstrap(): Promise<void> {
       } else {
         meetingOverlayWindow.hide()
       }
+    },
+    onIncomingAudio: (payload) => {
+      meetingOverlayWindow.sendIncomingAudio(payload)
+    },
+    onOverlayProtectionChange: (hideFromShare) => {
+      meetingOverlayWindow.setContentProtection(hideFromShare)
+    },
+    onRealtimeAuthChange: (auth) => {
+      meetingOverlayWindow.setRealtimeAuth(auth)
     },
   })
   await meetingCopilotService.init()
@@ -1461,37 +1474,51 @@ function registerIpcHandlers(deps: {
     ),
   )
   ipcMain.on(IPC_CHANNELS.TAB_GET_ENABLED_MODULES, (event) => {
+    const disableWebAuthn = shouldDisableWebAuthnForPlatform()
     try {
-      event.returnValue = moduleRegistry.getTabPreloadFlags()
+      event.returnValue = {
+        ...moduleRegistry.getTabPreloadFlags(),
+        disableWebAuthn,
+      }
     } catch {
-      event.returnValue = { passwordCapture: true, passwordAutofill: true, meetingCopilot: true }
+      event.returnValue = {
+        passwordCapture: true,
+        passwordAutofill: true,
+        meetingCopilot: true,
+        disableWebAuthn,
+      }
     }
   })
 
   // Meeting Copilot (Google Meet real-time translation & virtual mic)
   safeIpcHandle(IPC_CHANNELS.MEETING_GET_STATE, () => meetingCopilotService.getState())
-  safeIpcHandle(IPC_CHANNELS.MEETING_START, (_e, workspaceId?: unknown, tabId?: unknown) => {
-    if (!moduleRegistry.isEnabled('meeting-copilot')) {
-      throw new Error('会议同传助手模块当前已在功能市场停用')
-    }
-    const target =
-      typeof tabId === 'string' && tabId.trim()
-        ? {
-            tabId: assertSafeId(tabId, 'tabId'),
-            workspaceId:
-              typeof workspaceId === 'string' && workspaceId.trim()
-                ? assertSafeId(workspaceId, 'workspaceId')
-                : undefined,
-          }
-        : windowManager.getActiveTabForMeeting()
-    return meetingCopilotService.start(
-      target?.workspaceId ??
-        (typeof workspaceId === 'string' && workspaceId.trim()
-          ? assertSafeId(workspaceId, 'workspaceId')
-          : undefined),
-      target?.tabId,
-    )
-  })
+  safeIpcHandle(
+    IPC_CHANNELS.MEETING_START,
+    (_e, workspaceId?: unknown, tabId?: unknown, showOverlay?: unknown) => {
+      if (!moduleRegistry.isEnabled('meeting-copilot')) {
+        throw new Error('会议同传助手模块当前已在功能市场停用')
+      }
+      const target =
+        typeof tabId === 'string' && tabId.trim()
+          ? {
+              tabId: assertSafeId(tabId, 'tabId'),
+              workspaceId:
+                typeof workspaceId === 'string' && workspaceId.trim()
+                  ? assertSafeId(workspaceId, 'workspaceId')
+                  : undefined,
+            }
+          : windowManager.getActiveTabForMeeting()
+      const overlay = showOverlay === undefined ? true : assertBoolean(showOverlay, 'showOverlay')
+      return meetingCopilotService.start(
+        target?.workspaceId ??
+          (typeof workspaceId === 'string' && workspaceId.trim()
+            ? assertSafeId(workspaceId, 'workspaceId')
+            : undefined),
+        target?.tabId,
+        overlay,
+      )
+    },
+  )
   safeIpcHandle(IPC_CHANNELS.MEETING_STOP, () => meetingCopilotService.stop())
   safeIpcHandle(IPC_CHANNELS.MEETING_UPDATE_CONFIG, (_e, patch: unknown) =>
     meetingCopilotService.updateConfig(validateMeetingConfigPatch(patch)),
@@ -1539,6 +1566,25 @@ function registerIpcHandlers(deps: {
   )
   safeIpcHandle(IPC_CHANNELS.MEETING_GENERATE_SUMMARY, () =>
     meetingCopilotService.generateSummary(),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_TEST_CONNECTION, (_e, stage: unknown) =>
+    meetingCopilotService.testConnection(validateMeetingTestStage(stage)),
+  )
+  safeIpcHandle(IPC_CHANNELS.MEETING_COMMIT_REALTIME_TURN, (_e, payload: unknown) =>
+    meetingCopilotService.commitRealtimeTurn(validateMeetingRealtimeCommit(payload)),
+  )
+  ipcMain.on(
+    IPC_CHANNELS.MEETING_INJECT_PCM,
+    (_e, pcmBase64: unknown, sampleRate: unknown) => {
+      if (typeof pcmBase64 !== 'string' || pcmBase64.length === 0 || pcmBase64.length > 2 * 1024 * 1024) {
+        return
+      }
+      const sr =
+        typeof sampleRate === 'number' && Number.isFinite(sampleRate)
+          ? Math.max(8000, Math.min(48000, Math.round(sampleRate)))
+          : 24000
+      meetingCopilotService.injectPcmChunk(pcmBase64, sr)
+    },
   )
   safeIpcHandle(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG, () => {
     windowManager.broadcastOpenMeetingDialog()

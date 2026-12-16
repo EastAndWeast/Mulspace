@@ -3,12 +3,25 @@ import type {
   IEventBus,
   KernelEventMap,
   LLMProviderConfig,
+  MeetingApiProtocol,
+  MeetingAsrApiConfig,
+  MeetingAsrMode,
   MeetingCopilotConfig,
   MeetingCopilotState,
+  MeetingIncomingAudioEvent,
+  MeetingIncomingAudioMode,
+  MeetingOutgoingMicMode,
+  MeetingRealtimeApiConfig,
+  MeetingRealtimeProvider,
+  MeetingRealtimeTranscriptCommit,
   MeetingSpeakOptions,
   MeetingSpeakResult,
+  MeetingTestConnectionResult,
   MeetingTone,
   MeetingTranscriptEntry,
+  MeetingTranslateApiConfig,
+  MeetingTtsApiConfig,
+  MeetingTtsMode,
   MeetingTtsPreviewResult,
   MeetingVirtualMicStatus,
   TabId,
@@ -21,6 +34,8 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, open, readFile, rename, rm } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import {
+  splitTextForTts,
+  synthesizeChineseFreeTts,
   synthesizeEnglishFreeTts,
   synthesizeOpenAiTts,
   transcribeAndTranslateWithGemini,
@@ -32,6 +47,7 @@ import { translateSingleText } from './translate-service.js'
 
 const MAX_TRANSCRIPT_ENTRIES = 300
 const MAX_TRANSLATION_CACHE = 120
+const ENCRYPTED_KEY_PREFIX = 'enc:'
 
 export const DEFAULT_MEETING_COPILOT_CONFIG: MeetingCopilotConfig = {
   translateEngine: 'free',
@@ -41,21 +57,199 @@ export const DEFAULT_MEETING_COPILOT_CONFIG: MeetingCopilotConfig = {
   ttsRate: 1.0,
   tone: 'business',
   autoMuteMicDuringTts: true,
-  autoSpeakAfterTranslate: true,
+  autoSpeakAfterTranslate: false,
   autoEnableMeetCaptions: true,
   overlayOpacity: 0.92,
   captionFontSize: 'md',
+  interactionMode: 'prompt',
+  presetId: 'free',
+  translateApi: {
+    protocol: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    model: 'gemini-2.5-flash',
+  },
+  asrApi: {
+    mode: 'disabled',
+    baseUrl: 'https://api.groq.com/openai/v1',
+    model: 'whisper-large-v3-turbo',
+  },
+  ttsApi: {
+    mode: 'free-tts',
+    baseUrl: 'https://api.openai.com/v1',
+    model: 'gpt-4o-mini-tts',
+    voice: 'nova',
+  },
+  outgoingMicMode: 'ai-only',
+  outgoingRealMicVolume: 0.15,
+  outgoingAiVolume: 1.0,
+  incomingAudioMode: 'original',
+  incomingOriginalVolume: 0.2,
+  hideOverlayFromScreenShare: true,
+  realtimeApi: {
+    provider: 'off',
+    endpoint:
+      'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent',
+    model: 'models/gemini-2.5-flash-native-audio-preview-12-2025',
+    voice: 'Puck',
+  },
+}
+
+export interface MeetingSecretCipher {
+  encrypt(plaintext: string): string
+  decrypt(ciphertext: string): string
 }
 
 export interface MeetingCopilotDeps {
   configFilePath: string
   events?: IEventBus<KernelEventMap>
-  getProviders: () => LLMProviderConfig[]
-  getActiveProviderId: () => string | undefined
+  /** Deprecated: kept optional for backward-compatible test construction only. */
+  getProviders?: () => LLMProviderConfig[]
+  /** Deprecated: kept optional for backward-compatible test construction only. */
+  getActiveProviderId?: () => string | undefined
+  cipher?: MeetingSecretCipher
   getWorkspaceFetch: (workspaceId?: WorkspaceId) => MeetingFetchLike
   sendTabCommand: (tabId: TabId, command: TabMeetingCommand) => boolean
   getTabInfo: (tabId: TabId) => { workspaceId: WorkspaceId; url: string } | null
   onOverlayVisibilityRequest?: (visible: boolean) => void
+  onIncomingAudio?: (payload: MeetingIncomingAudioEvent) => void
+  onOverlayProtectionChange?: (hideFromShare: boolean) => void
+  onRealtimeAuthChange?: (auth: { host: string; headers: Record<string, string> } | null) => void
+  incomingSpeakSettleMs?: number
+}
+
+function isLocalEndpoint(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false
+  try {
+    const parsed = new URL(rawUrl)
+    const host = parsed.hostname.toLowerCase()
+    return (
+      parsed.protocol === 'http:' &&
+      (host === '127.0.0.1' || host === 'localhost' || host === '::1' || host === '[::1]')
+    )
+  } catch {
+    return false
+  }
+}
+
+function sanitizeEndpointUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return fallback
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return trimmed.slice(0, 512)
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return fallback
+}
+
+function sanitizeTranslateApi(raw: unknown): MeetingTranslateApiConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as Partial<MeetingTranslateApiConfig>
+  const def = DEFAULT_MEETING_COPILOT_CONFIG.translateApi!
+  const protocol: MeetingApiProtocol =
+    obj.protocol === 'gemini' || obj.protocol === 'openai-compatible' ? obj.protocol : def.protocol
+  return {
+    protocol,
+    baseUrl: sanitizeEndpointUrl(obj.baseUrl, def.baseUrl),
+    model:
+      typeof obj.model === 'string' && obj.model.trim()
+        ? obj.model.trim().slice(0, 128)
+        : def.model,
+    ...(typeof obj.apiKey === 'string' && obj.apiKey.trim()
+      ? { apiKey: obj.apiKey.trim().slice(0, 512) }
+      : {}),
+  }
+}
+
+function sanitizeAsrApi(raw: unknown): MeetingAsrApiConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as Partial<MeetingAsrApiConfig>
+  const def = DEFAULT_MEETING_COPILOT_CONFIG.asrApi!
+  const mode: MeetingAsrMode =
+    obj.mode === 'disabled' || obj.mode === 'gemini-multimodal' || obj.mode === 'openai-whisper'
+      ? obj.mode
+      : def.mode
+  return {
+    mode,
+    baseUrl: sanitizeEndpointUrl(obj.baseUrl, def.baseUrl),
+    model:
+      typeof obj.model === 'string' && obj.model.trim()
+        ? obj.model.trim().slice(0, 128)
+        : def.model,
+    ...(typeof obj.apiKey === 'string' && obj.apiKey.trim()
+      ? { apiKey: obj.apiKey.trim().slice(0, 512) }
+      : {}),
+  }
+}
+
+function sanitizeTtsApi(raw: unknown): MeetingTtsApiConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as Partial<MeetingTtsApiConfig>
+  const def = DEFAULT_MEETING_COPILOT_CONFIG.ttsApi!
+  const mode: MeetingTtsMode =
+    obj.mode === 'free-tts' || obj.mode === 'openai-tts' ? obj.mode : def.mode
+  return {
+    mode,
+    baseUrl: sanitizeEndpointUrl(obj.baseUrl, def.baseUrl),
+    model:
+      typeof obj.model === 'string' && obj.model.trim()
+        ? obj.model.trim().slice(0, 128)
+        : def.model,
+    voice:
+      typeof obj.voice === 'string' && obj.voice.trim()
+        ? obj.voice.trim().slice(0, 48)
+        : def.voice,
+    ...(typeof obj.apiKey === 'string' && obj.apiKey.trim()
+      ? { apiKey: obj.apiKey.trim().slice(0, 512) }
+      : {}),
+  }
+}
+
+function sanitizeWsEndpointUrl(raw: unknown, fallback: string): string {
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim().replace(/\/+$/, '')
+  if (!trimmed) return fallback
+  try {
+    const parsed = new URL(trimmed)
+    if (parsed.protocol === 'ws:' || parsed.protocol === 'wss:') {
+      return trimmed.slice(0, 512)
+    }
+  } catch {
+    // ignore invalid URL
+  }
+  return fallback
+}
+
+function sanitizeRealtimeApi(raw: unknown): MeetingRealtimeApiConfig | undefined {
+  if (!raw || typeof raw !== 'object') return undefined
+  const obj = raw as Partial<MeetingRealtimeApiConfig>
+  const def = DEFAULT_MEETING_COPILOT_CONFIG.realtimeApi!
+  const provider: MeetingRealtimeProvider =
+    obj.provider === 'off' ||
+    obj.provider === 'gemini-live' ||
+    obj.provider === 'openai-realtime' ||
+    obj.provider === 'zhipu-realtime'
+      ? obj.provider
+      : def.provider
+  return {
+    provider,
+    endpoint: sanitizeWsEndpointUrl(obj.endpoint, def.endpoint),
+    model:
+      typeof obj.model === 'string' && obj.model.trim()
+        ? obj.model.trim().slice(0, 160)
+        : def.model,
+    voice:
+      typeof obj.voice === 'string' && obj.voice.trim()
+        ? obj.voice.trim().slice(0, 48)
+        : def.voice,
+    ...(typeof obj.apiKey === 'string' && obj.apiKey.trim()
+      ? { apiKey: obj.apiKey.trim().slice(0, 512) }
+      : {}),
+  }
 }
 
 function isGoogleMeetUrl(rawUrl: string | null | undefined): boolean {
@@ -122,7 +316,82 @@ function sanitizeConfig(raw: Partial<MeetingCopilotConfig>): Partial<MeetingCopi
   if (raw.captionFontSize === 'sm' || raw.captionFontSize === 'md' || raw.captionFontSize === 'lg') {
     out.captionFontSize = raw.captionFontSize
   }
+  if (
+    raw.interactionMode === 'listen' ||
+    raw.interactionMode === 'prompt' ||
+    raw.interactionMode === 'ai-speak'
+  ) {
+    out.interactionMode = raw.interactionMode
+    if (out.autoSpeakAfterTranslate === undefined) {
+      out.autoSpeakAfterTranslate = raw.interactionMode === 'ai-speak'
+    }
+  }
+  if (typeof raw.presetId === 'string' && raw.presetId.trim()) {
+    out.presetId = raw.presetId.trim().slice(0, 48)
+  }
+  const translateApi = sanitizeTranslateApi(raw.translateApi)
+  if (translateApi) {
+    out.translateApi = translateApi
+  }
+  const asrApi = sanitizeAsrApi(raw.asrApi)
+  if (asrApi) {
+    out.asrApi = asrApi
+    out.asrEngine =
+      asrApi.mode === 'gemini-multimodal'
+        ? 'gemini-audio'
+        : asrApi.mode === 'openai-whisper'
+          ? 'openai-audio'
+          : 'auto'
+  }
+  const ttsApi = sanitizeTtsApi(raw.ttsApi)
+  if (ttsApi) {
+    out.ttsApi = ttsApi
+    out.ttsEngine = ttsApi.mode === 'openai-tts' ? 'openai-tts' : 'free-tts'
+  }
+  if (
+    raw.outgoingMicMode === 'ai-only' ||
+    raw.outgoingMicMode === 'ptt-mute' ||
+    raw.outgoingMicMode === 'mix'
+  ) {
+    out.outgoingMicMode = raw.outgoingMicMode
+  }
+  if (typeof raw.outgoingRealMicVolume === 'number' && Number.isFinite(raw.outgoingRealMicVolume)) {
+    out.outgoingRealMicVolume = Math.max(0, Math.min(1, raw.outgoingRealMicVolume))
+  }
+  if (typeof raw.outgoingAiVolume === 'number' && Number.isFinite(raw.outgoingAiVolume)) {
+    out.outgoingAiVolume = Math.max(0, Math.min(1, raw.outgoingAiVolume))
+  }
+  if (
+    raw.incomingAudioMode === 'original' ||
+    raw.incomingAudioMode === 'ducked-zh' ||
+    raw.incomingAudioMode === 'zh-only'
+  ) {
+    out.incomingAudioMode = raw.incomingAudioMode
+  }
+  if (
+    typeof raw.incomingOriginalVolume === 'number' &&
+    Number.isFinite(raw.incomingOriginalVolume)
+  ) {
+    out.incomingOriginalVolume = Math.max(0, Math.min(1, raw.incomingOriginalVolume))
+  }
+  if (typeof raw.hideOverlayFromScreenShare === 'boolean') {
+    out.hideOverlayFromScreenShare = raw.hideOverlayFromScreenShare
+  }
+  const realtimeApi = sanitizeRealtimeApi(raw.realtimeApi)
+  if (realtimeApi) {
+    out.realtimeApi = realtimeApi
+  }
   return out
+}
+
+function cloneMeetingConfig(cfg: MeetingCopilotConfig): MeetingCopilotConfig {
+  return {
+    ...cfg,
+    ...(cfg.translateApi ? { translateApi: { ...cfg.translateApi } } : {}),
+    ...(cfg.asrApi ? { asrApi: { ...cfg.asrApi } } : {}),
+    ...(cfg.ttsApi ? { ttsApi: { ...cfg.ttsApi } } : {}),
+    ...(cfg.realtimeApi ? { realtimeApi: { ...cfg.realtimeApi } } : {}),
+  }
 }
 
 export class MeetingCopilotService {
@@ -130,7 +399,7 @@ export class MeetingCopilotService {
   private overlayVisible = false
   private workspaceId: WorkspaceId | null = null
   private tabId: TabId | null = null
-  private config: MeetingCopilotConfig = { ...DEFAULT_MEETING_COPILOT_CONFIG }
+  private config: MeetingCopilotConfig = cloneMeetingConfig(DEFAULT_MEETING_COPILOT_CONFIG)
   private meetStatus: MeetingVirtualMicStatus = createEmptyMeetStatus()
   private transcript: MeetingTranscriptEntry[] = []
   private liveCaption: MeetingCopilotState['liveCaption'] = null
@@ -142,6 +411,10 @@ export class MeetingCopilotService {
   private captionDebounceTimer: NodeJS.Timeout | null = null
   private pendingCaption: { speaker: string; text: string; url: string; tabId: TabId } | null = null
   private readonly translationCache = new Map<string, string>()
+  private incomingSpeakTimer: NodeJS.Timeout | null = null
+  private pendingIncomingSpeak: { entryId: string; speaker: string; translatedText: string } | null =
+    null
+  private readonly spokenIncomingByEntryId = new Map<string, string>()
 
   constructor(private readonly deps: MeetingCopilotDeps) {}
 
@@ -149,10 +422,16 @@ export class MeetingCopilotService {
     try {
       const raw = await readFile(this.deps.configFilePath, 'utf8')
       const parsed = JSON.parse(raw) as Partial<MeetingCopilotConfig>
-      this.config = { ...DEFAULT_MEETING_COPILOT_CONFIG, ...sanitizeConfig(parsed) }
+      const decrypted = this.decryptParsedConfigKeys(parsed)
+      this.config = {
+        ...cloneMeetingConfig(DEFAULT_MEETING_COPILOT_CONFIG),
+        ...sanitizeConfig(decrypted),
+      }
     } catch {
-      this.config = { ...DEFAULT_MEETING_COPILOT_CONFIG }
+      this.config = cloneMeetingConfig(DEFAULT_MEETING_COPILOT_CONFIG)
     }
+    this.deps.onOverlayProtectionChange?.(this.config.hideOverlayFromScreenShare !== false)
+    this.syncRealtimeAuth()
   }
 
   getState(): MeetingCopilotState {
@@ -161,7 +440,7 @@ export class MeetingCopilotService {
       overlayVisible: this.overlayVisible,
       workspaceId: this.workspaceId,
       tabId: this.tabId,
-      config: { ...this.config },
+      config: cloneMeetingConfig(this.config),
       meetStatus: { ...this.meetStatus },
       transcript: this.transcript.map((item) => ({ ...item })),
       liveCaption: this.liveCaption ? { ...this.liveCaption } : null,
@@ -182,9 +461,13 @@ export class MeetingCopilotService {
     }
   }
 
-  async start(workspaceId?: WorkspaceId, tabId?: TabId): Promise<MeetingCopilotState> {
+  async start(
+    workspaceId?: WorkspaceId,
+    tabId?: TabId,
+    showOverlay = true,
+  ): Promise<MeetingCopilotState> {
     this.active = true
-    this.overlayVisible = true
+    this.overlayVisible = showOverlay
     this.lastError = undefined
     if (tabId) {
       this.attachToTab(tabId, workspaceId)
@@ -194,7 +477,10 @@ export class MeetingCopilotService {
     if (this.tabId && this.config.autoEnableMeetCaptions && this.meetStatus.isMeetPage) {
       this.deps.sendTabCommand(this.tabId, { type: 'enable-captions' })
     }
-    this.deps.onOverlayVisibilityRequest?.(true)
+    this.syncTabAudioMix(false)
+    this.deps.onOverlayProtectionChange?.(this.config.hideOverlayFromScreenShare !== false)
+    this.syncRealtimeAuth()
+    this.deps.onOverlayVisibilityRequest?.(showOverlay)
     this.emitState()
     return this.getState()
   }
@@ -207,6 +493,8 @@ export class MeetingCopilotService {
       this.captionDebounceTimer = null
     }
     this.pendingCaption = null
+    this.clearIncomingSpeechState()
+    this.syncTabAudioMix(true)
     if (this.tabId && this.meetStatus.realMicMutedByCopilot) {
       this.deps.sendTabCommand(this.tabId, { type: 'set-real-mic-muted', muted: false })
     }
@@ -236,6 +524,12 @@ export class MeetingCopilotService {
   async updateConfig(patch: Partial<MeetingCopilotConfig>): Promise<MeetingCopilotState> {
     this.config = { ...this.config, ...sanitizeConfig(patch) }
     await this.persistConfig()
+    if (this.config.incomingAudioMode === 'original') {
+      this.clearIncomingSpeechState()
+    }
+    this.syncTabAudioMix(!this.active)
+    this.deps.onOverlayProtectionChange?.(this.config.hideOverlayFromScreenShare !== false)
+    this.syncRealtimeAuth()
     this.emitState()
     return this.getState()
   }
@@ -259,6 +553,7 @@ export class MeetingCopilotService {
       this.meetStatus.isMeetPage = isMeet
       if (isMeet && this.active) {
         this.deps.sendTabCommand(tabId, { type: 'probe-status' })
+        this.syncTabAudioMix(false)
         if (this.config.autoEnableMeetCaptions) {
           this.deps.sendTabCommand(tabId, { type: 'enable-captions' })
         }
@@ -289,6 +584,7 @@ export class MeetingCopilotService {
     if (!this.active && !isGoogleMeetUrl(payload.url)) return
     this.workspaceId = workspaceId
     this.tabId = tabId
+    const wasReady = this.meetStatus.micStreamReady
     this.meetStatus = {
       attachedTabId: tabId,
       attachedUrl: payload.url,
@@ -298,6 +594,9 @@ export class MeetingCopilotService {
       captionsDetected: Boolean(payload.captionsDetected),
       aiSpeaking: Boolean(payload.aiSpeaking),
       realMicMutedByCopilot: Boolean(payload.realMicMutedByCopilot),
+    }
+    if (this.active && this.meetStatus.isMeetPage && !wasReady && this.meetStatus.micStreamReady) {
+      this.syncTabAudioMix(false)
     }
     this.emitState()
   }
@@ -336,7 +635,8 @@ export class MeetingCopilotService {
     this.emitState()
 
     if (cached) {
-      this.upsertIncomingTranscript(speaker, text, cached)
+      const entry = this.upsertIncomingTranscript(speaker, text, cached)
+      this.scheduleIncomingChineseSpeak(entry.id, entry.speaker, entry.translatedText)
       return
     }
 
@@ -344,6 +644,7 @@ export class MeetingCopilotService {
     if (this.captionDebounceTimer) {
       clearTimeout(this.captionDebounceTimer)
     }
+    const debounceMs = /[.?!。？！]$/.test(text) ? 0 : 80
     this.captionDebounceTimer = setTimeout(() => {
       const target = this.pendingCaption
       this.pendingCaption = null
@@ -351,7 +652,7 @@ export class MeetingCopilotService {
       if (target) {
         void this.flushIncomingCaptionTranslation(target)
       }
-    }, 240)
+    }, debounceMs)
   }
 
   async flushIncomingCaptionNow(payload: {
@@ -370,23 +671,28 @@ export class MeetingCopilotService {
     tabId: TabId
   }): Promise<void> {
     const seq = ++this.captionSeq
+    const startedAt = Date.now()
     try {
       const translated = await this.translateIncomingEnglish(target.text)
+      const latencyMs = Math.max(1, Date.now() - startedAt)
       if (seq !== this.captionSeq && this.liveCaption?.sourceText !== target.text) {
         // Still commit to transcript log even if newer live caption arrived
-        this.upsertIncomingTranscript(target.speaker, target.text, translated)
+        const entry = this.upsertIncomingTranscript(target.speaker, target.text, translated)
+        this.scheduleIncomingChineseSpeak(entry.id, entry.speaker, entry.translatedText)
         return
       }
       this.lastError = undefined
-      if (this.liveCaption && this.liveCaption.sourceText === target.text) {
+      if (!this.liveCaption || this.liveCaption.sourceText === target.text || seq === this.captionSeq) {
         this.liveCaption = {
           speaker: target.speaker,
           sourceText: target.text,
           translatedText: translated,
           updatedAt: Date.now(),
+          latencyMs,
         }
       }
-      this.upsertIncomingTranscript(target.speaker, target.text, translated)
+      const entry = this.upsertIncomingTranscript(target.speaker, target.text, translated)
+      this.scheduleIncomingChineseSpeak(entry.id, entry.speaker, entry.translatedText)
       this.emitState()
     } catch (err) {
       this.lastError = err instanceof Error ? err.message : String(err)
@@ -398,7 +704,7 @@ export class MeetingCopilotService {
     speaker: string,
     sourceText: string,
     translatedText: string,
-  ): void {
+  ): MeetingTranscriptEntry {
     const now = Date.now()
     const last = this.transcript[this.transcript.length - 1]
     const shouldMerge =
@@ -413,21 +719,24 @@ export class MeetingCopilotService {
       last.sourceText = sourceText
       last.translatedText = translatedText
       last.timestamp = now
-    } else {
-      this.transcript.push({
-        id: `tr_${randomUUID().slice(0, 8)}`,
-        direction: 'incoming',
-        speaker,
-        sourceText,
-        translatedText,
-        sourceLang: 'en',
-        targetLang: 'zh',
-        timestamp: now,
-      })
-      if (this.transcript.length > MAX_TRANSCRIPT_ENTRIES) {
-        this.transcript = this.transcript.slice(-MAX_TRANSCRIPT_ENTRIES)
-      }
+      return last
     }
+
+    const created: MeetingTranscriptEntry = {
+      id: `tr_${randomUUID().slice(0, 8)}`,
+      direction: 'incoming',
+      speaker,
+      sourceText,
+      translatedText,
+      sourceLang: 'en',
+      targetLang: 'zh',
+      timestamp: now,
+    }
+    this.transcript.push(created)
+    if (this.transcript.length > MAX_TRANSCRIPT_ENTRIES) {
+      this.transcript = this.transcript.slice(-MAX_TRANSCRIPT_ENTRIES)
+    }
+    return created
   }
 
   async translateOutgoing(
@@ -439,7 +748,14 @@ export class MeetingCopilotService {
       throw new Error('请输入要表达的中文内容')
     }
 
-    const { translated, alternatives } = await this.translateChineseToEnglish(clean)
+    const totalStart = Date.now()
+    const translateStart = Date.now()
+    const { translated, alternatives } = await this.translateChineseToEnglish(
+      clean,
+      Boolean(options.speakToMeet),
+    )
+    const translateMs = Math.max(1, Date.now() - translateStart)
+
     const entry: MeetingTranscriptEntry = {
       id: `tr_${randomUUID().slice(0, 8)}`,
       direction: 'outgoing',
@@ -458,21 +774,18 @@ export class MeetingCopilotService {
     }
 
     let ttsResult: MeetingTtsPreviewResult | undefined
-    if (options.speakToMeet || options.synthesize) {
-      ttsResult = await this.generateEnglishSpeech(translated)
-    }
-
-    if (options.speakToMeet && ttsResult && this.tabId) {
-      const ok = this.deps.sendTabCommand(this.tabId, {
-        type: 'inject-audio',
-        audioBase64: ttsResult.audioBase64,
-        mimeType: ttsResult.mimeType,
-        rate: this.config.ttsRate,
-        muteRealMic: this.config.autoMuteMicDuringTts,
-      })
-      if (!ok) {
+    let ttsMs: number | undefined
+    if (options.speakToMeet && this.tabId) {
+      const pipe = await this.speakClausesToMeet(translated)
+      ttsResult = pipe.firstAudio
+      ttsMs = pipe.ttsMs
+      if (!pipe.allInjected) {
         entry.spokenToMeet = false
       }
+    } else if (options.speakToMeet || options.synthesize) {
+      const ttsStart = Date.now()
+      ttsResult = await this.generateEnglishSpeech(translated)
+      ttsMs = Math.max(1, Date.now() - ttsStart)
     }
 
     if (options.sendToChat && this.tabId) {
@@ -492,6 +805,11 @@ export class MeetingCopilotService {
       entry: { ...entry },
       alternatives,
       ...(ttsResult ? { audioBase64: ttsResult.audioBase64, audioMimeType: ttsResult.mimeType } : {}),
+      metrics: {
+        translateMs,
+        ...(ttsMs !== undefined ? { ttsMs } : {}),
+        totalMs: Math.max(1, Date.now() - totalStart),
+      },
     }
   }
 
@@ -502,40 +820,53 @@ export class MeetingCopilotService {
   ): Promise<MeetingSpeakResult> {
     const cleanAudio = audioBase64.trim()
     if (!cleanAudio) {
-      throw new Error('未采集到语音数据，请按住说话按钮重试')
+      throw new Error('未采集到语音数据，请点击说话按钮重试')
     }
 
     try {
+      const totalStart = Date.now()
       const fetchFn = this.deps.getWorkspaceFetch(this.workspaceId ?? undefined)
-      const audioProvider = this.pickAudioCapableProvider()
-      if (!audioProvider) {
+      const asrApi = this.config.asrApi ?? DEFAULT_MEETING_COPILOT_CONFIG.asrApi!
+      if (asrApi.mode === 'disabled') {
         throw new Error(
-          '按住说话识别需要 AI 中心配置 Gemini（推荐）或兼容语音接口的 API Key；你也可以直接在下方输入中文免费翻译成英文播报。',
+          '语音识别尚未开启，请在「会议同传 → 专属模型」中启用 Gemini 音频一体或 Whisper 兼容接口。',
         )
       }
 
       let zh = ''
       let en = ''
       let alternatives: string[] = []
+      let asrMs: number | undefined
+      let translateMs = 0
 
-      if (audioProvider.kind === 'gemini') {
-        const res = await transcribeAndTranslateWithGemini(audioProvider, {
+      if (asrApi.mode === 'gemini-multimodal') {
+        const geminiProvider = this.buildDedicatedGeminiAsrProvider(asrApi)
+        const gemStart = Date.now()
+        const res = await transcribeAndTranslateWithGemini(geminiProvider, {
           audioBase64: cleanAudio,
           mimeType,
           tone: this.config.tone,
           recentHistory: this.transcript,
+          fastSingle: Boolean(options.speakToMeet),
           fetchFn,
         })
+        translateMs = Math.max(1, Date.now() - gemStart)
         zh = res.zh
         en = res.en
         alternatives = res.alternatives
       } else {
-        zh = await transcribeWithOpenAiCompatible(audioProvider, {
+        const whisperProvider = this.buildDedicatedWhisperAsrProvider(asrApi)
+        const asrStart = Date.now()
+        zh = await transcribeWithOpenAiCompatible(whisperProvider, {
           audioBase64: cleanAudio,
           mimeType,
+          model: asrApi.model,
           fetchFn,
         })
-        const translated = await this.translateChineseToEnglish(zh)
+        asrMs = Math.max(1, Date.now() - asrStart)
+        const trStart = Date.now()
+        const translated = await this.translateChineseToEnglish(zh, Boolean(options.speakToMeet))
+        translateMs = Math.max(1, Date.now() - trStart)
         en = translated.translated
         alternatives = translated.alternatives
       }
@@ -558,17 +889,18 @@ export class MeetingCopilotService {
       }
 
       let ttsResult: MeetingTtsPreviewResult | undefined
-      if (options.speakToMeet || options.synthesize) {
+      let ttsMs: number | undefined
+      if (options.speakToMeet && this.tabId) {
+        const pipe = await this.speakClausesToMeet(en)
+        ttsResult = pipe.firstAudio
+        ttsMs = pipe.ttsMs
+        if (!pipe.allInjected) {
+          entry.spokenToMeet = false
+        }
+      } else if (options.speakToMeet || options.synthesize) {
+        const ttsStart = Date.now()
         ttsResult = await this.generateEnglishSpeech(en)
-      }
-      if (options.speakToMeet && ttsResult && this.tabId) {
-        this.deps.sendTabCommand(this.tabId, {
-          type: 'inject-audio',
-          audioBase64: ttsResult.audioBase64,
-          mimeType: ttsResult.mimeType,
-          rate: this.config.ttsRate,
-          muteRealMic: this.config.autoMuteMicDuringTts,
-        })
+        ttsMs = Math.max(1, Date.now() - ttsStart)
       }
       if (options.sendToChat && this.tabId) {
         this.deps.sendTabCommand(this.tabId, { type: 'send-chat', text: en })
@@ -581,6 +913,12 @@ export class MeetingCopilotService {
         entry: { ...entry },
         alternatives,
         ...(ttsResult ? { audioBase64: ttsResult.audioBase64, audioMimeType: ttsResult.mimeType } : {}),
+        metrics: {
+          ...(asrMs !== undefined ? { asrMs } : {}),
+          translateMs,
+          ...(ttsMs !== undefined ? { ttsMs } : {}),
+          totalMs: Math.max(1, Date.now() - totalStart),
+        },
       }
     } finally {
       // Always unmute real mic if we were only recording and not injecting AI speech
@@ -596,15 +934,8 @@ export class MeetingCopilotService {
     if (!this.tabId || !this.meetStatus.isMeetPage) {
       throw new Error('请先在当前工作区打开并进入 Google Meet 通话标签页')
     }
-    const tts = await this.generateEnglishSpeech(clean)
-    const sent = this.deps.sendTabCommand(this.tabId, {
-      type: 'inject-audio',
-      audioBase64: tts.audioBase64,
-      mimeType: tts.mimeType,
-      rate: this.config.ttsRate,
-      muteRealMic: this.config.autoMuteMicDuringTts,
-    })
-    if (!sent) {
+    const pipe = await this.speakClausesToMeet(clean)
+    if (!pipe.allInjected) {
       throw new Error('未能向 Google Meet 标签页发送语音指令，请刷新通话页面后重试')
     }
     return true
@@ -629,6 +960,40 @@ export class MeetingCopilotService {
     return this.deps.sendTabCommand(this.tabId, { type: 'set-real-mic-muted', muted })
   }
 
+  injectPcmChunk(pcmBase64: string, sampleRate: number): boolean {
+    if (!this.tabId || !this.meetStatus.isMeetPage) return false
+    return this.deps.sendTabCommand(this.tabId, {
+      type: 'inject-pcm',
+      pcmBase64,
+      sampleRate,
+      muteRealMic: this.config.outgoingMicMode === 'mix' ? false : this.config.autoMuteMicDuringTts,
+    })
+  }
+
+  commitRealtimeTurn(payload: MeetingRealtimeTranscriptCommit): MeetingCopilotState {
+    const src = payload.sourceText.trim()
+    const dst = payload.translatedText.trim()
+    if (src || dst) {
+      const entry: MeetingTranscriptEntry = {
+        id: `tr_${randomUUID().slice(0, 8)}`,
+        direction: 'outgoing',
+        speaker: '我',
+        sourceText: src || '（实时语音流）',
+        translatedText: dst || '（语音直出）',
+        sourceLang: 'zh',
+        targetLang: 'en',
+        timestamp: Date.now(),
+        spokenToMeet: this.config.interactionMode === 'ai-speak',
+      }
+      this.transcript.push(entry)
+      if (this.transcript.length > MAX_TRANSCRIPT_ENTRIES) {
+        this.transcript = this.transcript.slice(-MAX_TRANSCRIPT_ENTRIES)
+      }
+      this.emitState()
+    }
+    return this.getState()
+  }
+
   triggerMeetCaptions(): boolean {
     if (!this.tabId) return false
     return this.deps.sendTabCommand(this.tabId, { type: 'enable-captions' })
@@ -638,6 +1003,7 @@ export class MeetingCopilotService {
     this.transcript = []
     this.liveCaption = null
     this.lastSummary = null
+    this.clearIncomingSpeechState()
     this.emitState()
     return this.getState()
   }
@@ -655,7 +1021,7 @@ export class MeetingCopilotService {
       )
       .join('\n')
 
-    const provider = this.pickTextProvider()
+    const provider = this.config.translateEngine === 'ai-provider' ? this.pickDedicatedTranslateProvider() : null
     let summary: string
     if (provider) {
       try {
@@ -716,7 +1082,8 @@ export class MeetingCopilotService {
     if (cached) return cached
 
     const fetchFn = this.deps.getWorkspaceFetch(this.workspaceId ?? undefined)
-    const provider = this.config.translateEngine === 'ai-provider' ? this.pickTextProvider() : null
+    const provider =
+      this.config.translateEngine === 'ai-provider' ? this.pickDedicatedTranslateProvider() : null
     let result = ''
     if (provider) {
       try {
@@ -742,9 +1109,11 @@ export class MeetingCopilotService {
 
   private async translateChineseToEnglish(
     zhText: string,
+    fastSingle = false,
   ): Promise<{ translated: string; alternatives: string[] }> {
     const fetchFn = this.deps.getWorkspaceFetch(this.workspaceId ?? undefined)
-    const provider = this.config.translateEngine === 'ai-provider' ? this.pickTextProvider() : null
+    const provider =
+      this.config.translateEngine === 'ai-provider' ? this.pickDedicatedTranslateProvider() : null
     if (provider) {
       try {
         return await translateWithLlm(provider, {
@@ -752,6 +1121,7 @@ export class MeetingCopilotService {
           direction: 'zh-to-en',
           tone: this.config.tone,
           recentHistory: this.transcript,
+          fastSingle,
           fetchFn,
         })
       } catch {
@@ -762,13 +1132,256 @@ export class MeetingCopilotService {
     return { translated, alternatives: [] }
   }
 
+  private async speakClausesToMeet(enText: string): Promise<{
+    firstAudio?: MeetingTtsPreviewResult
+    ttsMs: number
+    allInjected: boolean
+  }> {
+    const ttsStart = Date.now()
+    const clauses = splitTextForTts(enText, 120)
+    if (clauses.length === 0 || !this.tabId) {
+      return { ttsMs: 0, allInjected: false }
+    }
+    const pendingAudio = clauses.map((clause) => this.generateEnglishSpeech(clause))
+    let firstAudio: MeetingTtsPreviewResult | undefined
+    let firstTtsMs = 0
+    let allInjected = true
+    const muteRealMic =
+      this.config.outgoingMicMode === 'mix' ? false : this.config.autoMuteMicDuringTts
+
+    for (let i = 0; i < pendingAudio.length; i += 1) {
+      const audio = await pendingAudio[i]!
+      if (i === 0) {
+        firstAudio = audio
+        firstTtsMs = Math.max(1, Date.now() - ttsStart)
+      }
+      const sent = this.deps.sendTabCommand(this.tabId, {
+        type: 'inject-audio',
+        audioBase64: audio.audioBase64,
+        mimeType: audio.mimeType,
+        rate: this.config.ttsRate,
+        muteRealMic,
+      })
+      if (!sent) {
+        allInjected = false
+      }
+    }
+    return { firstAudio, ttsMs: firstTtsMs, allInjected }
+  }
+
+  async testConnection(stage: 'translate' | 'tts'): Promise<MeetingTestConnectionResult> {
+    const startedAt = Date.now()
+    const fetchFn = this.deps.getWorkspaceFetch(this.workspaceId ?? undefined)
+    try {
+      if (stage === 'tts') {
+        const ttsRes = await this.generateEnglishSpeech('Hello, ready for the meeting.')
+        return {
+          ok: ttsRes.audioBase64.length > 0,
+          stage: 'tts',
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          message:
+            this.config.ttsApi?.mode === 'openai-tts'
+              ? '专属英文 TTS 语音合成成功'
+              : '免费英文 TTS 语音合成成功',
+        }
+      }
+
+      const sampleInput = "Hello everyone, let's get started."
+      if (this.config.translateEngine === 'ai-provider') {
+        const provider = this.pickDedicatedTranslateProvider()
+        if (!provider) {
+          return {
+            ok: false,
+            stage: 'translate',
+            latencyMs: Math.max(1, Date.now() - startedAt),
+            message: '请先填写实时翻译的 API Key（本地端点除外）和模型名称',
+          }
+        }
+        const res = await translateWithLlm(provider, {
+          text: sampleInput,
+          direction: 'en-to-zh',
+          tone: this.config.tone,
+          recentHistory: [],
+          fetchFn,
+        })
+        return {
+          ok: true,
+          stage: 'translate',
+          latencyMs: Math.max(1, Date.now() - startedAt),
+          message: `专属模型 (${provider.model}) 连接成功`,
+          sampleOutput: res.translated,
+        }
+      }
+
+      const sampleOutput = await translateSingleText(sampleInput, 'zh-CN', fetchFn)
+      return {
+        ok: true,
+        stage: 'translate',
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        message: '免费翻译引擎连接成功',
+        sampleOutput,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        stage,
+        latencyMs: Math.max(1, Date.now() - startedAt),
+        message: err instanceof Error ? err.message : String(err),
+      }
+    }
+  }
+
+  async flushIncomingSpeechNow(): Promise<void> {
+    if (this.incomingSpeakTimer) {
+      clearTimeout(this.incomingSpeakTimer)
+      this.incomingSpeakTimer = null
+    }
+    const pending = this.pendingIncomingSpeak
+    this.pendingIncomingSpeak = null
+    if (!pending || !this.active) return
+    const mode: MeetingIncomingAudioMode = this.config.incomingAudioMode ?? 'original'
+    if (mode === 'original') return
+
+    const fullText = pending.translatedText.trim()
+    if (!fullText) return
+    const prevSpoken = this.spokenIncomingByEntryId.get(pending.entryId) ?? ''
+    if (prevSpoken === fullText) return
+    const delta =
+      prevSpoken && fullText.startsWith(prevSpoken)
+        ? fullText.slice(prevSpoken.length).trim()
+        : fullText
+    if (delta.length < 2) return
+
+    this.spokenIncomingByEntryId.set(pending.entryId, fullText)
+    if (this.spokenIncomingByEntryId.size > 80) {
+      const oldest = this.spokenIncomingByEntryId.keys().next().value
+      if (oldest !== undefined) {
+        this.spokenIncomingByEntryId.delete(oldest)
+      }
+    }
+
+    try {
+      const tts = await this.generateChineseSpeech(delta)
+      this.deps.onIncomingAudio?.({
+        id: pending.entryId,
+        speaker: pending.speaker,
+        text: delta,
+        audioBase64: tts.audioBase64,
+        mimeType: tts.mimeType,
+        rate: 1.12,
+      })
+    } catch {
+      // Non-fatal: keep live subtitles working even if TTS endpoint temporarily fails
+    }
+  }
+
+  private scheduleIncomingChineseSpeak(
+    entryId: string,
+    speaker: string,
+    translatedText: string,
+  ): void {
+    if (!this.active) return
+    const mode: MeetingIncomingAudioMode = this.config.incomingAudioMode ?? 'original'
+    if (mode === 'original') return
+    const clean = translatedText.trim()
+    if (clean.length < 2 || clean === '正在翻译…') return
+
+    this.pendingIncomingSpeak = { entryId, speaker, translatedText: clean }
+    if (this.incomingSpeakTimer) {
+      clearTimeout(this.incomingSpeakTimer)
+    }
+    const prevSpoken = this.spokenIncomingByEntryId.get(entryId) ?? ''
+    const delta =
+      prevSpoken && clean.startsWith(prevSpoken) ? clean.slice(prevSpoken.length).trim() : clean
+    const isTerminal = /[。！？!?]$/.test(clean)
+    const isClauseEnd = delta.length >= 12 && /[，,；;：:]$/.test(delta)
+    const delay = isTerminal || isClauseEnd ? 0 : (this.deps.incomingSpeakSettleMs ?? 420)
+    this.incomingSpeakTimer = setTimeout(() => {
+      void this.flushIncomingSpeechNow()
+    }, delay)
+  }
+
+  private clearIncomingSpeechState(): void {
+    if (this.incomingSpeakTimer) {
+      clearTimeout(this.incomingSpeakTimer)
+      this.incomingSpeakTimer = null
+    }
+    this.pendingIncomingSpeak = null
+    this.spokenIncomingByEntryId.clear()
+  }
+
+  private syncTabAudioMix(restoreNormal: boolean): void {
+    if (!this.tabId) return
+    const outgoingMicMode: MeetingOutgoingMicMode = this.config.outgoingMicMode ?? 'ai-only'
+    const outgoingRealMicVolume =
+      outgoingMicMode === 'ai-only' ? 0 : (this.config.outgoingRealMicVolume ?? 0.15)
+    const outgoingAiVolume = this.config.outgoingAiVolume ?? 1.0
+    const incomingMode: MeetingIncomingAudioMode = this.config.incomingAudioMode ?? 'original'
+    const incomingRemoteVolume =
+      restoreNormal || !this.active || incomingMode === 'original'
+        ? 1.0
+        : incomingMode === 'zh-only'
+          ? 0.0
+          : (this.config.incomingOriginalVolume ?? 0.2)
+
+    this.deps.sendTabCommand(this.tabId, {
+      type: 'set-audio-mix',
+      outgoingMicMode: restoreNormal ? 'ptt-mute' : outgoingMicMode,
+      outgoingRealMicVolume: restoreNormal ? 1.0 : outgoingRealMicVolume,
+      outgoingAiVolume,
+      incomingRemoteVolume,
+    })
+  }
+
+  private async generateChineseSpeech(zhText: string): Promise<MeetingTtsPreviewResult> {
+    const fetchFn = this.deps.getWorkspaceFetch(this.workspaceId ?? undefined)
+    const ttsApi = this.config.ttsApi ?? DEFAULT_MEETING_COPILOT_CONFIG.ttsApi!
+    if (ttsApi.mode === 'openai-tts' && (Boolean(ttsApi.apiKey?.trim()) || isLocalEndpoint(ttsApi.baseUrl))) {
+      const ttsProvider: LLMProviderConfig = {
+        id: 'meeting-zh-tts',
+        name: 'Meeting Dedicated Chinese TTS',
+        kind: 'openai-compatible',
+        baseUrl: ttsApi.baseUrl,
+        apiKey: ttsApi.apiKey?.trim() || undefined,
+        model: ttsApi.model || 'gpt-4o-mini-tts',
+        enabled: true,
+      }
+      try {
+        return await synthesizeOpenAiTts(
+          zhText,
+          ttsProvider,
+          ttsApi.voice || 'nova',
+          fetchFn,
+          ttsApi.model || 'gpt-4o-mini-tts',
+        )
+      } catch {
+        // Fallback smoothly to free Chinese TTS
+      }
+    }
+    return synthesizeChineseFreeTts(zhText, { fetchFn })
+  }
+
   private async generateEnglishSpeech(enText: string): Promise<MeetingTtsPreviewResult> {
     const fetchFn = this.deps.getWorkspaceFetch(this.workspaceId ?? undefined)
-    if (this.config.ttsEngine === 'openai-tts') {
-      const openAiProvider = this.pickOpenAiAudioProvider()
-      if (openAiProvider) {
-        return synthesizeOpenAiTts(enText, openAiProvider, this.config.ttsVoice, fetchFn)
+    const ttsApi = this.config.ttsApi ?? DEFAULT_MEETING_COPILOT_CONFIG.ttsApi!
+    const useDedicatedTts = ttsApi.mode === 'openai-tts' || this.config.ttsEngine === 'openai-tts'
+    if (useDedicatedTts && (Boolean(ttsApi.apiKey?.trim()) || isLocalEndpoint(ttsApi.baseUrl))) {
+      const ttsProvider: LLMProviderConfig = {
+        id: 'meeting-tts',
+        name: 'Meeting Dedicated TTS',
+        kind: 'openai-compatible',
+        baseUrl: ttsApi.baseUrl,
+        apiKey: ttsApi.apiKey?.trim() || undefined,
+        model: ttsApi.model || 'tts-1',
+        enabled: true,
       }
+      return synthesizeOpenAiTts(
+        enText,
+        ttsProvider,
+        ttsApi.voice || this.config.ttsVoice || 'nova',
+        fetchFn,
+        ttsApi.model || 'tts-1',
+      )
     }
     return synthesizeEnglishFreeTts(enText, {
       voice: this.config.ttsVoice,
@@ -776,57 +1389,165 @@ export class MeetingCopilotService {
     })
   }
 
-  private pickTextProvider(): LLMProviderConfig | null {
-    const enabled = this.deps.getProviders().filter((p) => p.enabled && (p.apiKey || p.kind === 'ollama'))
-    if (enabled.length === 0) return null
-    if (this.config.providerId) {
-      const chosen = enabled.find((p) => p.id === this.config.providerId)
-      if (chosen) return chosen
+  private pickDedicatedTranslateProvider(): LLMProviderConfig | null {
+    const api = this.config.translateApi
+    if (!api) return null
+    const baseUrl = api.baseUrl.trim()
+    const model = api.model.trim()
+    const apiKey = api.apiKey?.trim() ?? ''
+    if (!baseUrl || !model) return null
+    if (!apiKey && !isLocalEndpoint(baseUrl)) return null
+    return {
+      id: 'meeting-translate',
+      name: 'Meeting Dedicated Translate',
+      kind: api.protocol === 'gemini' ? 'gemini' : 'openai-compatible',
+      baseUrl,
+      ...(apiKey ? { apiKey } : {}),
+      model,
+      enabled: true,
     }
-    const activeId = this.deps.getActiveProviderId()
-    if (activeId) {
-      const active = enabled.find((p) => p.id === activeId)
-      if (active) return active
-    }
-    return enabled[0] ?? null
   }
 
-  private pickAudioCapableProvider(): LLMProviderConfig | null {
-    const enabled = this.deps.getProviders().filter((p) => p.enabled && Boolean(p.apiKey))
-    if (enabled.length === 0) return null
-
-    if (this.config.asrEngine === 'gemini-audio') {
-      return enabled.find((p) => p.kind === 'gemini') ?? null
+  private buildDedicatedGeminiAsrProvider(asrApi: MeetingAsrApiConfig): LLMProviderConfig {
+    const translateFallback =
+      this.config.translateApi?.protocol === 'gemini' ? this.config.translateApi : undefined
+    const baseUrl = asrApi.baseUrl.trim() || translateFallback?.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
+    const model =
+      asrApi.model.trim() ||
+      (/whisper/i.test(asrApi.model) ? '' : translateFallback?.model) ||
+      'gemini-2.5-flash'
+    const effectiveModel = /whisper/i.test(model) ? 'gemini-2.5-flash' : model
+    const apiKey = asrApi.apiKey?.trim() || translateFallback?.apiKey?.trim() || ''
+    if (!apiKey && !isLocalEndpoint(baseUrl)) {
+      throw new Error(
+        'Gemini 音频识别未配置专属 API Key，请在「会议同传 → 专属模型」中填写 Gemini Key。',
+      )
     }
-    if (this.config.asrEngine === 'openai-audio') {
-      return enabled.find((p) => p.kind === 'openai-compatible') ?? null
+    return {
+      id: 'meeting-asr-gemini',
+      name: 'Meeting Dedicated Gemini ASR',
+      kind: 'gemini',
+      baseUrl: /api\.groq\.com/i.test(baseUrl)
+        ? 'https://generativelanguage.googleapis.com/v1beta'
+        : baseUrl,
+      ...(apiKey ? { apiKey } : {}),
+      model: effectiveModel,
+      enabled: true,
     }
+  }
 
-    // auto: prefer explicitly selected provider if Gemini or OpenAI-compatible, else prefer Gemini multimodal
-    if (this.config.providerId) {
-      const chosen = enabled.find((p) => p.id === this.config.providerId)
-      if (chosen && (chosen.kind === 'gemini' || chosen.kind === 'openai-compatible')) {
-        return chosen
+  private buildDedicatedWhisperAsrProvider(asrApi: MeetingAsrApiConfig): LLMProviderConfig {
+    const baseUrl = asrApi.baseUrl.trim()
+    const model = asrApi.model.trim() || 'whisper-large-v3-turbo'
+    const apiKey = asrApi.apiKey?.trim() ?? ''
+    if (!baseUrl || (!apiKey && !isLocalEndpoint(baseUrl))) {
+      throw new Error(
+        'Whisper 语音识别未配置专属 API Key 或本地端点，请在「会议同传 → 专属模型」中完善配置。',
+      )
+    }
+    return {
+      id: 'meeting-asr-whisper',
+      name: 'Meeting Dedicated Whisper ASR',
+      kind: 'openai-compatible',
+      baseUrl,
+      ...(apiKey ? { apiKey } : {}),
+      model,
+      enabled: true,
+    }
+  }
+
+  private syncRealtimeAuth(): void {
+    const rt = this.config.realtimeApi
+    if (!rt || rt.provider === 'off') {
+      this.deps.onRealtimeAuthChange?.(null)
+      return
+    }
+    let host = ''
+    try {
+      host = new URL(rt.endpoint).hostname
+    } catch {
+      this.deps.onRealtimeAuthChange?.(null)
+      return
+    }
+    const key =
+      rt.apiKey?.trim() ||
+      (rt.provider === 'gemini-live' && this.config.translateApi?.protocol === 'gemini'
+        ? this.config.translateApi.apiKey?.trim()
+        : '') ||
+      ''
+    if (!key) {
+      this.deps.onRealtimeAuthChange?.(null)
+      return
+    }
+    if (rt.provider === 'gemini-live') {
+      this.deps.onRealtimeAuthChange?.({
+        host,
+        headers: { 'x-goog-api-key': key },
+      })
+      return
+    }
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${key}`,
+    }
+    if (host.toLowerCase() === 'api.openai.com') {
+      headers['OpenAI-Beta'] = 'realtime=v1'
+    }
+    this.deps.onRealtimeAuthChange?.({ host, headers })
+  }
+
+  private decryptParsedConfigKeys(parsed: Partial<MeetingCopilotConfig>): Partial<MeetingCopilotConfig> {
+    const out = { ...parsed }
+    if (out.translateApi) {
+      out.translateApi = {
+        ...out.translateApi,
+        apiKey: this.decryptApiKey(out.translateApi.apiKey),
       }
     }
-    return (
-      enabled.find((p) => p.kind === 'gemini') ??
-      enabled.find((p) => p.kind === 'openai-compatible') ??
-      null
-    )
+    if (out.asrApi) {
+      out.asrApi = {
+        ...out.asrApi,
+        apiKey: this.decryptApiKey(out.asrApi.apiKey),
+      }
+    }
+    if (out.ttsApi) {
+      out.ttsApi = {
+        ...out.ttsApi,
+        apiKey: this.decryptApiKey(out.ttsApi.apiKey),
+      }
+    }
+    if (out.realtimeApi) {
+      out.realtimeApi = {
+        ...out.realtimeApi,
+        apiKey: this.decryptApiKey(out.realtimeApi.apiKey),
+      }
+    }
+    return out
   }
 
-  private pickOpenAiAudioProvider(): LLMProviderConfig | null {
-    const enabled = this.deps.getProviders().filter((p) => p.enabled && p.kind === 'openai-compatible' && Boolean(p.apiKey))
-    if (this.config.providerId) {
-      const chosen = enabled.find((p) => p.id === this.config.providerId)
-      if (chosen) return chosen
+  private encryptApiKey(value?: string): string | undefined {
+    const clean = value?.trim()
+    if (!clean) return undefined
+    if (!this.deps.cipher || clean.startsWith(ENCRYPTED_KEY_PREFIX)) return clean
+    return `${ENCRYPTED_KEY_PREFIX}${this.deps.cipher.encrypt(clean)}`
+  }
+
+  private decryptApiKey(value?: string): string | undefined {
+    const clean = value?.trim()
+    if (!clean) return undefined
+    if (!clean.startsWith(ENCRYPTED_KEY_PREFIX)) return clean
+    if (!this.deps.cipher) return undefined
+    try {
+      return this.deps.cipher.decrypt(clean.slice(ENCRYPTED_KEY_PREFIX.length))
+    } catch {
+      return undefined
     }
-    return enabled[0] ?? null
   }
 
   private makeCacheKey(direction: string, text: string): string {
-    return `${direction}:${this.config.translateEngine}:${this.config.providerId ?? 'default'}:${text}`
+    const apiSig = this.config.translateApi
+      ? `${this.config.translateApi.protocol}:${this.config.translateApi.model}`
+      : 'default'
+    return `${direction}:${this.config.translateEngine}:${apiSig}:${text}`
   }
 
   private setTranslationCache(key: string, value: string): void {
@@ -844,7 +1565,20 @@ export class MeetingCopilotService {
   }
 
   private async persistConfig(): Promise<void> {
-    const serialized = JSON.stringify(this.config, null, 2) + '\n'
+    const toPersist = cloneMeetingConfig(this.config)
+    if (toPersist.translateApi) {
+      toPersist.translateApi.apiKey = this.encryptApiKey(toPersist.translateApi.apiKey)
+    }
+    if (toPersist.asrApi) {
+      toPersist.asrApi.apiKey = this.encryptApiKey(toPersist.asrApi.apiKey)
+    }
+    if (toPersist.ttsApi) {
+      toPersist.ttsApi.apiKey = this.encryptApiKey(toPersist.ttsApi.apiKey)
+    }
+    if (toPersist.realtimeApi) {
+      toPersist.realtimeApi.apiKey = this.encryptApiKey(toPersist.realtimeApi.apiKey)
+    }
+    const serialized = JSON.stringify(toPersist, null, 2) + '\n'
     const run = this.persistChain
       .catch(() => undefined)
       .then(async () => {

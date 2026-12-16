@@ -5,6 +5,66 @@ export type MeetingTranslateEngine = 'free' | 'ai-provider'
 export type MeetingAsrEngine = 'auto' | 'gemini-audio' | 'openai-audio'
 export type MeetingTtsEngine = 'free-tts' | 'openai-tts'
 export type MeetingCaptionFontSize = 'sm' | 'md' | 'lg'
+export type MeetingInteractionMode = 'listen' | 'prompt' | 'ai-speak'
+export type MeetingApiProtocol = 'gemini' | 'openai-compatible'
+export type MeetingAsrMode = 'disabled' | 'gemini-multimodal' | 'openai-whisper'
+export type MeetingTtsMode = 'free-tts' | 'openai-tts'
+export type MeetingOutgoingMicMode = 'ai-only' | 'ptt-mute' | 'mix'
+export type MeetingIncomingAudioMode = 'original' | 'ducked-zh' | 'zh-only'
+export type MeetingRealtimeProvider = 'off' | 'gemini-live' | 'openai-realtime' | 'zhipu-realtime'
+
+export interface MeetingRealtimeApiConfig {
+  provider: MeetingRealtimeProvider
+  endpoint: string
+  model: string
+  voice: string
+  apiKey?: string
+}
+
+export interface MeetingRealtimeTranscriptCommit {
+  sourceText: string
+  translatedText: string
+  ttfaMs?: number
+}
+
+export interface MeetingIncomingAudioEvent {
+  id: string
+  speaker: string
+  text: string
+  audioBase64: string
+  mimeType: string
+  rate: number
+}
+
+export interface MeetingTranslateApiConfig {
+  protocol: MeetingApiProtocol
+  baseUrl: string
+  model: string
+  apiKey?: string
+}
+
+export interface MeetingAsrApiConfig {
+  mode: MeetingAsrMode
+  baseUrl: string
+  model: string
+  apiKey?: string
+}
+
+export interface MeetingTtsApiConfig {
+  mode: MeetingTtsMode
+  baseUrl: string
+  model: string
+  voice: string
+  apiKey?: string
+}
+
+export interface MeetingTestConnectionResult {
+  ok: boolean
+  stage: 'translate' | 'tts'
+  latencyMs: number
+  message: string
+  sampleOutput?: string
+}
 
 export interface MeetingTranscriptEntry {
   id: string
@@ -32,6 +92,18 @@ export interface MeetingCopilotConfig {
   autoEnableMeetCaptions: boolean
   overlayOpacity: number
   captionFontSize: MeetingCaptionFontSize
+  interactionMode?: MeetingInteractionMode
+  presetId?: string
+  translateApi?: MeetingTranslateApiConfig
+  asrApi?: MeetingAsrApiConfig
+  ttsApi?: MeetingTtsApiConfig
+  realtimeApi?: MeetingRealtimeApiConfig
+  outgoingMicMode?: MeetingOutgoingMicMode
+  outgoingRealMicVolume?: number
+  outgoingAiVolume?: number
+  incomingAudioMode?: MeetingIncomingAudioMode
+  incomingOriginalVolume?: number
+  hideOverlayFromScreenShare?: boolean
 }
 
 export interface MeetingVirtualMicStatus {
@@ -50,6 +122,14 @@ export interface MeetingLiveCaption {
   sourceText: string
   translatedText: string
   updatedAt: number
+  latencyMs?: number
+}
+
+export interface MeetingLatencyMetrics {
+  asrMs?: number
+  translateMs: number
+  ttsMs?: number
+  totalMs: number
 }
 
 export interface MeetingCopilotState {
@@ -76,6 +156,7 @@ export interface MeetingSpeakResult {
   alternatives: string[]
   audioBase64?: string
   audioMimeType?: string
+  metrics?: MeetingLatencyMetrics
 }
 
 export interface MeetingTtsPreviewResult {
@@ -107,8 +188,21 @@ export type TabMeetingCommand =
       muteRealMic: boolean
     }
   | {
+      type: 'inject-pcm'
+      pcmBase64: string
+      sampleRate: number
+      muteRealMic: boolean
+    }
+  | {
       type: 'set-real-mic-muted'
       muted: boolean
+    }
+  | {
+      type: 'set-audio-mix'
+      outgoingMicMode: MeetingOutgoingMicMode
+      outgoingRealMicVolume: number
+      outgoingAiVolume: number
+      incomingRemoteVolume: number
     }
   | {
       type: 'send-chat'

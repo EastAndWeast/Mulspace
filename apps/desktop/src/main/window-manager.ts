@@ -2224,6 +2224,7 @@ export class BrowserWindowManager
               requestUrl: details.url,
               webContentsUrl,
               referrer: details.referrer,
+              resourceType: details.resourceType,
             },
           ),
         })
@@ -4056,6 +4057,7 @@ export class BrowserWindowManager
           height: decision.height,
           autoHideMenuBar: true,
           webPreferences: {
+            preload: join(__dirname, '../preload/tab.cjs'),
             session: ses,
             contextIsolation: true,
             nodeIntegration: false,

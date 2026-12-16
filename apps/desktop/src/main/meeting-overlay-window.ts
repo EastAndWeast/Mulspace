@@ -1,6 +1,10 @@
 import { BrowserWindow, screen, session, type WebContents } from 'electron'
 import { is } from '@electron-toolkit/utils'
-import { IPC_CHANNELS, type MeetingCopilotState } from '@wb/contracts'
+import {
+  IPC_CHANNELS,
+  type MeetingCopilotState,
+  type MeetingIncomingAudioEvent,
+} from '@wb/contracts'
 import { join } from 'node:path'
 
 export interface MeetingOverlayWindowOptions {
@@ -16,6 +20,9 @@ export class MeetingOverlayWindow {
   private lastState: MeetingCopilotState | null = null
   private destroying = false
   private permissionInstalled = false
+  private protectedFromCapture = true
+  private wsAuthHookInstalled = false
+  private realtimeAuth: { host: string; headers: Record<string, string> } | null = null
 
   constructor(private readonly options: MeetingOverlayWindowOptions = {}) {}
 
@@ -73,6 +80,53 @@ export class MeetingOverlayWindow {
     }
   }
 
+  sendIncomingAudio(payload: MeetingIncomingAudioEvent): void {
+    if (this.win && !this.win.isDestroyed() && !this.win.webContents.isDestroyed()) {
+      this.win.webContents.send(IPC_CHANNELS.MEETING_INCOMING_AUDIO, payload)
+    }
+  }
+
+  setContentProtection(enabled: boolean): void {
+    this.protectedFromCapture = enabled
+    if (this.win && !this.win.isDestroyed()) {
+      this.win.setContentProtection(enabled)
+    }
+  }
+
+  setRealtimeAuth(auth: { host: string; headers: Record<string, string> } | null): void {
+    this.realtimeAuth = auth
+    if (!auth || this.wsAuthHookInstalled) return
+    this.wsAuthHookInstalled = true
+    session.defaultSession.webRequest.onBeforeSendHeaders(
+      { urls: ['wss://*/*', 'ws://*/*'] },
+      (details, callback) => {
+        const currentAuth = this.realtimeAuth
+        if (
+          currentAuth &&
+          this.win &&
+          !this.win.isDestroyed() &&
+          details.webContentsId === this.win.webContents.id
+        ) {
+          try {
+            const reqHost = new URL(details.url).hostname.toLowerCase()
+            if (reqHost === currentAuth.host.toLowerCase()) {
+              callback({
+                requestHeaders: {
+                  ...details.requestHeaders,
+                  ...currentAuth.headers,
+                },
+              })
+              return
+            }
+          } catch {
+            // ignore malformed URL
+          }
+        }
+        callback({ requestHeaders: details.requestHeaders })
+      },
+    )
+  }
+
   destroy(): void {
     this.destroying = true
     if (this.win && !this.win.isDestroyed()) {
@@ -127,6 +181,7 @@ export class MeetingOverlayWindow {
 
     overlayWin.setAlwaysOnTop(true, 'floating')
     overlayWin.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+    overlayWin.setContentProtection(this.protectedFromCapture)
 
     overlayWin.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     overlayWin.webContents.on('will-navigate', (event, navUrl) => {

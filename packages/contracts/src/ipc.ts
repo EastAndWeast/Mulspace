@@ -26,8 +26,11 @@ import type {
 import type {
   MeetingCopilotConfig,
   MeetingCopilotState,
+  MeetingIncomingAudioEvent,
+  MeetingRealtimeTranscriptCommit,
   MeetingSpeakOptions,
   MeetingSpeakResult,
+  MeetingTestConnectionResult,
   MeetingTtsPreviewResult,
 } from './meeting.js'
 import type {
@@ -342,8 +345,12 @@ export const IPC_CHANNELS = {
   MEETING_ENABLE_CAPTIONS: 'wb:meeting:enable-captions',
   MEETING_CLEAR_TRANSCRIPT: 'wb:meeting:clear-transcript',
   MEETING_GENERATE_SUMMARY: 'wb:meeting:generate-summary',
+  MEETING_TEST_CONNECTION: 'wb:meeting:test-connection',
   MEETING_OPEN_CONFIG_DIALOG: 'wb:meeting:open-config-dialog',
   MEETING_STATE_UPDATED: 'wb:meeting:state-updated',
+  MEETING_INCOMING_AUDIO: 'wb:meeting:incoming-audio',
+  MEETING_INJECT_PCM: 'wb:meeting:inject-pcm',
+  MEETING_COMMIT_REALTIME_TURN: 'wb:meeting:commit-realtime-turn',
   TAB_MEETING_CAPTION: 'wb:tab:meeting-caption',
   TAB_MEETING_STATUS: 'wb:tab:meeting-status',
   TAB_MEETING_COMMAND: 'wb:tab:meeting-command',
@@ -562,7 +569,7 @@ export interface BrowserApi {
   reportFeatureModuleError(moduleId: BuiltinFeatureModuleId, message: string): Promise<FeatureModulesState>
   // Meeting Copilot (Google Meet)
   getMeetingCopilotState(): Promise<MeetingCopilotState>
-  startMeetingCopilot(workspaceId?: WorkspaceId, tabId?: TabId): Promise<MeetingCopilotState>
+  startMeetingCopilot(workspaceId?: WorkspaceId, tabId?: TabId, showOverlay?: boolean): Promise<MeetingCopilotState>
   stopMeetingCopilot(): Promise<MeetingCopilotState>
   updateMeetingCopilotConfig(patch: Partial<MeetingCopilotConfig>): Promise<MeetingCopilotState>
   setMeetingOverlayVisible(visible: boolean): Promise<MeetingCopilotState>
@@ -579,7 +586,11 @@ export interface BrowserApi {
   triggerMeetCaptions(): Promise<boolean>
   clearMeetingTranscript(): Promise<MeetingCopilotState>
   generateMeetingSummary(): Promise<string>
+  testMeetingConnection(stage: 'translate' | 'tts'): Promise<MeetingTestConnectionResult>
   openMeetingConfigDialog(): Promise<void>
   onMeetingStateUpdated(listener: (state: MeetingCopilotState) => void): () => void
+  onMeetingIncomingAudio(listener: (payload: MeetingIncomingAudioEvent) => void): () => void
+  injectMeetingPcmChunk(pcmBase64: string, sampleRate: number): void
+  commitMeetingRealtimeTurn(payload: MeetingRealtimeTranscriptCommit): Promise<void>
   onOpenMeetingDialog(listener: () => void): () => void
 }

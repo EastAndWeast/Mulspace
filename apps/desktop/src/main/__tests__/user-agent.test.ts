@@ -281,6 +281,8 @@ describe('Google Sign-In UA compatibility helpers', () => {
   it('matches only HTTPS Google Sign-In hosts', () => {
     expect(isGoogleSignInCompatUrl('https://accounts.google.com/v3/signin/identifier')).toBe(true)
     expect(isGoogleSignInCompatUrl('https://accounts.youtube.com/accounts/SetSID')).toBe(true)
+    expect(isGoogleSignInCompatUrl('https://gds.google.com/web/chip')).toBe(true)
+    expect(isGoogleSignInCompatUrl('https://consent.google.com/m')).toBe(true)
     expect(isGoogleSignInCompatUrl('http://accounts.google.com/v3/signin/identifier')).toBe(false)
     expect(isGoogleSignInCompatUrl('https://www.google.com/search?q=mulspace')).toBe(false)
     expect(isGoogleSignInCompatUrl('https://accounts.google.com.evil.example/')).toBe(false)
@@ -335,5 +337,41 @@ describe('Google Sign-In UA compatibility helpers', () => {
       '"Chromium";v="146", "Google Chrome";v="146", "Not:A-Brand";v="24"',
     )
     expect(onNormal['Sec-CH-UA-Platform']).toBe('"Windows"')
+
+    // Redirecting mainFrame from accounts.google.com to meet.google.com must restore Chrome UA immediately
+    const onRedirectMain = applyRequestUserAgentAndClientHints(
+      {
+        'User-Agent': winChromeUa,
+        'Sec-CH-UA': '"Chromium";v="146"',
+        'Sec-CH-UA-Platform': '"Windows"',
+      },
+      winChromeUa,
+      hints,
+      {
+        requestUrl: 'https://meet.google.com/landing',
+        webContentsUrl: 'https://accounts.google.com/v3/signin/challenge',
+        referrer: 'https://accounts.google.com/',
+        resourceType: 'mainFrame',
+      },
+    )
+    expect(onRedirectMain['User-Agent']).toBe(winChromeUa)
+    expect(onRedirectMain['Sec-CH-UA']).toContain('Google Chrome')
+
+    // Subresources (e.g. gstatic/BotGuard) loaded inside accounts.google.com keep Firefox UA
+    const onGoogleSub = applyRequestUserAgentAndClientHints(
+      {
+        'User-Agent': winChromeUa,
+        'Sec-CH-UA': '"Chromium";v="146"',
+      },
+      winChromeUa,
+      hints,
+      {
+        requestUrl: 'https://www.gstatic.com/bg/script.js',
+        webContentsUrl: 'https://accounts.google.com/v3/signin/identifier',
+        resourceType: 'script',
+      },
+    )
+    expect(onGoogleSub['User-Agent']).toContain('Firefox/136.0')
+    expect(onGoogleSub['Sec-CH-UA']).toBeUndefined()
   })
 })

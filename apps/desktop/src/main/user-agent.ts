@@ -118,6 +118,8 @@ const OAUTH_POPUP_HOSTS = new Set([
 const GOOGLE_SIGNIN_COMPAT_HOSTS = new Set([
   'accounts.google.com',
   'accounts.youtube.com',
+  'gds.google.com',
+  'consent.google.com',
 ])
 
 const FIREFOX_UA_WINDOWS =
@@ -163,12 +165,17 @@ export function applyRequestUserAgentAndClientHints(
     requestUrl?: string
     webContentsUrl?: string
     referrer?: string
+    resourceType?: string
   },
 ): Record<string, string> {
+  // For mainFrame navigations (e.g. post-login redirect from accounts.google.com -> meet.google.com),
+  // match strictly on requestUrl so we do not serve Firefox HTML to a Chromium destination tab.
   const needsGoogleCompat =
-    isGoogleSignInCompatUrl(contextUrls.requestUrl) ||
-    isGoogleSignInCompatUrl(contextUrls.webContentsUrl) ||
-    isGoogleSignInCompatUrl(contextUrls.referrer)
+    contextUrls.resourceType === 'mainFrame'
+      ? isGoogleSignInCompatUrl(contextUrls.requestUrl)
+      : isGoogleSignInCompatUrl(contextUrls.requestUrl) ||
+        isGoogleSignInCompatUrl(contextUrls.webContentsUrl) ||
+        isGoogleSignInCompatUrl(contextUrls.referrer)
 
   if (!needsGoogleCompat) {
     return applyClientHintHeaders(requestHeaders, workspaceHints)

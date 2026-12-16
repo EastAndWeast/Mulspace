@@ -72,4 +72,5 @@ export interface TabPreloadModuleFlags {
   passwordCapture: boolean
   passwordAutofill: boolean
   meetingCopilot: boolean
+  disableWebAuthn?: boolean
 }

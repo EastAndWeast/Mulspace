@@ -16,6 +16,8 @@ import {
   type McpServerConfig,
   type MeetingCopilotConfig,
   type MeetingCopilotState,
+  type MeetingIncomingAudioEvent,
+  type MeetingRealtimeTranscriptCommit,
   type MeetingSpeakOptions,
   type MultabPrefsPatch,
   type MultabRolePackId,
@@ -393,8 +395,8 @@ const api: BrowserApi = {
     ipcRenderer.invoke(IPC_CHANNELS.MODULES_REPORT_ERROR, moduleId, message),
   // Meeting Copilot (Google Meet)
   getMeetingCopilotState: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_GET_STATE),
-  startMeetingCopilot: (workspaceId?: WorkspaceId, tabId?: TabId) =>
-    ipcRenderer.invoke(IPC_CHANNELS.MEETING_START, workspaceId, tabId),
+  startMeetingCopilot: (workspaceId?: WorkspaceId, tabId?: TabId, showOverlay?: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_START, workspaceId, tabId, showOverlay),
   stopMeetingCopilot: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_STOP),
   updateMeetingCopilotConfig: (patch: Partial<MeetingCopilotConfig>) =>
     ipcRenderer.invoke(IPC_CHANNELS.MEETING_UPDATE_CONFIG, patch),
@@ -424,6 +426,8 @@ const api: BrowserApi = {
   triggerMeetCaptions: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_ENABLE_CAPTIONS),
   clearMeetingTranscript: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_CLEAR_TRANSCRIPT),
   generateMeetingSummary: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_GENERATE_SUMMARY),
+  testMeetingConnection: (stage: 'translate' | 'tts') =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_TEST_CONNECTION, stage),
   openMeetingConfigDialog: () => ipcRenderer.invoke(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG),
   onMeetingStateUpdated: (listener: (state: MeetingCopilotState) => void) => {
     const wrapped = (_event: Electron.IpcRendererEvent, state: MeetingCopilotState): void => {
@@ -432,6 +436,21 @@ const api: BrowserApi = {
     ipcRenderer.on(IPC_CHANNELS.MEETING_STATE_UPDATED, wrapped)
     return () => ipcRenderer.removeListener(IPC_CHANNELS.MEETING_STATE_UPDATED, wrapped)
   },
+  onMeetingIncomingAudio: (listener: (payload: MeetingIncomingAudioEvent) => void) => {
+    const wrapped = (
+      _event: Electron.IpcRendererEvent,
+      payload: MeetingIncomingAudioEvent,
+    ): void => {
+      listener(payload)
+    }
+    ipcRenderer.on(IPC_CHANNELS.MEETING_INCOMING_AUDIO, wrapped)
+    return () => ipcRenderer.removeListener(IPC_CHANNELS.MEETING_INCOMING_AUDIO, wrapped)
+  },
+  injectMeetingPcmChunk: (pcmBase64: string, sampleRate: number) => {
+    ipcRenderer.send(IPC_CHANNELS.MEETING_INJECT_PCM, pcmBase64, sampleRate)
+  },
+  commitMeetingRealtimeTurn: (payload: MeetingRealtimeTranscriptCommit) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MEETING_COMMIT_REALTIME_TURN, payload),
   onOpenMeetingDialog: (listener: () => void) => {
     const wrapped = (): void => listener()
     ipcRenderer.on(IPC_CHANNELS.MEETING_OPEN_CONFIG_DIALOG, wrapped)

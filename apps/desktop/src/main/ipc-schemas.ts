@@ -13,6 +13,7 @@ import type {
   McpHostConfig,
   McpServerConfig,
   MeetingCopilotConfig,
+  MeetingRealtimeTranscriptCommit,
   MeetingSpeakOptions,
   MultabPrefsPatch,
   MultabRolePackId,
@@ -1024,7 +1025,182 @@ export function validateMeetingConfigPatch(raw: unknown): Partial<MeetingCopilot
   ) {
     out.captionFontSize = obj.captionFontSize
   }
+  if (
+    obj.interactionMode === 'listen' ||
+    obj.interactionMode === 'prompt' ||
+    obj.interactionMode === 'ai-speak'
+  ) {
+    out.interactionMode = obj.interactionMode
+  }
+  if (obj.presetId !== undefined) {
+    out.presetId = assertOptionalString(obj.presetId, 'meetingConfig.presetId', { maxLen: 48 })
+  }
+  if (obj.translateApi !== undefined) {
+    const api = assertPlainObject(obj.translateApi, 'meetingConfig.translateApi')
+    const protocol =
+      api.protocol === 'gemini' || api.protocol === 'openai-compatible'
+        ? api.protocol
+        : (() => {
+            throw new IpcValidationError('meetingConfig.translateApi.protocol 不合法')
+          })()
+    const baseUrl = assertHttpEndpointUrl(api.baseUrl, 'meetingConfig.translateApi.baseUrl')
+    const model = assertString(api.model, 'meetingConfig.translateApi.model', {
+      allowEmpty: true,
+      maxLen: 128,
+    })
+    const apiKey = assertOptionalString(api.apiKey, 'meetingConfig.translateApi.apiKey', {
+      maxLen: 512,
+    })
+    out.translateApi = { protocol, baseUrl, model, ...(apiKey !== undefined ? { apiKey } : {}) }
+  }
+  if (obj.asrApi !== undefined) {
+    const api = assertPlainObject(obj.asrApi, 'meetingConfig.asrApi')
+    const mode =
+      api.mode === 'disabled' ||
+      api.mode === 'gemini-multimodal' ||
+      api.mode === 'openai-whisper'
+        ? api.mode
+        : (() => {
+            throw new IpcValidationError('meetingConfig.asrApi.mode 不合法')
+          })()
+    const baseUrl = assertHttpEndpointUrl(api.baseUrl, 'meetingConfig.asrApi.baseUrl')
+    const model = assertString(api.model, 'meetingConfig.asrApi.model', {
+      allowEmpty: true,
+      maxLen: 128,
+    })
+    const apiKey = assertOptionalString(api.apiKey, 'meetingConfig.asrApi.apiKey', { maxLen: 512 })
+    out.asrApi = { mode, baseUrl, model, ...(apiKey !== undefined ? { apiKey } : {}) }
+  }
+  if (obj.ttsApi !== undefined) {
+    const api = assertPlainObject(obj.ttsApi, 'meetingConfig.ttsApi')
+    const mode =
+      api.mode === 'free-tts' || api.mode === 'openai-tts'
+        ? api.mode
+        : (() => {
+            throw new IpcValidationError('meetingConfig.ttsApi.mode 不合法')
+          })()
+    const baseUrl = assertHttpEndpointUrl(api.baseUrl, 'meetingConfig.ttsApi.baseUrl')
+    const model = assertString(api.model, 'meetingConfig.ttsApi.model', {
+      allowEmpty: true,
+      maxLen: 128,
+    })
+    const voice = assertString(api.voice, 'meetingConfig.ttsApi.voice', {
+      allowEmpty: true,
+      maxLen: 48,
+    })
+    const apiKey = assertOptionalString(api.apiKey, 'meetingConfig.ttsApi.apiKey', { maxLen: 512 })
+    out.ttsApi = { mode, baseUrl, model, voice, ...(apiKey !== undefined ? { apiKey } : {}) }
+  }
+  if (
+    obj.outgoingMicMode === 'ai-only' ||
+    obj.outgoingMicMode === 'ptt-mute' ||
+    obj.outgoingMicMode === 'mix'
+  ) {
+    out.outgoingMicMode = obj.outgoingMicMode
+  }
+  if (typeof obj.outgoingRealMicVolume === 'number' && Number.isFinite(obj.outgoingRealMicVolume)) {
+    out.outgoingRealMicVolume = Math.max(0, Math.min(1, obj.outgoingRealMicVolume))
+  }
+  if (typeof obj.outgoingAiVolume === 'number' && Number.isFinite(obj.outgoingAiVolume)) {
+    out.outgoingAiVolume = Math.max(0, Math.min(1, obj.outgoingAiVolume))
+  }
+  if (
+    obj.incomingAudioMode === 'original' ||
+    obj.incomingAudioMode === 'ducked-zh' ||
+    obj.incomingAudioMode === 'zh-only'
+  ) {
+    out.incomingAudioMode = obj.incomingAudioMode
+  }
+  if (
+    typeof obj.incomingOriginalVolume === 'number' &&
+    Number.isFinite(obj.incomingOriginalVolume)
+  ) {
+    out.incomingOriginalVolume = Math.max(0, Math.min(1, obj.incomingOriginalVolume))
+  }
+  if (obj.hideOverlayFromScreenShare !== undefined) {
+    out.hideOverlayFromScreenShare = assertBoolean(
+      obj.hideOverlayFromScreenShare,
+      'meetingConfig.hideOverlayFromScreenShare',
+    )
+  }
+  if (obj.realtimeApi !== undefined) {
+    const rt = assertPlainObject(obj.realtimeApi, 'meetingConfig.realtimeApi')
+    const provider =
+      rt.provider === 'off' ||
+      rt.provider === 'gemini-live' ||
+      rt.provider === 'openai-realtime' ||
+      rt.provider === 'zhipu-realtime'
+        ? rt.provider
+        : (() => {
+            throw new IpcValidationError('meetingConfig.realtimeApi.provider 不合法')
+          })()
+    const endpoint = assertWsEndpointUrl(rt.endpoint, 'meetingConfig.realtimeApi.endpoint')
+    const model = assertString(rt.model, 'meetingConfig.realtimeApi.model', {
+      allowEmpty: true,
+      maxLen: 160,
+    })
+    const voice = assertString(rt.voice, 'meetingConfig.realtimeApi.voice', {
+      allowEmpty: true,
+      maxLen: 48,
+    })
+    const apiKey = assertOptionalString(rt.apiKey, 'meetingConfig.realtimeApi.apiKey', {
+      maxLen: 512,
+    })
+    out.realtimeApi = { provider, endpoint, model, voice, ...(apiKey !== undefined ? { apiKey } : {}) }
+  }
   return out
+}
+
+function assertWsEndpointUrl(raw: unknown, name: string): string {
+  const str = assertString(raw, name, { allowEmpty: true, maxLen: 1024 }).trim()
+  if (!str) return ''
+  let parsed: URL
+  try {
+    parsed = new URL(str)
+  } catch {
+    throw new IpcValidationError(`${name} 必须是合法 WebSocket URL`)
+  }
+  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
+    throw new IpcValidationError(`${name} 仅支持 ws 或 wss 协议`)
+  }
+  return str
+}
+
+export function validateMeetingRealtimeCommit(raw: unknown): MeetingRealtimeTranscriptCommit {
+  const obj = assertPlainObject(raw, 'meetingRealtimeCommit')
+  return {
+    sourceText: assertString(obj.sourceText, 'realtimeCommit.sourceText', {
+      allowEmpty: true,
+      maxLen: 4000,
+    }),
+    translatedText: assertString(obj.translatedText, 'realtimeCommit.translatedText', {
+      allowEmpty: true,
+      maxLen: 4000,
+    }),
+    ...(typeof obj.ttfaMs === 'number' && Number.isFinite(obj.ttfaMs)
+      ? { ttfaMs: Math.max(0, Math.round(obj.ttfaMs)) }
+      : {}),
+  }
+}
+
+function assertHttpEndpointUrl(raw: unknown, name: string): string {
+  const str = assertString(raw, name, { allowEmpty: true, maxLen: 1024 }).trim()
+  if (!str) return ''
+  let parsed: URL
+  try {
+    parsed = new URL(str)
+  } catch {
+    throw new IpcValidationError(`${name} 必须是合法 URL`)
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new IpcValidationError(`${name} 仅支持 http 或 https 协议`)
+  }
+  return str
+}
+
+export function validateMeetingTestStage(raw: unknown): 'translate' | 'tts' {
+  if (raw === 'translate' || raw === 'tts') return raw
+  throw new IpcValidationError('meetingTestStage 必须是 translate 或 tts')
 }
 
 export function validateMeetingSpeakOptions(raw: unknown): MeetingSpeakOptions {
