@@ -74,6 +74,7 @@ import {
 import { extractSearchQueryFromInput, HistoryService } from './history-service.js'
 import {
   assertBoolean,
+  assertBuiltinModuleId,
   assertFiniteInt,
   assertOptionalBoolean,
   assertOptionalString,
@@ -86,6 +87,7 @@ import {
   validateLanguageCode,
   validateMcpHostConfigPatch,
   validateMcpServerConfig,
+  validateModuleConfigPatch,
   validateMultabPrefsPatch,
   validateMultabRolePackIds,
   validateOmniboxPopupAction,
@@ -119,6 +121,7 @@ import { SessionCookieStore } from './session-cookie-store.js'
 import { translateSingleText } from './translate-service.js'
 import { createElectronNetFetch } from './electron-net-fetch.js'
 import { getFeedbackDiagnostics, submitFeedback } from './feedback-service.js'
+import { FeatureModuleRegistry } from './module-registry.js'
 import { installDownloadedUpdate } from './update-installer.js'
 import { isAllowedOmniboxExternalProtocolUrl, isSafeExternalReleaseUrl } from './url-security.js'
 import { buildCleanChromeUserAgent } from './user-agent.js'
@@ -272,6 +275,36 @@ async function bootstrap(): Promise<void> {
   const multabService = new MultabService(storage, {
     disableAutoSync: isSmokeTest,
   })
+  const moduleRegistry = new FeatureModuleRegistry(join(dataDir, 'modules-state.json'), kernel.events)
+  moduleRegistry.registerHooks('chrome-extensions', {
+    onEnable: () => extensionService.setSuspended(false),
+    onDisable: () => extensionService.setSuspended(true),
+  })
+  moduleRegistry.registerHooks('proxy-manager', {
+    onEnable: () => proxyService.setSuspended(false),
+    onDisable: () => proxyService.setSuspended(true),
+  })
+  moduleRegistry.registerHooks('page-translate', {
+    onConfigChange: async (cfg) => {
+      const nextLang = typeof cfg.defaultTargetLang === 'string' ? cfg.defaultTargetLang : currentSettings.translateTargetLang
+      const nextMode = cfg.defaultMode === 'replace' || cfg.defaultMode === 'bilingual'
+        ? cfg.defaultMode
+        : currentSettings.translateMode
+      if (
+        nextLang !== currentSettings.translateTargetLang ||
+        nextMode !== currentSettings.translateMode
+      ) {
+        currentSettings = {
+          ...currentSettings,
+          translateTargetLang: nextLang,
+          translateMode: nextMode,
+        }
+        await storage.saveSettings(currentSettings)
+        kernel.events.emit('settings:updated', { settings: currentSettings })
+      }
+    },
+  })
+  await moduleRegistry.init()
 
   windowManager.attachServices({
     tabLifecycle,
@@ -279,6 +312,7 @@ async function bootstrap(): Promise<void> {
     extensionService,
     agentService,
     updateService,
+    moduleRegistry,
   })
   kernel
     .use(workspaceService)
@@ -290,6 +324,14 @@ async function bootstrap(): Promise<void> {
     .use(updateService)
 
   const { backgroundReady } = await kernel.startWithDeferredBackground(3)
+  void backgroundReady.then(async () => {
+    if (!moduleRegistry.isEnabled('chrome-extensions')) {
+      await extensionService.setSuspended(true)
+    }
+    if (!moduleRegistry.isEnabled('proxy-manager')) {
+      await proxyService.setSuspended(true)
+    }
+  })
 
   app.on('render-process-gone', (_event, wc, details) => {
     if (details.reason === 'clean-exit') return
@@ -394,6 +436,7 @@ async function bootstrap(): Promise<void> {
     extensionService,
     agentService,
     updateService,
+    moduleRegistry,
     updateDownloadDir,
     wallpapersDir,
     crashLogPath,
@@ -522,6 +565,7 @@ function registerIpcHandlers(deps: {
   extensionService: ExtensionService
   agentService: AgentService
   updateService: UpdateService
+  moduleRegistry: FeatureModuleRegistry
   updateDownloadDir: string
   wallpapersDir: string
   crashLogPath: string
@@ -538,6 +582,7 @@ function registerIpcHandlers(deps: {
     extensionService,
     agentService,
     updateService,
+    moduleRegistry,
     updateDownloadDir,
     wallpapersDir,
     crashLogPath,
@@ -1327,6 +1372,32 @@ function registerIpcHandlers(deps: {
       fetchFn: feedbackFetch,
     }),
   )
+
+  // Unified Feature & Extension Marketplace
+  safeIpcHandle(IPC_CHANNELS.MODULES_LIST, () => moduleRegistry.getState())
+  safeIpcHandle(IPC_CHANNELS.MODULES_SET_ENABLED, (_e, moduleId: unknown, enabled: unknown) =>
+    moduleRegistry.setEnabled(assertBuiltinModuleId(moduleId), assertBoolean(enabled, 'enabled')),
+  )
+  safeIpcHandle(IPC_CHANNELS.MODULES_UPDATE_CONFIG, (_e, moduleId: unknown, patch: unknown) =>
+    moduleRegistry.updateConfig(assertBuiltinModuleId(moduleId), validateModuleConfigPatch(patch)),
+  )
+  safeIpcHandle(IPC_CHANNELS.MODULES_SET_PURE_MODE, (_e, enabled: unknown) =>
+    moduleRegistry.setPureMode(assertBoolean(enabled, 'enabled')),
+  )
+  safeIpcHandle(IPC_CHANNELS.MODULES_RESET_DEFAULTS, () => moduleRegistry.resetDefaults())
+  safeIpcHandle(IPC_CHANNELS.MODULES_REPORT_ERROR, (_e, moduleId: unknown, message: unknown) =>
+    moduleRegistry.reportError(
+      assertBuiltinModuleId(moduleId),
+      assertString(message, 'message', { allowEmpty: true, maxLen: 512 }),
+    ),
+  )
+  ipcMain.on(IPC_CHANNELS.TAB_GET_ENABLED_MODULES, (event) => {
+    try {
+      event.returnValue = moduleRegistry.getTabPreloadFlags()
+    } catch {
+      event.returnValue = { passwordCapture: true, passwordAutofill: true }
+    }
+  })
 
   // Multab Website Workbench & 6-Digit Sync
   safeIpcHandle(IPC_CHANNELS.MULTAB_GET_STATE, () => multabService.getState())

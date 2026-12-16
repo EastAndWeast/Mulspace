@@ -19,9 +19,12 @@ import type {
   AgentMessage,
   AgentSessionSummary,
   BrowserWindowSnapshot,
+  BuiltinFeatureModuleId,
   CapturePageMode,
   CapturePageResult,
   DownloadRecord,
+  FeatureModuleConfigValue,
+  FeatureModulesState,
   MultabItem,
   MultabPrefsPatch,
   MultabRolePackId,
@@ -70,13 +73,16 @@ import {
   SlidersHorizontal,
   Snowflake,
   Star,
+  Store,
   Trash2,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react'
 import { AddressBar } from './components/AddressBar.js'
+import type { AppMarketTab } from './components/AppMarketDialog.js'
 import { ConfirmDialog } from './components/ConfirmDialog.js'
+import { ModuleErrorBoundary } from './components/ModuleErrorBoundary.js'
 import type { MultabItemDraft } from './components/MultabItemDialog.js'
 import { NewTabPage } from './components/NewTabPage.js'
 import { WorkspaceGlyph } from './components/WorkspaceGlyph.js'
@@ -110,8 +116,8 @@ const DownloadsDialog = lazy(() =>
 const HistoryDialog = lazy(() =>
   import('./components/HistoryDialog.js').then((m) => ({ default: m.HistoryDialog })),
 )
-const ExtensionsDialog = lazy(() =>
-  import('./components/ExtensionsDialog.js').then((m) => ({ default: m.ExtensionsDialog })),
+const AppMarketDialog = lazy(() =>
+  import('./components/AppMarketDialog.js').then((m) => ({ default: m.AppMarketDialog })),
 )
 const MultabItemDialog = lazy(() =>
   import('./components/MultabItemDialog.js').then((m) => ({ default: m.MultabItemDialog })),
@@ -344,7 +350,8 @@ export function App() {
   const [feedbackDialogOpen, setFeedbackDialogOpen] = useState(false)
   const [proxyDialogOpen, setProxyDialogOpen] = useState(false)
   const [securityDialogOpen, setSecurityDialogOpen] = useState(false)
-  const [extDialogOpen, setExtDialogOpen] = useState(false)
+  const [marketDialogOpen, setMarketDialogOpen] = useState(false)
+  const [marketInitialTab, setMarketInitialTab] = useState<AppMarketTab>('installed')
   const [aiHubOpen, setAiHubOpen] = useState(false)
   const [captureDialogOpen, setCaptureDialogOpen] = useState(false)
   const [captureSaveDir, setCaptureSaveDir] = useState('')
@@ -481,7 +488,12 @@ export function App() {
       setDownloads(nextDownloads)
     })
     const offOpenProxyDialog = window.browserApi.onOpenProxyDialog(() => {
-      setProxyDialogOpen(true)
+      if (proxyModuleEnabledRef.current) {
+        setProxyDialogOpen(true)
+      } else {
+        setMarketInitialTab('installed')
+        setMarketDialogOpen(true)
+      }
     })
     return () => {
       offSnapshot()
@@ -500,6 +512,138 @@ export function App() {
       null
     )
   }, [snapshot])
+
+  const modulesState: FeatureModulesState = snapshot?.modules ?? {
+    schemaVersion: 1,
+    pureMode: false,
+    modules: [],
+  }
+  const moduleById = useMemo(() => {
+    const map = new Map<BuiltinFeatureModuleId, FeatureModulesState['modules'][number]>()
+    for (const mod of modulesState.modules) {
+      map.set(mod.manifest.id, mod)
+    }
+    return map
+  }, [modulesState.modules])
+  const isModuleEnabled = useCallback(
+    (id: BuiltinFeatureModuleId): boolean =>
+      moduleById.size === 0 ? true : (moduleById.get(id)?.enabled ?? true),
+    [moduleById],
+  )
+  const aiModuleEnabled = isModuleEnabled('ai-assistant')
+  const proxyModuleEnabled = isModuleEnabled('proxy-manager')
+  const passwordModuleEnabled = isModuleEnabled('password-vault')
+  const translateModuleEnabled = isModuleEnabled('page-translate')
+  const captureModuleEnabled = isModuleEnabled('screen-capture')
+  const todoModuleEnabled = isModuleEnabled('multab-todo')
+  const extModuleEnabled = isModuleEnabled('chrome-extensions')
+  const showHomeTodoWidget =
+    todoModuleEnabled && moduleById.get('multab-todo')?.config?.showHomeWidget !== false
+  const showExtToolbarIcons =
+    extModuleEnabled && moduleById.get('chrome-extensions')?.config?.showToolbarIcons !== false
+  const proxyModuleEnabledRef = useRef(proxyModuleEnabled)
+  proxyModuleEnabledRef.current = proxyModuleEnabled
+
+  useEffect(() => {
+    if (!aiModuleEnabled) {
+      setAiSidebarOpen(false)
+      setAiHubOpen(false)
+    }
+    if (!proxyModuleEnabled) setProxyDialogOpen(false)
+    if (!passwordModuleEnabled) setPasswordsOpen(false)
+    if (!translateModuleEnabled) setTranslateDialogOpen(false)
+    if (!captureModuleEnabled) setCaptureDialogOpen(false)
+  }, [
+    aiModuleEnabled,
+    proxyModuleEnabled,
+    passwordModuleEnabled,
+    translateModuleEnabled,
+    captureModuleEnabled,
+  ])
+
+  const openMarketDialog = useCallback((tab: AppMarketTab = 'installed'): void => {
+    setMarketInitialTab(tab)
+    setMarketDialogOpen(true)
+  }, [])
+
+  const applyModulesStateOptimistically = useCallback((next: FeatureModulesState): void => {
+    setSnapshot((prev) => (prev ? { ...prev, modules: next } : prev))
+  }, [])
+
+  const handleToggleFeatureModule = useCallback(
+    async (moduleId: BuiltinFeatureModuleId, enabled: boolean): Promise<void> => {
+      const next = await window.browserApi.setFeatureModuleEnabled(moduleId, enabled)
+      applyModulesStateOptimistically(next)
+      const modName = next.modules.find((m) => m.manifest.id === moduleId)?.manifest.name ?? moduleId
+      showChromeToast(`${enabled ? '已启用' : '已停用'}：${modName}`)
+    },
+    [applyModulesStateOptimistically],
+  )
+
+  const handleUpdateModuleConfig = useCallback(
+    async (
+      moduleId: BuiltinFeatureModuleId,
+      patch: Record<string, FeatureModuleConfigValue>,
+    ): Promise<void> => {
+      const next = await window.browserApi.updateFeatureModuleConfig(moduleId, patch)
+      applyModulesStateOptimistically(next)
+      showChromeToast('模块配置已更新')
+    },
+    [applyModulesStateOptimistically],
+  )
+
+  const handleTogglePureMode = useCallback(
+    async (enabled: boolean): Promise<void> => {
+      const next = await window.browserApi.setFeatureModulesPureMode(enabled)
+      applyModulesStateOptimistically(next)
+      showChromeToast(enabled ? '已开启纯净模式，非核心功能已暂停' : '已退出纯净模式，已恢复原功能状态')
+    },
+    [applyModulesStateOptimistically],
+  )
+
+  const handleResetModules = useCallback(async (): Promise<void> => {
+    const next = await window.browserApi.resetFeatureModules()
+    applyModulesStateOptimistically(next)
+    showChromeToast('已恢复默认模块配置')
+  }, [applyModulesStateOptimistically])
+
+  const handleReportModuleError = useCallback(
+    (moduleId: BuiltinFeatureModuleId, message: string): void => {
+      void window.browserApi
+        .reportFeatureModuleError(moduleId, message)
+        .then(applyModulesStateOptimistically)
+        .catch(() => undefined)
+    },
+    [applyModulesStateOptimistically],
+  )
+
+  const handleOpenFeatureModule = useCallback(
+    (moduleId: BuiltinFeatureModuleId): void => {
+      switch (moduleId) {
+        case 'ai-assistant':
+          setAiSidebarOpen(true)
+          break
+        case 'proxy-manager':
+          setProxyDialogOpen(true)
+          break
+        case 'password-vault':
+          setPasswordsOpen(true)
+          break
+        case 'page-translate':
+          setTranslateDialogOpen(true)
+          break
+        case 'screen-capture':
+          setCaptureDialogOpen(true)
+          break
+        case 'chrome-extensions':
+          openMarketDialog('extensions')
+          break
+        default:
+          break
+      }
+    },
+    [openMarketDialog],
+  )
 
   useEffect(() => {
     if (!activeWorkspace) return
@@ -1297,7 +1441,7 @@ export function App() {
     feedbackDialogOpen ||
     proxyDialogOpen ||
     securityDialogOpen ||
-    extDialogOpen ||
+    marketDialogOpen ||
     aiHubOpen ||
     captureDialogOpen ||
     Boolean(cropImageDataUrl) ||
@@ -1786,14 +1930,17 @@ export function App() {
                   case 'security':
                     setSecurityDialogOpen(true)
                     break
+                  case 'market':
+                    openMarketDialog('installed')
+                    break
                   case 'extensions':
-                    setExtDialogOpen(true)
+                    openMarketDialog('extensions')
                     break
                   case 'ai-hub':
-                    setAiHubOpen(true)
+                    if (aiModuleEnabled) setAiHubOpen(true)
                     break
                   case 'proxy':
-                    setProxyDialogOpen(true)
+                    if (proxyModuleEnabled) setProxyDialogOpen(true)
                     break
                   case 'feedback':
                     setFeedbackDialogOpen(true)
@@ -2015,6 +2162,7 @@ export function App() {
                 <History size={15} />
               </IconButton>
 
+              {passwordModuleEnabled ? (
               <IconButton
                 className="wb-pw-trigger"
                 title={
@@ -2032,6 +2180,7 @@ export function App() {
                   </span>
                 ) : null}
               </IconButton>
+              ) : null}
             </div>
 
             <div className="wb-toolbar__meta">
@@ -2045,6 +2194,7 @@ export function App() {
                 <span>{activeWorkspace.name}</span>
               </button>
 
+              {proxyModuleEnabled ? (
               <button
                 type="button"
                 className="wb-toolbar-chip wb-toolbar-chip--proxy"
@@ -2058,21 +2208,25 @@ export function App() {
                 <Network size={13} strokeWidth={1.75} aria-hidden="true" />
                 <span>{proxyLabel}</span>
               </button>
+              ) : null}
 
-              {activeWorkspaceExtensions.slice(0, 3).map((ext) => (
-                <IconButton
-                  key={ext.id}
-                  title={ext.name}
-                  onClick={() =>
-                    ext.popupPath
-                      ? void window.browserApi.openExtensionPopup(activeWorkspace.id, ext.id)
-                      : setExtDialogOpen(true)
-                  }
-                >
-                  <Puzzle size={14} />
-                </IconButton>
-              ))}
+              {showExtToolbarIcons
+                ? activeWorkspaceExtensions.slice(0, 3).map((ext) => (
+                    <IconButton
+                      key={ext.id}
+                      title={ext.name}
+                      onClick={() =>
+                        ext.popupPath
+                          ? void window.browserApi.openExtensionPopup(activeWorkspace.id, ext.id)
+                          : openMarketDialog('extensions')
+                      }
+                    >
+                      <Puzzle size={14} />
+                    </IconButton>
+                  ))
+                : null}
 
+              {aiModuleEnabled ? (
               <IconButton
                 title="AI 助手侧边栏"
                 active={aiSidebarOpen}
@@ -2080,10 +2234,11 @@ export function App() {
               >
                 <PanelRight size={16} />
               </IconButton>
+              ) : null}
             </div>
           </div>
 
-          {activePasswordPrompt ? (
+          {activePasswordPrompt && passwordModuleEnabled ? (
             <div className="wb-pw-banner" role="region" aria-label="保存登录密码提示">
               <div className="wb-pw-banner__lead">
                 <KeyRound size={14} />
@@ -2161,7 +2316,11 @@ export function App() {
           ) : null}
 
           <div className="wb-content-row">
-            <div ref={viewportRef} className="wb-viewport-slot">
+            <div
+              ref={viewportRef}
+              className="wb-viewport-slot"
+              data-todo-enabled={todoModuleEnabled ? 'true' : 'false'}
+            >
               {showNewTab ? (
                 <NewTabPage
                   workspace={activeWorkspace}
@@ -2193,11 +2352,22 @@ export function App() {
                   wallpaperGallery={wallpaperGallery}
                   onOpenWallpaperDialog={handleOpenWallpaperDialog}
                   onShuffleWallpaper={handleShuffleWallpaper}
+                  todoModuleEnabled={todoModuleEnabled}
+                  showHomeTodoWidget={showHomeTodoWidget}
                 />
               ) : null}
             </div>
 
-            {aiSidebarOpen ? (
+            {aiSidebarOpen && aiModuleEnabled ? (
+              <ModuleErrorBoundary
+                moduleId="ai-assistant"
+                moduleName="AI 浏览助手"
+                compact
+                onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+                onReportError={handleReportModuleError}
+                onOpenFeedback={() => setFeedbackDialogOpen(true)}
+                onClose={() => setAiSidebarOpen(false)}
+              >
               <aside
                 className={`wb-sidebar ${composerDragOver ? 'wb-sidebar--drag-over' : ''}`}
                 aria-label="工作区 AI 助手侧边栏"
@@ -2555,6 +2725,7 @@ export function App() {
                   </div>
                 </form>
               </aside>
+              </ModuleErrorBoundary>
             ) : null}
           </div>
 
@@ -2587,7 +2758,7 @@ export function App() {
                   <span className="wb-rec-pill__dot" aria-hidden="true" />
                   <span>{formatRecDuration(recordingSeconds)} 停止</span>
                 </button>
-              ) : (
+              ) : captureModuleEnabled ? (
                 <button
                   type="button"
                   className={`wb-statusbar__btn ${captureDialogOpen ? 'is-active' : ''}`}
@@ -2597,8 +2768,9 @@ export function App() {
                   <Camera size={13} />
                   <span>截图</span>
                 </button>
-              )}
+              ) : null}
 
+              {translateModuleEnabled ? (
               <button
                 type="button"
                 className={`wb-statusbar__btn ${
@@ -2612,6 +2784,7 @@ export function App() {
                 <Languages size={13} />
                 <span>翻译</span>
               </button>
+              ) : null}
 
               <button
                 type="button"
@@ -2666,6 +2839,16 @@ export function App() {
               >
                 <MessageSquarePlus size={13} />
                 <span>反馈</span>
+              </button>
+
+              <button
+                type="button"
+                className={`wb-statusbar__btn ${marketDialogOpen ? 'is-active' : ''}`}
+                title="应用与功能市场（管理内置功能、Chrome 扩展与纯净模式）"
+                onClick={() => openMarketDialog('installed')}
+              >
+                <Store size={13} />
+                <span>市场</span>
               </button>
 
               <span className="wb-statusbar__sep" aria-hidden="true" />
@@ -2738,7 +2921,15 @@ export function App() {
           />
         ) : null}
 
-        {proxyDialogOpen ? (
+        {proxyDialogOpen && proxyModuleEnabled ? (
+          <ModuleErrorBoundary
+            moduleId="proxy-manager"
+            moduleName="全局网络代理"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setProxyDialogOpen(false)}
+          >
           <ProxyManagerDialog
             open={proxyDialogOpen}
             workspace={activeWorkspace}
@@ -2763,15 +2954,22 @@ export function App() {
               await window.browserApi.setProxyBinaryPath(p)
             }}
           />
+          </ModuleErrorBoundary>
         ) : null}
 
-        {extDialogOpen ? (
-          <ExtensionsDialog
-            open={extDialogOpen}
-            workspace={activeWorkspace}
+        {marketDialogOpen ? (
+          <AppMarketDialog
+            open={marketDialogOpen}
+            initialTab={marketInitialTab}
+            modulesState={modulesState}
             extensions={snapshot.extensions}
-            activeTabUrl={activeTab?.url}
-            onClose={() => setExtDialogOpen(false)}
+            activeWorkspace={activeWorkspace}
+            onClose={() => setMarketDialogOpen(false)}
+            onToggleModule={handleToggleFeatureModule}
+            onUpdateModuleConfig={handleUpdateModuleConfig}
+            onTogglePureMode={handleTogglePureMode}
+            onResetModules={handleResetModules}
+            onOpenFeatureModule={handleOpenFeatureModule}
             onOpenChromeWebStore={() =>
               void window.browserApi.createTab(
                 activeWorkspace.id,
@@ -2790,15 +2988,18 @@ export function App() {
               const file = await window.browserApi.pickCrxFile()
               if (file) await window.browserApi.installExtensionFromCrx(file)
             }}
-            onToggleForWorkspace={async (extId, wsId, enabled) => {
-              await window.browserApi.toggleExtensionForWorkspace(extId, wsId, enabled)
+            onToggleForWorkspace={async (extId, enabled) => {
+              await window.browserApi.toggleExtensionForWorkspace(extId, activeWorkspace.id, enabled)
             }}
-            onOpenPopup={async (wsId, extId) => {
-              await window.browserApi.openExtensionPopup(wsId, extId)
+            onOpenPopup={async (extId) => {
+              await window.browserApi.openExtensionPopup(activeWorkspace.id, extId)
             }}
             onRemove={async (extId) => {
               await window.browserApi.removeExtension(extId)
             }}
+            onOpenRolePacks={() => setRolePacksDialogOpen(true)}
+            onOpenWallpapers={() => setWallpaperDialogOpen(true)}
+            onToast={showChromeToast}
           />
         ) : null}
 
@@ -2817,7 +3018,15 @@ export function App() {
           />
         ) : null}
 
-        {aiHubOpen ? (
+        {aiHubOpen && aiModuleEnabled ? (
+          <ModuleErrorBoundary
+            moduleId="ai-assistant"
+            moduleName="AI 能力中心"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setAiHubOpen(false)}
+          >
           <AiHubDialog
             open={aiHubOpen}
             workspaces={snapshot.workspaces}
@@ -2834,6 +3043,7 @@ export function App() {
               setAgentMessages(updated)
             }}
           />
+          </ModuleErrorBoundary>
         ) : null}
 
         {settingsOpen ? (
@@ -2855,7 +3065,7 @@ export function App() {
             }}
             onOpenUpdateCenter={() => setUpdateDialogOpen(true)}
             onOpenWallpaperDialog={() => setWallpaperDialogOpen(true)}
-            onOpenExtensions={() => setExtDialogOpen(true)}
+            onOpenExtensions={() => openMarketDialog('installed')}
             onOpenChromeWebStore={() =>
               void window.browserApi.createTab(
                 activeWorkspace.id,
@@ -2901,7 +3111,15 @@ export function App() {
           />
         ) : null}
 
-        {translateDialogOpen ? (
+        {translateDialogOpen && translateModuleEnabled ? (
+          <ModuleErrorBoundary
+            moduleId="page-translate"
+            moduleName="网页翻译"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setTranslateDialogOpen(false)}
+          >
           <TranslateDialog
             open={translateDialogOpen}
             workspaceId={activeWorkspace.id}
@@ -2920,6 +3138,7 @@ export function App() {
             }}
             onToast={showChromeToast}
           />
+          </ModuleErrorBoundary>
         ) : null}
 
         {multabItemDialogOpen ? (
@@ -3021,7 +3240,15 @@ export function App() {
           />
         ) : null}
 
-        {passwordsOpen ? (
+        {passwordsOpen && passwordModuleEnabled ? (
+          <ModuleErrorBoundary
+            moduleId="password-vault"
+            moduleName="密码保险箱"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setPasswordsOpen(false)}
+          >
           <PasswordsDialog
             open={passwordsOpen}
             workspace={activeWorkspace}
@@ -3051,8 +3278,17 @@ export function App() {
             onChanged={() => setPasswordRefreshSeq((n) => n + 1)}
             onToast={showChromeToast}
           />
+          </ModuleErrorBoundary>
         ) : null}
-        {captureDialogOpen ? (
+        {captureDialogOpen && captureModuleEnabled ? (
+          <ModuleErrorBoundary
+            moduleId="screen-capture"
+            moduleName="截图与录屏"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setCaptureDialogOpen(false)}
+          >
           <CaptureDialog
             open={captureDialogOpen}
             recording={recording}
@@ -3067,6 +3303,7 @@ export function App() {
             onPickSaveDir={handlePickCaptureSaveDir}
             onOpenSaveDir={handleOpenCaptureSaveDir}
           />
+          </ModuleErrorBoundary>
         ) : null}
 
         {cropImageDataUrl ? (

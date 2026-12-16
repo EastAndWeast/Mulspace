@@ -2,10 +2,12 @@ import { isValidSearchEngineId } from '@wb/contracts'
 import type {
   AgentAttachment,
   AppSettings,
+  BuiltinFeatureModuleId,
   CapturePageMode,
   CreateWorkspaceInput,
   ExportCustomPackInput,
   FeedbackCategory,
+  FeatureModuleConfigValue,
   ImportProxySubscriptionInput,
   LLMProviderConfig,
   McpHostConfig,
@@ -941,4 +943,47 @@ export function validateSubmitFeedbackInput(raw: unknown): SubmitFeedbackInput {
     ...(pageUrl ? { pageUrl } : {}),
     ...(includeCrashLog !== undefined ? { includeCrashLog } : {}),
   }
+}
+
+const VALID_BUILTIN_MODULE_IDS = new Set<BuiltinFeatureModuleId>([
+  'ai-assistant',
+  'proxy-manager',
+  'password-vault',
+  'page-translate',
+  'screen-capture',
+  'multab-todo',
+  'chrome-extensions',
+])
+
+export function assertBuiltinModuleId(raw: unknown): BuiltinFeatureModuleId {
+  if (typeof raw !== 'string' || !VALID_BUILTIN_MODULE_IDS.has(raw as BuiltinFeatureModuleId)) {
+    throw new IpcValidationError(`未知功能模块 ID: ${String(raw)}`)
+  }
+  return raw as BuiltinFeatureModuleId
+}
+
+export function validateModuleConfigPatch(
+  raw: unknown,
+): Record<string, FeatureModuleConfigValue> {
+  const obj = assertPlainObject(raw, 'moduleConfigPatch')
+  const out: Record<string, FeatureModuleConfigValue> = {}
+  const entries = Object.entries(obj)
+  if (entries.length > 32) {
+    throw new IpcValidationError('模块配置项数量超出限制')
+  }
+  for (const [k, v] of entries) {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(k)) {
+      throw new IpcValidationError(`模块配置键无效: ${k}`)
+    }
+    if (typeof v === 'boolean') {
+      out[k] = v
+    } else if (typeof v === 'string') {
+      out[k] = assertString(v, `moduleConfig.${k}`, { allowEmpty: true, maxLen: 256 })
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      out[k] = v
+    } else {
+      throw new IpcValidationError(`moduleConfig.${k} 值类型无效`)
+    }
+  }
+  return out
 }

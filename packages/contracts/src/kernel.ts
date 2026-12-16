@@ -1,5 +1,6 @@
 import type { BatchJob } from './ai.js'
 import type { InstalledExtension } from './extension.js'
+import type { FeatureModulesState } from './module.js'
 import type { MultabState } from './multab.js'
 import type { ProxyEngineStatus } from './proxy.js'
 import type { AppSettings } from './storage.js'
@@ -32,6 +33,7 @@ export interface KernelEventMap {
   'themes:updated': { themes: ThemeManifest[] }
   'update:state-changed': { state: UpdateState }
   'multab:updated': { state: MultabState }
+  'modules:updated': { state: FeatureModulesState }
 }
 
 export type Unsubscribe = () => void

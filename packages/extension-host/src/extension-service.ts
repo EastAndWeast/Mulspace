@@ -55,6 +55,7 @@ export class ExtensionService implements IKernelModule {
 
   private ctx!: IKernelContext
   private extensions: InstalledExtension[] = []
+  private suspended = false
   // Map<`${workspaceId}:${installedExtId}`, electronRuntimeExtensionId>
   private readonly loadedRuntimeIds = new Map<string, string>()
 
@@ -204,6 +205,31 @@ export class ExtensionService implements IKernelModule {
     return this.list()
   }
 
+  isSuspended(): boolean {
+    return this.suspended
+  }
+
+  async setSuspended(suspended: boolean): Promise<void> {
+    if (this.suspended === suspended) return
+    this.suspended = suspended
+    if (suspended) {
+      for (const ws of this.options.getWorkspaces()) {
+        for (const ext of this.extensions) {
+          const key = `${ws.id}:${ext.id}`
+          const runtimeId = this.loadedRuntimeIds.get(key)
+          if (runtimeId) {
+            await this.options.adapter.removeFromSession(ws.partition, runtimeId)
+            this.loadedRuntimeIds.delete(key)
+          }
+        }
+      }
+      this.emitUpdated()
+      return
+    }
+    await this.syncAllWorkspaces()
+    this.emitUpdated()
+  }
+
   async syncAllWorkspaces(): Promise<void> {
     if (this.extensions.length === 0) return
     await Promise.all(this.options.getWorkspaces().map((ws) => this.syncWorkspace(ws)))
@@ -212,7 +238,7 @@ export class ExtensionService implements IKernelModule {
   async syncWorkspace(workspace: Workspace): Promise<void> {
     for (const ext of this.extensions) {
       const key = `${workspace.id}:${ext.id}`
-      const shouldEnable = isExtensionEnabledForWorkspace(ext, workspace.id)
+      const shouldEnable = !this.suspended && isExtensionEnabledForWorkspace(ext, workspace.id)
       const existingRuntimeId = this.loadedRuntimeIds.get(key)
 
       if (shouldEnable && !existingRuntimeId) {

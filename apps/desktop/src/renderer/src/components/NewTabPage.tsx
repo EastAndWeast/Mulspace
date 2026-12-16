@@ -442,6 +442,8 @@ interface NewTabPageProps {
   wallpaperGallery: MultabWallpaperGallery
   onOpenWallpaperDialog: () => void
   onShuffleWallpaper: () => void
+  todoModuleEnabled?: boolean
+  showHomeTodoWidget?: boolean
 }
 
 export const NewTabPage = memo(function NewTabPage({
@@ -468,6 +470,8 @@ export const NewTabPage = memo(function NewTabPage({
   wallpaperGallery,
   onOpenWallpaperDialog,
   onShuffleWallpaper,
+  todoModuleEnabled = true,
+  showHomeTodoWidget = true,
 }: NewTabPageProps) {
   const [query, setQuery] = useState('')
   const [searchMode, setSearchMode] = useState<'bookmarks' | 'web'>('web')
@@ -479,6 +483,12 @@ export const NewTabPage = memo(function NewTabPage({
   const [selectedCategoryId, setSelectedCategoryId] = useState<string>(HOME_CATEGORY_ID)
   const [todoBoardOpen, setTodoBoardOpen] = useState(false)
   const [focusMode, setFocusMode] = useState(false)
+
+  useEffect(() => {
+    if (!todoModuleEnabled && todoBoardOpen) {
+      setTodoBoardOpen(false)
+    }
+  }, [todoBoardOpen, todoModuleEnabled])
 
   // Resizable home widgets
   const [resizingWidget, setResizingWidget] = useState<{
@@ -1992,6 +2002,7 @@ export const NewTabPage = memo(function NewTabPage({
                         </section>
 
                         {/* Widget 3: Quick Note + Synced Multi-Column Todo Checklist */}
+                        {todoModuleEnabled && showHomeTodoWidget ? (
                         <section
                           data-multab-widget-id="notes"
                           data-col-span={notesLayout.colSpan}
@@ -2197,6 +2208,7 @@ export const NewTabPage = memo(function NewTabPage({
                             onDoubleClick={() => updateWidgetLayout('notes', null)}
                           />
                         </section>
+                        ) : null}
                       </>
                     )
                   })()}

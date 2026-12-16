@@ -216,7 +216,7 @@ export function SettingsDialog({
       </div>
 
       <div className="wb-setting-row">
-        <span className="wb-setting-row__title">浏览器扩展</span>
+        <span className="wb-setting-row__title">功能与扩展市场</span>
         <div style={{ display: 'flex', gap: 6 }}>
           <Button
             variant="outlined"
@@ -225,7 +225,7 @@ export function SettingsDialog({
               onOpenExtensions()
             }}
           >
-            管理扩展
+            打开市场
           </Button>
           <Button
             variant="tonal"
@@ -234,7 +234,7 @@ export function SettingsDialog({
               onOpenChromeWebStore()
             }}
           >
-            应用商店
+            Chrome 商店
           </Button>
         </div>
       </div>

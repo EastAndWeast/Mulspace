@@ -5,10 +5,12 @@ import {
   type AppSettings,
   type BrowserApi,
   type BrowserWindowSnapshot,
+  type BuiltinFeatureModuleId,
   type CapturePageMode,
   type CreateWorkspaceInput,
   type DownloadRecord,
   type ExportCustomPackInput,
+  type FeatureModuleConfigValue,
   type ImportProxySubscriptionInput,
   type McpHostConfig,
   type McpServerConfig,
@@ -374,6 +376,18 @@ const api: BrowserApi = {
   getFeedbackDiagnostics: () => ipcRenderer.invoke(IPC_CHANNELS.FEEDBACK_GET_DIAGNOSTICS),
   submitFeedback: (input: SubmitFeedbackInput) =>
     ipcRenderer.invoke(IPC_CHANNELS.FEEDBACK_SUBMIT, input),
+  listFeatureModules: () => ipcRenderer.invoke(IPC_CHANNELS.MODULES_LIST),
+  setFeatureModuleEnabled: (moduleId: BuiltinFeatureModuleId, enabled: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MODULES_SET_ENABLED, moduleId, enabled),
+  updateFeatureModuleConfig: (
+    moduleId: BuiltinFeatureModuleId,
+    patch: Record<string, FeatureModuleConfigValue>,
+  ) => ipcRenderer.invoke(IPC_CHANNELS.MODULES_UPDATE_CONFIG, moduleId, patch),
+  setFeatureModulesPureMode: (enabled: boolean) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MODULES_SET_PURE_MODE, enabled),
+  resetFeatureModules: () => ipcRenderer.invoke(IPC_CHANNELS.MODULES_RESET_DEFAULTS),
+  reportFeatureModuleError: (moduleId: BuiltinFeatureModuleId, message: string) =>
+    ipcRenderer.invoke(IPC_CHANNELS.MODULES_REPORT_ERROR, moduleId, message),
 }
 
 contextBridge.exposeInMainWorld('browserApi', api)

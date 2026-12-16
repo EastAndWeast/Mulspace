@@ -4,6 +4,7 @@ import type {
   PasswordEntrySummary,
   PasswordFillResult,
   TabPasswordAutofillList,
+  TabPreloadModuleFlags,
   WebNotificationPermissionState,
 } from '@wb/contracts'
 
@@ -13,12 +14,30 @@ const TAB_PASSWORD_AUTOFILL_LIST_CHANNEL: typeof IPC_CHANNELS.TAB_PASSWORD_AUTOF
   'wb:tab:password-autofill-list'
 const TAB_PASSWORD_AUTOFILL_FILL_CHANNEL: typeof IPC_CHANNELS.TAB_PASSWORD_AUTOFILL_FILL =
   'wb:tab:password-autofill-fill'
+const TAB_GET_ENABLED_MODULES_CHANNEL: typeof IPC_CHANNELS.TAB_GET_ENABLED_MODULES =
+  'wb:tab:get-enabled-modules'
 const TAB_NOTIFICATION_PERMISSION_GET_CHANNEL: typeof IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_GET =
   'wb:tab:notification-permission-get'
 const TAB_NOTIFICATION_PERMISSION_REQUEST_CHANNEL: typeof IPC_CHANNELS.TAB_NOTIFICATION_PERMISSION_REQUEST =
   'wb:tab:notification-permission-request'
 
 if (window === window.top) {
+  let preloadModuleFlags: TabPreloadModuleFlags = {
+    passwordCapture: true,
+    passwordAutofill: true,
+  }
+  try {
+    const raw = ipcRenderer.sendSync(TAB_GET_ENABLED_MODULES_CHANNEL) as Partial<TabPreloadModuleFlags> | undefined
+    if (raw && typeof raw === 'object') {
+      preloadModuleFlags = {
+        passwordCapture: raw.passwordCapture !== false,
+        passwordAutofill: raw.passwordAutofill !== false,
+      }
+    }
+  } catch {
+    // Keep safe defaults if sync channel is unavailable
+  }
+
   let lastKey = ''
   let lastSentAt = 0
 
@@ -106,44 +125,46 @@ if (window === window.top) {
     }
   }
 
-  document.addEventListener(
-    'submit',
-    (event) => {
-      const form = event.target instanceof HTMLFormElement ? event.target : null
-      scanAndSendCandidate(form)
-    },
-    true,
-  )
+  if (preloadModuleFlags.passwordCapture) {
+    document.addEventListener(
+      'submit',
+      (event) => {
+        const form = event.target instanceof HTMLFormElement ? event.target : null
+        scanAndSendCandidate(form)
+      },
+      true,
+    )
 
-  document.addEventListener(
-    'keydown',
-    (event) => {
-      if (event.key !== 'Enter') return
-      const target = event.target
-      if (target instanceof HTMLInputElement && target.type === 'password') {
-        scanAndSendCandidate(target.form ?? target.closest('main, section, [role="dialog"]') ?? document)
-      }
-    },
-    true,
-  )
+    document.addEventListener(
+      'keydown',
+      (event) => {
+        if (event.key !== 'Enter') return
+        const target = event.target
+        if (target instanceof HTMLInputElement && target.type === 'password') {
+          scanAndSendCandidate(target.form ?? target.closest('main, section, [role="dialog"]') ?? document)
+        }
+      },
+      true,
+    )
 
-  document.addEventListener(
-    'click',
-    (event) => {
-      const target = event.target
-      if (!(target instanceof Element)) return
-      const btn = target.closest(
-        'button, input[type="submit"], input[type="button"], [role="button"]',
-      )
-      if (!btn) return
-      const form = (btn as HTMLButtonElement).form ?? btn.closest('form, [role="dialog"], main, section')
-      scanAndSendCandidate(form ?? document)
-    },
-    true,
-  )
+    document.addEventListener(
+      'click',
+      (event) => {
+        const target = event.target
+        if (!(target instanceof Element)) return
+        const btn = target.closest(
+          'button, input[type="submit"], input[type="button"], [role="button"]',
+        )
+        if (!btn) return
+        const form = (btn as HTMLButtonElement).form ?? btn.closest('form, [role="dialog"], main, section')
+        scanAndSendCandidate(form ?? document)
+      },
+      true,
+    )
+  }
 
   const proto = window.location.protocol
-  if (proto === 'http:' || proto === 'https:') {
+  if (preloadModuleFlags.passwordAutofill && (proto === 'http:' || proto === 'https:')) {
     const LOGIN_HINT_RE =
       /user|account|login|email|mail|phone|mobile|uid|uname|账号|账户|用户名|邮箱|手机/i
     const SEARCH_HINT_RE = /search|query|keyword|filter|搜索|查找/i

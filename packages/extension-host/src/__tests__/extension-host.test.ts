@@ -132,6 +132,16 @@ describe('extension-host', () => {
     expect(loadedByPartition.get(ws1.partition)?.size).toBe(0)
     expect(loadedByPartition.get(ws2.partition)?.size ?? 0).toBe(0)
 
+    // Suspend unloads active runtime extensions cleanly and resume restores them
+    await extService.toggleForWorkspace(installed.id, ws1.id, true)
+    expect(loadedByPartition.get(ws1.partition)?.size).toBe(1)
+    await extService.setSuspended(true)
+    expect(extService.isSuspended()).toBe(true)
+    expect(loadedByPartition.get(ws1.partition)?.size).toBe(0)
+    await extService.setSuspended(false)
+    expect(extService.isSuspended()).toBe(false)
+    expect(loadedByPartition.get(ws1.partition)?.size).toBe(1)
+
     await kernel.stop()
   })
 

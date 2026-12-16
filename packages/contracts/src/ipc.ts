@@ -19,6 +19,11 @@ import type {
   SubmitFeedbackResult,
 } from './feedback.js'
 import type {
+  BuiltinFeatureModuleId,
+  FeatureModuleConfigValue,
+  FeatureModulesState,
+} from './module.js'
+import type {
   HistoryEntry,
   OmniboxPopupAction,
   OmniboxPopupState,
@@ -97,6 +102,7 @@ export type WebNotificationPermissionState = 'default' | 'granted' | 'denied'
 export type RailToolsMenuAction =
   | 'security'
   | 'extensions'
+  | 'market'
   | 'ai-hub'
   | 'proxy'
   | 'feedback'
@@ -128,6 +134,7 @@ export interface BrowserWindowSnapshot {
   storageRecoveryNotice?: string
   insecureCertByTab?: Record<TabId, string>
   zoomPercentByTab?: Record<TabId, number>
+  modules?: FeatureModulesState
 }
 
 export const IPC_CHANNELS = {
@@ -305,6 +312,14 @@ export const IPC_CHANNELS = {
   // Seamless Customer Feedback
   FEEDBACK_GET_DIAGNOSTICS: 'wb:feedback:get-diagnostics',
   FEEDBACK_SUBMIT: 'wb:feedback:submit',
+  // Unified Feature & Extension Marketplace
+  MODULES_LIST: 'wb:modules:list',
+  MODULES_SET_ENABLED: 'wb:modules:set-enabled',
+  MODULES_UPDATE_CONFIG: 'wb:modules:update-config',
+  MODULES_SET_PURE_MODE: 'wb:modules:set-pure-mode',
+  MODULES_RESET_DEFAULTS: 'wb:modules:reset-defaults',
+  MODULES_REPORT_ERROR: 'wb:modules:report-error',
+  TAB_GET_ENABLED_MODULES: 'wb:tab:get-enabled-modules',
 } as const
 
 export interface BrowserApi {
@@ -508,4 +523,14 @@ export interface BrowserApi {
   // Seamless Customer Feedback
   getFeedbackDiagnostics(): Promise<FeedbackDiagnosticsInfo>
   submitFeedback(input: SubmitFeedbackInput): Promise<SubmitFeedbackResult>
+  // Unified Feature & Extension Marketplace
+  listFeatureModules(): Promise<FeatureModulesState>
+  setFeatureModuleEnabled(moduleId: BuiltinFeatureModuleId, enabled: boolean): Promise<FeatureModulesState>
+  updateFeatureModuleConfig(
+    moduleId: BuiltinFeatureModuleId,
+    patch: Record<string, FeatureModuleConfigValue>,
+  ): Promise<FeatureModulesState>
+  setFeatureModulesPureMode(enabled: boolean): Promise<FeatureModulesState>
+  resetFeatureModules(): Promise<FeatureModulesState>
+  reportFeatureModuleError(moduleId: BuiltinFeatureModuleId, message: string): Promise<FeatureModulesState>
 }

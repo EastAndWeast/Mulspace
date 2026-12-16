@@ -209,6 +209,21 @@ proxies:
     const p1 = await allocator.allocateForWorkspace('a')
     const p2 = await allocator.allocateForWorkspace('b')
     expect(p1).not.toBe(p2)
+
+    // Suspending ProxyService switches sessions to system without destroying saved workspace proxy binding,
+    // and resuming restores the persisted custom proxy.
+    await proxyService.setSuspended(true)
+    expect(proxyService.isSuspended()).toBe(true)
+    expect(applied.get(ws1.id)).toEqual({ mode: 'system' })
+    expect(wsService.get(ws1.id)?.proxy.mode).toBe('custom')
+
+    await proxyService.setSuspended(false)
+    expect(proxyService.isSuspended()).toBe(false)
+    expect(applied.get(ws1.id)).toMatchObject({
+      mode: 'fixed_servers',
+      proxyRules: 'http://10.0.0.2:8080',
+    })
+
     await kernel.stop()
   })
 

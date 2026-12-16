@@ -70,6 +70,7 @@ export class ProxyService implements IKernelModule {
   readonly id = 'proxy-engine'
 
   private ctx!: IKernelContext
+  private suspended = false
   private subscriptions: ProxySubscription[] = []
   private nodes: ProxyNode[] = []
   private readonly portAllocator = new PortAllocator()
@@ -234,7 +235,36 @@ export class ProxyService implements IKernelModule {
     return this.getStatus()
   }
 
+  isSuspended(): boolean {
+    return this.suspended
+  }
+
+  async setSuspended(suspended: boolean): Promise<void> {
+    if (this.suspended === suspended) return
+    this.suspended = suspended
+    if (suspended) {
+      await this.core.stop()
+      const workspaces = this.options.getWorkspaces()
+      await Promise.all(
+        workspaces.map(async (ws) => {
+          this.portAllocator.releaseWorkspace(ws.id)
+          this.workspaceStatuses.set(ws.id, {
+            workspaceId: ws.id,
+            mode: 'system',
+            localProxyUrl: null,
+            blocked: false,
+          })
+          await this.options.applier.applySessionProxy(ws, { mode: 'system' })
+        }),
+      )
+      this.emitUpdated()
+      return
+    }
+    await this.reconcileAllWorkspaces()
+  }
+
   private async handleCoreStatusChange(ev: MihomoCoreStatusEvent): Promise<void> {
+    if (this.suspended) return
     if (!ev.running) {
       const baseReason = ev.error || 'mihomo 代理内核已停止运行'
       const blockReason = ev.restarting ? `${baseReason}（正在自动重启…）` : baseReason
@@ -268,6 +298,25 @@ export class ProxyService implements IKernelModule {
   }
 
   async reconcileAllWorkspaces(extraWorkspaces: Workspace[] = []): Promise<void> {
+    if (this.suspended) {
+      const byId = new Map<WorkspaceId, Workspace>()
+      for (const ws of this.options.getWorkspaces()) byId.set(ws.id, ws)
+      for (const ws of extraWorkspaces) byId.set(ws.id, ws)
+      await Promise.all(
+        [...byId.values()].map(async (ws) => {
+          this.portAllocator.releaseWorkspace(ws.id)
+          this.workspaceStatuses.set(ws.id, {
+            workspaceId: ws.id,
+            mode: 'system',
+            localProxyUrl: null,
+            blocked: false,
+          })
+          await this.options.applier.applySessionProxy(ws, { mode: 'system' })
+        }),
+      )
+      this.emitUpdated()
+      return
+    }
     const byId = new Map<WorkspaceId, Workspace>()
     for (const ws of this.options.getWorkspaces()) byId.set(ws.id, ws)
     for (const ws of extraWorkspaces) byId.set(ws.id, ws)

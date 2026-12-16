@@ -129,6 +129,7 @@ import {
   isWebAuthnPolicyTarget,
   shouldDisableWebAuthnForPlatform,
 } from './webauthn-policy.js'
+import type { FeatureModuleRegistry } from './module-registry.js'
 
 interface ManagedWindow {
   id: WindowId
@@ -231,6 +232,7 @@ export class BrowserWindowManager
   private extensionService?: ExtensionService
   private agentService?: AgentService
   private updateService?: UpdateService
+  private moduleRegistry?: FeatureModuleRegistry
   private readonly downloadManager: DownloadManager
 
   constructor(
@@ -475,12 +477,14 @@ export class BrowserWindowManager
     extensionService: ExtensionService
     agentService: AgentService
     updateService: UpdateService
+    moduleRegistry?: FeatureModuleRegistry
   }): void {
     this.tabLifecycle = deps.tabLifecycle
     this.proxyService = deps.proxyService
     this.extensionService = deps.extensionService
     this.agentService = deps.agentService
     this.updateService = deps.updateService
+    this.moduleRegistry = deps.moduleRegistry
 
     const broadcastAll = (immediate = true): void => {
       for (const winId of this.windows.keys()) {
@@ -626,6 +630,9 @@ export class BrowserWindowManager
     })
     this.kernel.events.on('themes:updated', () => {
       this.cachedThemes = null
+      broadcastAll(true)
+    })
+    this.kernel.events.on('modules:updated', () => {
       broadcastAll(true)
     })
     this.kernel.events.on('update:state-changed', () => {
@@ -1469,6 +1476,7 @@ export class BrowserWindowManager
       mcpHostStatus: redactedMcpStatus,
       updateState: this.cachedUpdateState,
       aiMessageSeq: this.aiMessageSeq,
+      ...(this.moduleRegistry ? { modules: this.moduleRegistry.getState() } : {}),
       ...(Object.keys(insecureCertByTab).length > 0 ? { insecureCertByTab } : {}),
       ...(Object.keys(zoomPercentByTab).length > 0 ? { zoomPercentByTab } : {}),
     }
@@ -2577,23 +2585,29 @@ export class BrowserWindowManager
         settled = true
         resolve(action)
       }
-      const menu = Menu.buildFromTemplate([
+      const template: Electron.MenuItemConstructorOptions[] = [
         {
           label: '安全防控中心（指纹与隐私隔离）',
           click: () => finish('security'),
         },
         {
-          label: '扩展程序管理',
-          click: () => finish('extensions'),
+          label: '应用与功能市场',
+          click: () => finish('market'),
         },
-        {
+      ]
+      if (this.moduleRegistry?.isEnabled('ai-assistant') ?? true) {
+        template.push({
           label: 'AI 与 MCP 中心',
           click: () => finish('ai-hub'),
-        },
-        {
+        })
+      }
+      if (this.moduleRegistry?.isEnabled('proxy-manager') ?? true) {
+        template.push({
           label: '网络代理配置',
           click: () => finish('proxy'),
-        },
+        })
+      }
+      template.push(
         {
           label: '意见反馈 / 问题上报',
           click: () => finish('feedback'),
@@ -2611,7 +2625,8 @@ export class BrowserWindowManager
           label: '回收后台标签内存',
           click: () => finish('sweep-memory'),
         },
-      ])
+      )
+      const menu = Menu.buildFromTemplate(template)
       menu.popup({
         window: win.baseWindow,
         ...(anchor ? { x: Math.round(anchor.x), y: Math.round(anchor.y) } : {}),
@@ -3118,6 +3133,7 @@ export class BrowserWindowManager
     if (sender.isDestroyed()) return
     if (!senderFrame || senderFrame !== sender.mainFrame) return
     if (!this.passwordVault.isAvailable()) return
+    if (this.moduleRegistry && !this.moduleRegistry.getTabPreloadFlags().passwordCapture) return
 
     const matchedTabId = this.webContentsIdToTabId.get(sender.id)
     if (!matchedTabId) return
@@ -3234,6 +3250,9 @@ export class BrowserWindowManager
     sender: WebContents,
     senderFrame: WebFrameMain | null,
   ): Promise<TabPasswordAutofillList> {
+    if (this.moduleRegistry && !this.moduleRegistry.getTabPreloadFlags().passwordAutofill) {
+      return { workspaceName: '', entries: [] }
+    }
     const ctx = this.resolveTrustedTabOrigin(sender, senderFrame)
     if (!ctx) {
       return { workspaceName: '', entries: [] }
