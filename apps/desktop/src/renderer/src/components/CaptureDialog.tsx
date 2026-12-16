@@ -4,12 +4,12 @@ import { Button, Dialog, IconButton } from '@wb/ui-kit'
 import {
   ArrowLeft,
   Camera,
-  Check,
   Copy,
   Crop,
   Download,
   FolderOpen,
   Mic,
+  Pencil,
   RefreshCw,
   ScrollText,
   Video,
@@ -302,23 +302,30 @@ interface CropRect {
 export interface CaptureCropOverlayProps {
   imageDataUrl: string | null
   onClose: () => void
-  onSaveAndCopyDataUrl: (dataUrl: string) => Promise<void>
-  onCopyDataUrl: (dataUrl: string) => Promise<void>
-  onSaveDataUrl?: (dataUrl: string) => Promise<void>
+  onCopyDataUrl: (dataUrl: string, dims: { width: number; height: number }) => Promise<void>
+  onDownloadDataUrl: (dataUrl: string, dims: { width: number; height: number }) => Promise<void>
+  onEditDataUrl: (dataUrl: string, dims: { width: number; height: number }) => void
+  onPreviewDataUrl?: (dataUrl: string, dims: { width: number; height: number }) => void
 }
 
 export function CaptureCropOverlay({
   imageDataUrl,
   onClose,
-  onSaveAndCopyDataUrl,
   onCopyDataUrl,
+  onDownloadDataUrl,
+  onEditDataUrl,
+  onPreviewDataUrl,
 }: CaptureCropOverlayProps) {
   const imgRef = useRef<HTMLImageElement | null>(null)
   const [selection, setSelection] = useState<CropRect | null>(null)
   const [dragging, setDragging] = useState(false)
   const startPointRef = useRef<{ x: number; y: number } | null>(null)
 
-  const exportCroppedDataUrl = useCallback((): string | null => {
+  const exportCroppedResult = useCallback((): {
+    dataUrl: string
+    width: number
+    height: number
+  } | null => {
     const img = imgRef.current
     if (!img || !selection || selection.w < 4 || selection.h < 4) return null
     const rect = img.getBoundingClientRect()
@@ -335,8 +342,16 @@ export function CaptureCropOverlay({
     const ctx = canvas.getContext('2d')
     if (!ctx) return null
     ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh)
-    return canvas.toDataURL('image/png')
+    return { dataUrl: canvas.toDataURL('image/png'), width: sw, height: sh }
   }, [selection])
+
+  const getFullImageDims = useCallback((): { width: number; height: number } => {
+    const img = imgRef.current
+    return {
+      width: img?.naturalWidth || 1280,
+      height: img?.naturalHeight || 720,
+    }
+  }, [])
 
   useEffect(() => {
     if (!imageDataUrl) return
@@ -352,15 +367,17 @@ export function CaptureCropOverlay({
       }
       if (e.key === 'Enter' && selection && selection.w > 8 && selection.h > 8) {
         e.preventDefault()
-        const cropped = exportCroppedDataUrl()
+        const cropped = exportCroppedResult()
         if (cropped) {
-          void onSaveAndCopyDataUrl(cropped).then(onClose)
+          onClose()
+          const openFn = onPreviewDataUrl ?? onEditDataUrl
+          openFn(cropped.dataUrl, { width: cropped.width, height: cropped.height })
         }
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [imageDataUrl, selection, exportCroppedDataUrl, onSaveAndCopyDataUrl, onClose])
+  }, [imageDataUrl, selection, exportCroppedResult, onEditDataUrl, onPreviewDataUrl, onClose])
 
   if (!imageDataUrl) return null
 
@@ -385,12 +402,16 @@ export function CaptureCropOverlay({
       onPointerUp={() => setDragging(false)}
       onDoubleClick={() => {
         if (!selection || selection.w <= 8 || selection.h <= 8) return
-        const cropped = exportCroppedDataUrl()
-        if (cropped) void onSaveAndCopyDataUrl(cropped).then(onClose)
+        const cropped = exportCroppedResult()
+        if (cropped) {
+          onClose()
+          const openFn = onPreviewDataUrl ?? onEditDataUrl
+          openFn(cropped.dataUrl, { width: cropped.width, height: cropped.height })
+        }
       }}
     >
       <img ref={imgRef} src={imageDataUrl} alt="" className="wb-crop-image" draggable={false} />
-      <div className="wb-crop-hint">拖动框选区域 · 双击或 Enter 保存并复制 · Esc 取消</div>
+      <div className="wb-crop-hint">拖动框选区域 · 选择复制到剪贴板、下载或编辑 · 双击 / Enter 预览 · Esc 取消</div>
 
       {selection && selection.w > 2 && selection.h > 2 ? (
         <div
@@ -410,34 +431,87 @@ export function CaptureCropOverlay({
               type="button"
               className="wb-crop-btn wb-crop-btn--primary"
               onClick={() => {
-                const cropped = exportCroppedDataUrl()
-                if (cropped) void onSaveAndCopyDataUrl(cropped).then(onClose)
+                const cropped = exportCroppedResult()
+                if (cropped) {
+                  void onCopyDataUrl(cropped.dataUrl, {
+                    width: cropped.width,
+                    height: cropped.height,
+                  }).then(onClose)
+                }
               }}
             >
-              <Check size={14} />
-              保存并复制
+              <Copy size={14} />
+              复制到剪贴板
             </button>
             <button
               type="button"
               className="wb-crop-btn"
               onClick={() => {
-                const cropped = exportCroppedDataUrl()
-                if (cropped) void onCopyDataUrl(cropped).then(onClose)
+                const cropped = exportCroppedResult()
+                if (cropped) {
+                  void onDownloadDataUrl(cropped.dataUrl, {
+                    width: cropped.width,
+                    height: cropped.height,
+                  }).then(onClose)
+                }
               }}
             >
-              <Copy size={14} />
-              仅复制
+              <Download size={14} />
+              下载
+            </button>
+            <button
+              type="button"
+              className="wb-crop-btn"
+              onClick={() => {
+                const cropped = exportCroppedResult()
+                if (cropped) {
+                  onClose()
+                  onEditDataUrl(cropped.dataUrl, {
+                    width: cropped.width,
+                    height: cropped.height,
+                  })
+                }
+              }}
+            >
+              <Pencil size={14} />
+              编辑
             </button>
           </>
         ) : (
-          <button
-            type="button"
-            className="wb-crop-btn wb-crop-btn--primary"
-            onClick={() => void onSaveAndCopyDataUrl(imageDataUrl).then(onClose)}
-          >
-            <Download size={14} />
-            保存当前屏
-          </button>
+          <>
+            <button
+              type="button"
+              className="wb-crop-btn wb-crop-btn--primary"
+              onClick={() =>
+                void onCopyDataUrl(imageDataUrl, getFullImageDims()).then(onClose)
+              }
+            >
+              <Copy size={14} />
+              复制当前屏
+            </button>
+            <button
+              type="button"
+              className="wb-crop-btn"
+              onClick={() =>
+                void onDownloadDataUrl(imageDataUrl, getFullImageDims()).then(onClose)
+              }
+            >
+              <Download size={14} />
+              下载当前屏
+            </button>
+            <button
+              type="button"
+              className="wb-crop-btn"
+              onClick={() => {
+                const dims = getFullImageDims()
+                onClose()
+                onEditDataUrl(imageDataUrl, dims)
+              }}
+            >
+              <Pencil size={14} />
+              编辑
+            </button>
+          </>
         )}
         <button type="button" className="wb-crop-btn" onClick={onClose}>
           <X size={14} />

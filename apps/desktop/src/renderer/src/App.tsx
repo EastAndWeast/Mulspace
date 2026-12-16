@@ -81,6 +81,7 @@ import {
 } from 'lucide-react'
 import { AddressBar } from './components/AddressBar.js'
 import type { AppMarketTab } from './components/AppMarketDialog.js'
+import type { CapturedPreviewItem } from './components/CaptureEditorModal.js'
 import { ConfirmDialog } from './components/ConfirmDialog.js'
 import { ModuleErrorBoundary } from './components/ModuleErrorBoundary.js'
 import type { MultabItemDraft } from './components/MultabItemDialog.js'
@@ -109,6 +110,9 @@ const CaptureCropOverlay = lazy(() =>
 )
 const CaptureDialog = lazy(() =>
   import('./components/CaptureDialog.js').then((m) => ({ default: m.CaptureDialog })),
+)
+const CaptureEditorModal = lazy(() =>
+  import('./components/CaptureEditorModal.js').then((m) => ({ default: m.CaptureEditorModal })),
 )
 const DownloadsDialog = lazy(() =>
   import('./components/DownloadsDialog.js').then((m) => ({ default: m.DownloadsDialog })),
@@ -356,6 +360,7 @@ export function App() {
   const [captureDialogOpen, setCaptureDialogOpen] = useState(false)
   const [captureSaveDir, setCaptureSaveDir] = useState('')
   const [cropImageDataUrl, setCropImageDataUrl] = useState<string | null>(null)
+  const [capturedPreview, setCapturedPreview] = useState<CapturedPreviewItem | null>(null)
   const [translateDialogOpen, setTranslateDialogOpen] = useState(false)
   const [translatedTabIds, setTranslatedTabIds] = useState<Record<string, boolean>>({})
   const [downloads, setDownloads] = useState<DownloadRecord[]>([])
@@ -552,7 +557,11 @@ export function App() {
     if (!proxyModuleEnabled) setProxyDialogOpen(false)
     if (!passwordModuleEnabled) setPasswordsOpen(false)
     if (!translateModuleEnabled) setTranslateDialogOpen(false)
-    if (!captureModuleEnabled) setCaptureDialogOpen(false)
+    if (!captureModuleEnabled) {
+      setCaptureDialogOpen(false)
+      setCropImageDataUrl(null)
+      setCapturedPreview(null)
+    }
   }, [
     aiModuleEnabled,
     proxyModuleEnabled,
@@ -1445,6 +1454,7 @@ export function App() {
     aiHubOpen ||
     captureDialogOpen ||
     Boolean(cropImageDataUrl) ||
+    Boolean(capturedPreview) ||
     Boolean(previewImageAttachment) ||
     translateDialogOpen ||
     downloadsOpen ||
@@ -1508,31 +1518,41 @@ export function App() {
     return parts[parts.length - 1] || filePath
   }
 
-  const saveAndCopyScreenshot = async (
+  const copyCapturedScreenshot = async (
+    dataUrl: string,
+    label: string,
+    dims?: { width: number; height: number },
+  ): Promise<void> => {
+    await window.browserApi.copyCapturedImage(dataUrl)
+    showChromeToast(`${label}已复制到剪贴板${dims ? `（${dims.width}×${dims.height}）` : ''}`)
+  }
+
+  const downloadCapturedScreenshot = async (
     dataUrl: string,
     prefix: 'long' | 'shot' | 'crop',
     label: string,
     dims?: { width: number; height: number },
   ): Promise<void> => {
     const suggested = `mulspace-${prefix}-${formatCaptureStamp()}.png`
-    const [savedPath] = await Promise.all([
-      window.browserApi.saveCapturedImage(dataUrl, suggested),
-      window.browserApi.copyCapturedImage(dataUrl),
-    ])
+    const savedPath = await window.browserApi.saveCapturedImage(dataUrl, suggested)
     const sizeText = dims ? ` · ${dims.width}×${dims.height}` : ''
     if (savedPath) {
-      showChromeToast(`${label}已保存并复制（${getPathBasename(savedPath)}${sizeText}）`)
+      showChromeToast(`${label}已下载（${getPathBasename(savedPath)}${sizeText}）`)
     } else {
-      showChromeToast(`${label}已复制到剪贴板${dims ? `（${dims.width}×${dims.height}）` : ''}`)
+      showChromeToast(`${label}已保存到本地`)
     }
   }
 
   const handleCaptureLongPage = async (): Promise<void> => {
     try {
       const captured = await captureCurrentPage('full-page')
-      await saveAndCopyScreenshot(captured.dataUrl, 'long', '长截图', {
+      setCapturedPreview({
+        dataUrl: captured.dataUrl,
+        prefix: 'long',
+        label: '长截图',
         width: captured.width,
         height: captured.height,
+        startInEditMode: false,
       })
     } catch (err) {
       showChromeToast(formatIpcError(err))
@@ -1542,9 +1562,13 @@ export function App() {
   const handleCaptureViewport = async (): Promise<void> => {
     try {
       const captured = await captureCurrentPage('viewport')
-      await saveAndCopyScreenshot(captured.dataUrl, 'shot', '截屏', {
+      setCapturedPreview({
+        dataUrl: captured.dataUrl,
+        prefix: 'shot',
+        label: '截屏',
         width: captured.width,
         height: captured.height,
+        startInEditMode: false,
       })
     } catch (err) {
       showChromeToast(formatIpcError(err))
@@ -3310,17 +3334,56 @@ export function App() {
           <CaptureCropOverlay
             imageDataUrl={cropImageDataUrl}
             onClose={() => setCropImageDataUrl(null)}
-            onSaveAndCopyDataUrl={async (dataUrl) => {
-              await saveAndCopyScreenshot(dataUrl, 'crop', '选区截图')
+            onCopyDataUrl={async (dataUrl, dims) => {
+              await copyCapturedScreenshot(dataUrl, '选区截图', dims)
             }}
-            onCopyDataUrl={async (dataUrl) => {
-              await window.browserApi.copyCapturedImage(dataUrl)
-              showChromeToast('已复制选区截图到剪贴板')
+            onDownloadDataUrl={async (dataUrl, dims) => {
+              await downloadCapturedScreenshot(dataUrl, 'crop', '选区截图', dims)
             }}
-            onSaveDataUrl={async (dataUrl) => {
-              await saveAndCopyScreenshot(dataUrl, 'crop', '选区截图')
+            onEditDataUrl={(dataUrl, dims) => {
+              setCapturedPreview({
+                dataUrl,
+                prefix: 'crop',
+                label: '选区截图',
+                width: dims.width,
+                height: dims.height,
+                startInEditMode: true,
+              })
+            }}
+            onPreviewDataUrl={(dataUrl, dims) => {
+              setCapturedPreview({
+                dataUrl,
+                prefix: 'crop',
+                label: '选区截图',
+                width: dims.width,
+                height: dims.height,
+                startInEditMode: false,
+              })
             }}
           />
+        ) : null}
+
+        {capturedPreview && captureModuleEnabled ? (
+          <ModuleErrorBoundary
+            moduleId="screen-capture"
+            moduleName="截图预览与编辑"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setCapturedPreview(null)}
+          >
+            <CaptureEditorModal
+              item={capturedPreview}
+              saveDir={captureSaveDir}
+              onClose={() => setCapturedPreview(null)}
+              onCopyDataUrl={async (dataUrl, item, dims) => {
+                await copyCapturedScreenshot(dataUrl, item.label, dims)
+              }}
+              onDownloadDataUrl={async (dataUrl, item, dims) => {
+                await downloadCapturedScreenshot(dataUrl, item.prefix, item.label, dims)
+              }}
+            />
+          </ModuleErrorBoundary>
         ) : null}
 
         <ConfirmDialog
