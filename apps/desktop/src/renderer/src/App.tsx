@@ -2407,31 +2407,6 @@ export function App() {
             </div>
           ) : null}
 
-          {!snapshot.updateState.managedByStore &&
-          snapshot.updateState.remindMode === 'force' &&
-          (snapshot.updateState.status === 'available' ||
-            snapshot.updateState.status === 'downloaded') &&
-          !updateDialogOpen ? (
-            <div className="wb-update-force-banner" role="region" aria-label="重要版本更新提醒">
-              <div className="wb-update-force-banner__lead">
-                <ArrowUpCircle size={15} />
-                <strong>
-                  {snapshot.updateState.remindTitle ||
-                    `发现重要更新 v${snapshot.updateState.latestVersion}`}
-                </strong>
-                <span>
-                  {snapshot.updateState.remindMessage ||
-                    `当前版本 v${snapshot.updateState.currentVersion}，推荐升级到 v${snapshot.updateState.latestVersion}`}
-                </span>
-              </div>
-              <div className="wb-update-force-banner__actions">
-                <Button variant="filled" onClick={() => setUpdateDialogOpen(true)}>
-                  {snapshot.updateState.status === 'downloaded' ? '立即重启安装' : '查看并升级'}
-                </Button>
-              </div>
-            </div>
-          ) : null}
-
           <div className="wb-content-row">
             <div
               ref={viewportRef}

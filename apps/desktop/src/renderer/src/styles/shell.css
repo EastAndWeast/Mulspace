@@ -4657,36 +4657,6 @@ html.wb-meeting-overlay-surface #root {
   color: var(--wb-sys-color-on-surface-variant);
 }
 
-.wb-update-force-banner {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 7px 14px;
-  border-bottom: 1px solid color-mix(in srgb, #f59e0b 45%, var(--wb-sys-color-outline-variant));
-  background: color-mix(in srgb, #f59e0b 14%, var(--wb-sys-color-surface));
-  color: var(--wb-sys-color-on-surface);
-  font-size: 12px;
-}
-
-.wb-update-force-banner__lead {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.wb-update-force-banner__actions {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex: none;
-}
-
-
 /* Meeting Copilot 3-step flow & overlay mode pills */
 .wb-meeting-dialog .wb-segmented__item {
   white-space: nowrap;
