@@ -43,6 +43,10 @@ describe('im-translator preload helpers', () => {
     expect(shouldTranslateIncomingText('https://example.com/path')).toBe(false)
     expect(shouldTranslateIncomingText('12:30 PM')).toBe(false)
     expect(shouldTranslateIncomingText('@Bruce')).toBe(false)
+    expect(shouldTranslateIncomingText('👍👍🎉')).toBe(false)
+    expect(shouldTranslateIncomingText('明天用 Telegram 沟通')).toBe(false)
+    expect(shouldTranslateIncomingText('明日の会議時間を確認してください')).toBe(true)
+    expect(shouldTranslateIncomingText('了解しました')).toBe(true)
   })
 
   it('triggers on 3 rapid spaces only outside IME composition and strips trailing spaces', () => {

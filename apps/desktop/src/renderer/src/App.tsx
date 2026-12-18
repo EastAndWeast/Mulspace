@@ -586,6 +586,24 @@ export function App() {
       setCaptureDialogOpen(false)
       setCropImageDataUrl(null)
       setCapturedPreview(null)
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        try {
+          recorderRef.current.stop()
+        } catch {
+          // ignore
+        }
+      }
+      if (recordTimerRef.current) {
+        window.clearInterval(recordTimerRef.current)
+        recordTimerRef.current = null
+      }
+      recordStreamRef.current?.getTracks().forEach((t) => t.stop())
+      micStreamRef.current?.getTracks().forEach((t) => t.stop())
+      recordStreamRef.current = null
+      micStreamRef.current = null
+      recorderRef.current = null
+      setRecording(false)
+      setRecordingSeconds(0)
     }
     if (!meetingModuleEnabled) {
       setMeetingDialogOpen(false)
@@ -1591,7 +1609,11 @@ export function App() {
     label: string,
     dims?: { width: number; height: number },
   ): Promise<void> => {
-    await window.browserApi.copyCapturedImage(dataUrl)
+    const ok = await window.browserApi.copyCapturedImage(dataUrl)
+    if (!ok) {
+      showChromeToast('写入剪贴板失败，请重试')
+      throw new Error('写入剪贴板失败')
+    }
     showChromeToast(`${label}已复制到剪贴板${dims ? `（${dims.width}×${dims.height}）` : ''}`)
   }
 
@@ -3160,6 +3182,7 @@ export function App() {
             themes={snapshot.themes}
             memorySummary={snapshot.memorySummary}
             updateState={snapshot.updateState}
+            extensionsEnabled={extModuleEnabled}
             onClose={() => setSettingsOpen(false)}
             onUpdateSettings={async (patch) => {
               await window.browserApi.updateSettings(patch)

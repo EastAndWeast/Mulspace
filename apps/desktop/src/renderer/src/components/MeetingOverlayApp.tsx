@@ -210,6 +210,20 @@ export function MeetingOverlayApp() {
       if ((next.config.incomingAudioMode ?? 'original') === 'original') {
         stopIncomingQueue()
       }
+      if (!next.active || !next.overlayVisible) {
+        stopIncomingQueue()
+        stopVad()
+        pttHoldingRef.current = false
+        const pttRec = mediaRecorderRef.current
+        if (pttRec && pttRec.state !== 'inactive') {
+          try {
+            pttRec.stop()
+          } catch {
+            // ignore
+          }
+        }
+        return
+      }
       if (next.config.interactionMode === 'listen' && vadActiveRef.current) {
         stopVad()
       }
@@ -268,7 +282,7 @@ export function MeetingOverlayApp() {
   }
 
   const startPttRecording = async (): Promise<void> => {
-    if (recordingPtt || busyText) return
+    if (recordingPtt || busyText || pttHoldingRef.current) return
     pttHoldingRef.current = true
     setErrorMsg(null)
     try {
@@ -308,10 +322,11 @@ export function MeetingOverlayApp() {
         try {
           const buf = await blob.arrayBuffer()
           const b64 = arrayBufferToBase64(buf)
+          const latest = latestStateRef.current
           const modeNow =
-            state?.config.interactionMode ??
-            (state?.config.autoSpeakAfterTranslate ? 'ai-speak' : 'prompt')
-          const autoSpeak = modeNow === 'ai-speak' && Boolean(state?.meetStatus.isMeetPage)
+            latest?.config.interactionMode ??
+            (latest?.config.autoSpeakAfterTranslate ? 'ai-speak' : 'prompt')
+          const autoSpeak = modeNow === 'ai-speak' && Boolean(latest?.meetStatus.isMeetPage)
           const res = await window.browserApi.transcribeAndTranslateMeetingAudio(b64, mimeType, {
             speakToMeet: autoSpeak,
           })
@@ -325,7 +340,7 @@ export function MeetingOverlayApp() {
           setErrorMsg(err instanceof Error ? err.message : String(err))
         } finally {
           setBusyText(null)
-          if (!state?.meetStatus.aiSpeaking) {
+          if (!latestStateRef.current?.meetStatus.aiSpeaking) {
             void window.browserApi.setMeetingRealMicMuted(false)
           }
         }
@@ -370,10 +385,19 @@ export function MeetingOverlayApp() {
             onStateChange: (phase) => {
               setRealtimePhase(phase)
               setVadSpeaking(phase === 'speaking')
+              const curMix = latestStateRef.current?.config.outgoingMicMode ?? 'ai-only'
+              if (curMix === 'ptt-mute') {
+                if (phase === 'speaking') {
+                  void window.browserApi.setMeetingRealMicMuted(true)
+                } else if (phase === 'connected' && !latestStateRef.current?.meetStatus.aiSpeaking) {
+                  void window.browserApi.setMeetingRealMicMuted(false)
+                }
+              }
               if (phase === 'closed' || phase === 'error') {
                 vadActiveRef.current = false
                 setVadActive(false)
                 setVadSpeaking(false)
+                void window.browserApi.setMeetingRealMicMuted(false)
                 if (realtimeSessionRef.current === session) {
                   realtimeSessionRef.current = null
                 }
@@ -500,6 +524,9 @@ export function MeetingOverlayApp() {
                 setErrorMsg(err instanceof Error ? err.message : String(err))
               } finally {
                 setBusyText(null)
+                if (!latestStateRef.current?.meetStatus.aiSpeaking) {
+                  void window.browserApi.setMeetingRealMicMuted(false)
+                }
               }
             })
         }
@@ -781,7 +808,9 @@ export function MeetingOverlayApp() {
         )}
       </section>
 
-      {errorMsg ? <div className="wb-meeting-overlay__alert is-error">{errorMsg}</div> : null}
+      {errorMsg || state?.lastError ? (
+        <div className="wb-meeting-overlay__alert is-error">{errorMsg || state?.lastError}</div>
+      ) : null}
       {noticeMsg ? <div className="wb-meeting-overlay__alert is-ok">{noticeMsg}</div> : null}
       {busyText ? <div className="wb-meeting-overlay__alert">{busyText}</div> : null}
 

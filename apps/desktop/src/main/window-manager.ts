@@ -975,8 +975,8 @@ export class BrowserWindowManager
     }
 
     const cspValue = devOrigin
-      ? `default-src 'self' ${devOrigin}; script-src 'self' 'unsafe-inline' ${devOrigin}; style-src 'self' 'unsafe-inline' ${devOrigin}; img-src 'self' ${devOrigin} data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ${devOrigin} ws:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
-      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+      ? `default-src 'self' ${devOrigin}; script-src 'self' 'unsafe-inline' ${devOrigin}; style-src 'self' 'unsafe-inline' ${devOrigin}; img-src 'self' ${devOrigin} data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' ${devOrigin} ws: wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`
+      : "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob:; connect-src 'self' wss:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
 
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
       const headers = { ...(details.responseHeaders ?? {}) }
@@ -4268,7 +4268,8 @@ export class BrowserWindowManager
           )
         }
       })
-      childWc.on('will-redirect', (event, navUrl) => {
+      childWc.on('will-redirect', (event, navUrl, _isInPlace, isMainFrame) => {
+        if (!isMainFrame) return
         if (isAllowedExternalProtocolUrl(navUrl)) {
           event.preventDefault()
           void this.handleExternalProtocolRequest(
@@ -4561,7 +4562,8 @@ export class BrowserWindowManager
       }
     })
 
-    wc.on('will-redirect', (event, navUrl) => {
+    wc.on('will-redirect', (event, navUrl, _isInPlace, isMainFrame) => {
+      if (!isMainFrame) return
       if (isAllowedExternalProtocolUrl(navUrl)) {
         event.preventDefault()
         if (!this.isTabAiGuarded(tabId)) {
@@ -4861,6 +4863,16 @@ export class BrowserWindowManager
     if (!view || view.webContents.isDestroyed()) return false
     view.webContents.send(IPC_CHANNELS.TAB_MEETING_COMMAND, command)
     return true
+  }
+
+  broadcastImStateSync(payload: { enabled: boolean; config: Record<string, unknown> }): void {
+    for (const view of this.tabViews.values()) {
+      if (view.webContents.isDestroyed()) continue
+      const url = view.webContents.getURL()
+      if (/^https:\/\/(?:app\.slack\.com|web\.telegram\.org|web\.whatsapp\.com)(?:\/|$)/i.test(url)) {
+        view.webContents.send(IPC_CHANNELS.TAB_IM_STATE_SYNC, payload)
+      }
+    }
   }
 
   getTabInfo(tabId: TabId): { workspaceId: WorkspaceId; url: string } | null {

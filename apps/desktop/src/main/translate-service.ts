@@ -44,18 +44,30 @@ export async function translateSingleText(
   }
 
   try {
+    const hasCjk = /[\u4e00-\u9fff]/.test(text)
+    const hasKana = /[\u3040-\u30ff]/.test(text)
+    const srcLang = hasKana ? 'ja' : hasCjk && !/^zh/i.test(targetLang) ? 'zh-CN' : 'en'
     const myMemoryUrl =
-      `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 500))}&langpair=${encodeURIComponent(`autodetect|${targetLang}`)}`
+      `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`
     const res = await fetchFn(myMemoryUrl, {
       headers: { Accept: 'application/json' },
       signal: createSignal(),
     })
     if (res.ok) {
       const data = (await res.json()) as {
+        responseStatus?: number | string
+        responseDetails?: string
         responseData?: { translatedText?: string }
       }
+      const statusNum = Number(data?.responseStatus ?? 200)
       const translated = data?.responseData?.translatedText?.trim()
-      if (translated) return translated
+      if (
+        statusNum === 200 &&
+        translated &&
+        !/MYMEMORY WARNING|INVALID SOURCE LANGUAGE|PLEASE SELECT TWO DISTINCT/i.test(translated)
+      ) {
+        return translated
+      }
     }
   } catch {
     // Throw unified Chinese error below
@@ -120,7 +132,7 @@ export async function translateTexts(
 
     const joined = chunk.map((idx) => uniqueTexts[idx]!).join(SEGMENT_SEP)
     const batchOut = await translateSingleText(joined, targetLang, fetchFn)
-    const parts = batchOut.split(/\n?\[\[WB_SEG_9482\]\]\n?/g)
+    const parts = batchOut.split(/\s*[\[【]{2}\s*WB_SEG_9482\s*[\]】]{2}\s*/g)
     if (parts.length === chunk.length) {
       chunk.forEach((idx, pos) => {
         translatedUnique[idx] = parts[pos]!.trim() || uniqueTexts[idx]!

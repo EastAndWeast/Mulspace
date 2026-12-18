@@ -149,4 +149,22 @@ describe('FeatureModuleRegistry', () => {
     const diskRaw = JSON.parse(await readFile(filePath, 'utf8')) as { futureCatalogCursor?: string }
     expect(diskRaw.futureCatalogCursor).toBe('cursor_123')
   })
+
+  it('preserves 0 enabled modules across Pure Mode toggle when entered with all modules off', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'wb-mod-zero-'))
+    tempDirs.push(dir)
+    const filePath = join(dir, 'modules-state.json')
+    const registry = new FeatureModuleRegistry(filePath)
+    await registry.init()
+
+    for (const mod of registry.getState().modules) {
+      await registry.setEnabled(mod.manifest.id, false)
+    }
+    expect(registry.getState().modules.every((m) => !m.enabled)).toBe(true)
+
+    await registry.setPureMode(true)
+    const restored = await registry.setPureMode(false)
+    expect(restored.pureMode).toBe(false)
+    expect(restored.modules.every((m) => !m.enabled)).toBe(true)
+  })
 })

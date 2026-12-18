@@ -194,10 +194,15 @@ export function CaptureEditorModal({
     ctx.clearRect(0, 0, canvas.width, canvas.height)
     ctx.drawImage(img, 0, 0, present.width, present.height)
     for (const ann of present.annotations) {
-      drawAnnotationOnContext(ctx, img, ann, scaleFactor)
+      drawAnnotationOnContext(ctx, ann.tool === 'mosaic' ? canvas : img, ann, scaleFactor)
     }
     if (draftAnnotation) {
-      drawAnnotationOnContext(ctx, img, draftAnnotation, scaleFactor)
+      drawAnnotationOnContext(
+        ctx,
+        draftAnnotation.tool === 'mosaic' ? canvas : img,
+        draftAnnotation,
+        scaleFactor,
+      )
     }
   }, [draftAnnotation, present, scaleFactor])
 
@@ -343,6 +348,8 @@ export function CaptureEditorModal({
         height: exported.height,
       })
       onClose()
+    } catch {
+      // Keep editor open if copy fails so annotations are not lost
     } finally {
       setBusyAction(null)
     }
@@ -360,6 +367,8 @@ export function CaptureEditorModal({
         height: exported.height,
       })
       onClose()
+    } catch {
+      // Keep editor open if download fails so annotations are not lost
     } finally {
       setBusyAction(null)
     }
@@ -622,6 +631,7 @@ export function CaptureEditorModal({
                   style={{ backgroundColor: swatch.color }}
                   title={swatch.label}
                   aria-label={swatch.label}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setActiveColor(swatch.color)}
                 />
               ))}
@@ -633,6 +643,7 @@ export function CaptureEditorModal({
                   key={s.size}
                   type="button"
                   className={`wb-capture-size-btn${strokeWidth === s.size ? ' is-active' : ''}`}
+                  onMouseDown={(e) => e.preventDefault()}
                   onClick={() => setStrokeWidth(s.size)}
                 >
                   {s.label}

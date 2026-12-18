@@ -956,12 +956,14 @@ function installGoogleMeetCopilotBridge(): void {
     let monitorGain = null;
     let manualMuted = false;
     let activePlayCount = 0;
-    let outgoingMicMode = 'ai-only';
+    let outgoingMicMode = 'ptt-mute';
     let outgoingRealMicVolume = 0.15;
     let outgoingAiVolume = 1.0;
     let incomingRemoteVolume = 1.0;
     let remoteDuckTimer = null;
     let nextScheduledTime = 0;
+    let audioQueue = Promise.resolve();
+    const copilotMutedEls = new WeakSet();
 
     const sendStatus = () => {
       try {
@@ -1003,11 +1005,22 @@ function installGoogleMeetCopilotBridge(): void {
           if (el.tagName === 'VIDEO') {
             if (!el.src && !el.srcObject) continue;
             if (el.readyState === 0) continue;
-            if (el.muted && vol >= 0.99) continue;
+            if (el.muted && !copilotMutedEls.has(el)) continue;
+          }
+          if (el.tagName === 'AUDIO' && el.muted && !copilotMutedEls.has(el) && vol > 0.001) {
+            continue;
           }
           if (el.tagName === 'AUDIO' || el.srcObject || el.src) {
             el.volume = vol;
-            el.muted = vol <= 0.001;
+            if (vol <= 0.001) {
+              if (!el.muted) {
+                copilotMutedEls.add(el);
+                el.muted = true;
+              }
+            } else if (copilotMutedEls.has(el)) {
+              el.muted = false;
+              copilotMutedEls.delete(el);
+            }
           }
         } catch {}
       }
@@ -1113,107 +1126,124 @@ function installGoogleMeetCopilotBridge(): void {
       if (msg.type === 'inject-audio' && typeof msg.audioBase64 === 'string') {
         const ctx = ensureAudioGraph();
         if (!ctx || !destNode) return;
-        try {
-          if (ctx.state === 'suspended') {
-            await ctx.resume();
-          }
-          const arrayBuf = decodeBase64ToArrayBuffer(msg.audioBase64);
-          const audioBuf = await ctx.decodeAudioData(arrayBuf);
-          const source = ctx.createBufferSource();
-          source.buffer = audioBuf;
-          const rate =
-            typeof msg.rate === 'number' && msg.rate >= 0.75 && msg.rate <= 1.4 ? msg.rate : 1.0;
-          source.playbackRate.value = rate;
-
-          if (msg.muteRealMic !== false) {
-            activePlayCount += 1;
-            syncRealMicGain();
-          }
-          sendStatus();
-
-          source.connect(aiOutputGain || destNode);
-          if (monitorGain) {
-            source.connect(monitorGain);
-          }
-          const now = ctx.currentTime;
-          const startAt = Math.max(now + 0.015, nextScheduledTime);
-          nextScheduledTime = startAt + audioBuf.duration / rate;
-          source.onended = () => {
-            if (msg.muteRealMic !== false) {
-              activePlayCount = Math.max(0, activePlayCount - 1);
-              if (activePlayCount === 0) {
-                nextScheduledTime = 0;
+        audioQueue = audioQueue
+          .catch(() => {})
+          .then(async () => {
+            let incremented = false;
+            try {
+              if (ctx.state === 'suspended') {
+                await ctx.resume();
               }
-              syncRealMicGain();
-            } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
-              nextScheduledTime = 0;
+              const arrayBuf = decodeBase64ToArrayBuffer(msg.audioBase64);
+              const audioBuf = await ctx.decodeAudioData(arrayBuf);
+              const source = ctx.createBufferSource();
+              source.buffer = audioBuf;
+              const rate =
+                typeof msg.rate === 'number' && msg.rate >= 0.75 && msg.rate <= 1.4 ? msg.rate : 1.0;
+              source.playbackRate.value = rate;
+
+              if (msg.muteRealMic !== false) {
+                activePlayCount += 1;
+                incremented = true;
+                syncRealMicGain();
+              }
+              sendStatus();
+
+              source.connect(aiOutputGain || destNode);
+              if (monitorGain) {
+                source.connect(monitorGain);
+              }
+              const now = ctx.currentTime;
+              const startAt = Math.max(now + 0.015, nextScheduledTime);
+              nextScheduledTime = startAt + audioBuf.duration / rate;
+              source.onended = () => {
+                if (incremented) {
+                  activePlayCount = Math.max(0, activePlayCount - 1);
+                  if (activePlayCount === 0) {
+                    nextScheduledTime = 0;
+                  }
+                  syncRealMicGain();
+                } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
+                  nextScheduledTime = 0;
+                }
+                sendStatus();
+              };
+              source.start(startAt);
+            } catch {
+              if (incremented) {
+                activePlayCount = Math.max(0, activePlayCount - 1);
+                if (activePlayCount === 0) nextScheduledTime = 0;
+                syncRealMicGain();
+                sendStatus();
+              }
             }
-            sendStatus();
-          };
-          source.start(startAt);
-        } catch {
-          activePlayCount = Math.max(0, activePlayCount - 1);
-          syncRealMicGain();
-          sendStatus();
-        }
+          });
         return;
       }
       if (msg.type === 'inject-pcm' && typeof msg.pcmBase64 === 'string') {
         const ctx = ensureAudioGraph();
         if (!ctx || !destNode) return;
-        try {
-          if (ctx.state === 'suspended') {
-            await ctx.resume();
-          }
-          const rawBytes = decodeBase64ToArrayBuffer(msg.pcmBase64);
-          if (rawBytes.byteLength < 4) return;
-          const usableByteLen = rawBytes.byteLength - (rawBytes.byteLength % 2);
-          const int16 = new Int16Array(rawBytes, 0, usableByteLen / 2);
-          const float32 = new Float32Array(int16.length);
-          for (let i = 0; i < int16.length; i += 1) {
-            float32[i] = int16[i] / 32768;
-          }
-          const sr =
-            typeof msg.sampleRate === 'number' && Number.isFinite(msg.sampleRate)
-              ? Math.max(8000, Math.min(48000, Math.round(msg.sampleRate)))
-              : 24000;
-          const audioBuf = ctx.createBuffer(1, float32.length, sr);
-          audioBuf.copyToChannel(float32, 0);
-
-          const source = ctx.createBufferSource();
-          source.buffer = audioBuf;
-          if (msg.muteRealMic !== false) {
-            activePlayCount += 1;
-            syncRealMicGain();
-          }
-          sendStatus();
-
-          source.connect(aiOutputGain || destNode);
-          if (monitorGain) {
-            source.connect(monitorGain);
-          }
-          const now = ctx.currentTime;
-          const startAt = Math.max(now + 0.012, nextScheduledTime);
-          nextScheduledTime = startAt + audioBuf.duration;
-          source.onended = () => {
-            if (msg.muteRealMic !== false) {
-              activePlayCount = Math.max(0, activePlayCount - 1);
-              if (activePlayCount === 0) {
-                nextScheduledTime = 0;
+        audioQueue = audioQueue
+          .catch(() => {})
+          .then(async () => {
+            let incremented = false;
+            try {
+              if (ctx.state === 'suspended') {
+                await ctx.resume();
               }
-              syncRealMicGain();
-            } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
-              nextScheduledTime = 0;
+              const rawBytes = decodeBase64ToArrayBuffer(msg.pcmBase64);
+              if (rawBytes.byteLength < 4) return;
+              const usableByteLen = rawBytes.byteLength - (rawBytes.byteLength % 2);
+              const int16 = new Int16Array(rawBytes, 0, usableByteLen / 2);
+              const float32 = new Float32Array(int16.length);
+              for (let i = 0; i < int16.length; i += 1) {
+                float32[i] = int16[i] / 32768;
+              }
+              const sr =
+                typeof msg.sampleRate === 'number' && Number.isFinite(msg.sampleRate)
+                  ? Math.max(8000, Math.min(48000, Math.round(msg.sampleRate)))
+                  : 24000;
+              const audioBuf = ctx.createBuffer(1, float32.length, sr);
+              audioBuf.copyToChannel(float32, 0);
+
+              const source = ctx.createBufferSource();
+              source.buffer = audioBuf;
+              if (msg.muteRealMic !== false) {
+                activePlayCount += 1;
+                incremented = true;
+                syncRealMicGain();
+              }
+              sendStatus();
+
+              source.connect(aiOutputGain || destNode);
+              if (monitorGain) {
+                source.connect(monitorGain);
+              }
+              const now = ctx.currentTime;
+              const startAt = Math.max(now + 0.012, nextScheduledTime);
+              nextScheduledTime = startAt + audioBuf.duration;
+              source.onended = () => {
+                if (incremented) {
+                  activePlayCount = Math.max(0, activePlayCount - 1);
+                  if (activePlayCount === 0) {
+                    nextScheduledTime = 0;
+                  }
+                  syncRealMicGain();
+                } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
+                  nextScheduledTime = 0;
+                }
+                sendStatus();
+              };
+              source.start(startAt);
+            } catch {
+              if (incremented) {
+                activePlayCount = Math.max(0, activePlayCount - 1);
+                if (activePlayCount === 0) nextScheduledTime = 0;
+                syncRealMicGain();
+                sendStatus();
+              }
             }
-            sendStatus();
-          };
-          source.start(startAt);
-        } catch {
-          activePlayCount = Math.max(0, activePlayCount - 1);
-          if (activePlayCount === 0) nextScheduledTime = 0;
-          syncRealMicGain();
-          sendStatus();
-        }
+          });
       }
     };
     port.start();
@@ -1366,7 +1396,7 @@ function installGoogleMeetCopilotBridge(): void {
       captionScanTimer = null
       const regionCandidates = Array.from(
         document.querySelectorAll(
-          'div[role="region"][aria-label*="Captions" i], div[role="region"][aria-label*="字幕"], div[jsname="dsyhDe"], div[aria-live="polite"]',
+          'div[role="region"][aria-label*="Captions" i], div[role="region"][aria-label*="字幕"], div[jsname="dsyhDe"], .a4cQT, [data-is-spoken="true"]',
         ),
       ) as HTMLElement[]
 

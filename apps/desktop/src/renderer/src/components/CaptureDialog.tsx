@@ -330,12 +330,21 @@ export function CaptureCropOverlay({
     if (!img || !selection || selection.w < 4 || selection.h < 4) return null
     const rect = img.getBoundingClientRect()
     if (rect.width <= 0 || rect.height <= 0) return null
+    const clippedLeft = Math.max(rect.left, selection.x)
+    const clippedTop = Math.max(rect.top, selection.y)
+    const clippedRight = Math.min(rect.right, selection.x + selection.w)
+    const clippedBottom = Math.min(rect.bottom, selection.y + selection.h)
+    const clippedW = clippedRight - clippedLeft
+    const clippedH = clippedBottom - clippedTop
+    if (clippedW < 2 || clippedH < 2) return null
+
     const scaleX = img.naturalWidth / rect.width
     const scaleY = img.naturalHeight / rect.height
-    const sx = Math.max(0, Math.round((selection.x - rect.left) * scaleX))
-    const sy = Math.max(0, Math.round((selection.y - rect.top) * scaleY))
-    const sw = Math.max(1, Math.min(img.naturalWidth - sx, Math.round(selection.w * scaleX)))
-    const sh = Math.max(1, Math.min(img.naturalHeight - sy, Math.round(selection.h * scaleY)))
+    const sx = Math.max(0, Math.min(img.naturalWidth - 1, Math.round((clippedLeft - rect.left) * scaleX)))
+    const sy = Math.max(0, Math.min(img.naturalHeight - 1, Math.round((clippedTop - rect.top) * scaleY)))
+    const sw = Math.min(img.naturalWidth - sx, Math.round(clippedW * scaleX))
+    const sh = Math.min(img.naturalHeight - sy, Math.round(clippedH * scaleY))
+    if (sw < 1 || sh < 1) return null
     const canvas = document.createElement('canvas')
     canvas.width = sw
     canvas.height = sh
@@ -387,6 +396,7 @@ export function CaptureCropOverlay({
       onPointerDown={(e) => {
         if ((e.target as HTMLElement).closest('.wb-crop-toolbar')) return
         if (e.button !== 0) return
+        e.currentTarget.setPointerCapture?.(e.pointerId)
         startPointRef.current = { x: e.clientX, y: e.clientY }
         setSelection({ x: e.clientX, y: e.clientY, w: 0, h: 0 })
         setDragging(true)
@@ -399,7 +409,13 @@ export function CaptureCropOverlay({
         const h = Math.abs(e.clientY - startPointRef.current.y)
         setSelection({ x, y, w, h })
       }}
-      onPointerUp={() => setDragging(false)}
+      onPointerUp={(e) => {
+        if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+          e.currentTarget.releasePointerCapture?.(e.pointerId)
+        }
+        setDragging(false)
+      }}
+      onPointerCancel={() => setDragging(false)}
       onDoubleClick={() => {
         if (!selection || selection.w <= 8 || selection.h <= 8) return
         const cropped = exportCroppedResult()
@@ -436,7 +452,7 @@ export function CaptureCropOverlay({
                   void onCopyDataUrl(cropped.dataUrl, {
                     width: cropped.width,
                     height: cropped.height,
-                  }).then(onClose)
+                  }).then(onClose, () => undefined)
                 }
               }}
             >
@@ -452,7 +468,7 @@ export function CaptureCropOverlay({
                   void onDownloadDataUrl(cropped.dataUrl, {
                     width: cropped.width,
                     height: cropped.height,
-                  }).then(onClose)
+                  }).then(onClose, () => undefined)
                 }
               }}
             >
@@ -483,7 +499,7 @@ export function CaptureCropOverlay({
               type="button"
               className="wb-crop-btn wb-crop-btn--primary"
               onClick={() =>
-                void onCopyDataUrl(imageDataUrl, getFullImageDims()).then(onClose)
+                void onCopyDataUrl(imageDataUrl, getFullImageDims()).then(onClose, () => undefined)
               }
             >
               <Copy size={14} />
@@ -493,7 +509,7 @@ export function CaptureCropOverlay({
               type="button"
               className="wb-crop-btn"
               onClick={() =>
-                void onDownloadDataUrl(imageDataUrl, getFullImageDims()).then(onClose)
+                void onDownloadDataUrl(imageDataUrl, getFullImageDims()).then(onClose, () => undefined)
               }
             >
               <Download size={14} />

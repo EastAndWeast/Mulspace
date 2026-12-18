@@ -89,8 +89,9 @@ function buildRawRfc5322Message(
   const encodedSubject = `=?UTF-8?B?${encodeUtf8Base64(subject)}?=`
   const bodyB64 = wrapBase64Lines(encodeUtf8Base64(plainBody))
   const msgId = `<feedback-${Date.now()}-${Math.random().toString(36).slice(2, 10)}@tianao1128.top>`
+  const encodedFromName = `=?UTF-8?B?${encodeUtf8Base64('Mulspace 反馈')}?=`
   return [
-    `From: Mulspace 反馈 <${from}>`,
+    `From: ${encodedFromName} <${from}>`,
     `To: <${to}>`,
     `Subject: ${encodedSubject}`,
     `Message-ID: ${msgId}`,

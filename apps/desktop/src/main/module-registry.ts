@@ -371,7 +371,7 @@ function sleepMs(ms: number): Promise<void> {
 
 export class FeatureModuleRegistry {
   private pureMode = false
-  private prePureEnabledIds: BuiltinFeatureModuleId[] = []
+  private prePureEnabledIds: BuiltinFeatureModuleId[] | null = null
   private readonly records = new Map<BuiltinFeatureModuleId, FeatureModuleRecord>()
   private readonly hooks = new Map<BuiltinFeatureModuleId, ModuleLifecycleHooks>()
   private extraDiskFields: Record<string, unknown> = {}
@@ -387,7 +387,7 @@ export class FeatureModuleRegistry {
   private seedDefaults(): void {
     const now = Date.now()
     this.pureMode = false
-    this.prePureEnabledIds = []
+    this.prePureEnabledIds = null
     this.records.clear()
     for (const manifest of BUILTIN_FEATURE_MANIFESTS) {
       this.records.set(manifest.id, {
@@ -435,7 +435,7 @@ export class FeatureModuleRegistry {
       ? parsed.prePureEnabledIds.filter((id): id is BuiltinFeatureModuleId =>
           MANIFEST_BY_ID.has(id as BuiltinFeatureModuleId),
         )
-      : []
+      : null
 
     const persistedMap =
       parsed.modules && typeof parsed.modules === 'object' ? parsed.modules : {}
@@ -502,7 +502,7 @@ export class FeatureModuleRegistry {
     if (enabled && this.pureMode) {
       // Enabling any module exits Pure Mode while keeping the rest disabled
       this.pureMode = false
-      this.prePureEnabledIds = []
+      this.prePureEnabledIds = null
     }
 
     rec.enabled = enabled
@@ -592,24 +592,26 @@ export class FeatureModuleRegistry {
       }
     } else {
       const restoreSet = new Set<BuiltinFeatureModuleId>(
-        this.prePureEnabledIds.length > 0
+        this.prePureEnabledIds !== null
           ? this.prePureEnabledIds
           : BUILTIN_FEATURE_MANIFESTS.filter((m) => m.defaultEnabled).map((m) => m.id),
       )
       this.pureMode = false
-      this.prePureEnabledIds = []
+      this.prePureEnabledIds = null
       for (const manifest of BUILTIN_FEATURE_MANIFESTS) {
         const rec = this.records.get(manifest.id)!
         const shouldEnable = restoreSet.has(manifest.id)
         if (rec.enabled !== shouldEnable) {
           rec.enabled = shouldEnable
           rec.updatedAt = now
+          if (shouldEnable) {
+            rec.health = 'ok'
+            delete rec.lastError
+          }
           const hook = this.hooks.get(manifest.id)
           if (hook) {
             try {
               if (shouldEnable) {
-                rec.health = 'ok'
-                delete rec.lastError
                 await hook.onEnable?.(structuredClone(rec.config))
               } else {
                 await hook.onDisable?.()
@@ -630,7 +632,7 @@ export class FeatureModuleRegistry {
 
   async resetDefaults(): Promise<FeatureModulesState> {
     this.pureMode = false
-    this.prePureEnabledIds = []
+    this.prePureEnabledIds = null
     const now = Date.now()
     for (const manifest of BUILTIN_FEATURE_MANIFESTS) {
       const rec = this.records.get(manifest.id)!
@@ -698,7 +700,7 @@ export class FeatureModuleRegistry {
       ...this.extraDiskFields,
       schemaVersion: 1,
       pureMode: this.pureMode,
-      prePureEnabledIds: [...this.prePureEnabledIds],
+      ...(this.prePureEnabledIds !== null ? { prePureEnabledIds: [...this.prePureEnabledIds] } : {}),
       modules: modulesObj,
     }
     const serialized = JSON.stringify(payload, null, 2) + '\n'

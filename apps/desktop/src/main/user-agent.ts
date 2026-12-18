@@ -178,7 +178,12 @@ export function applyRequestUserAgentAndClientHints(
         isGoogleSignInCompatUrl(contextUrls.referrer)
 
   if (!needsGoogleCompat) {
-    return applyClientHintHeaders(requestHeaders, workspaceHints)
+    const withHints = applyClientHintHeaders(requestHeaders, workspaceHints)
+    const next = withHints === requestHeaders ? { ...requestHeaders } : withHints
+    const uaKey =
+      Object.keys(next).find((k) => k.toLowerCase() === 'user-agent') ?? 'User-Agent'
+    next[uaKey] = workspaceBaseUa
+    return next
   }
 
   const stripped = applyClientHintHeaders(requestHeaders, { isFirefox: true })

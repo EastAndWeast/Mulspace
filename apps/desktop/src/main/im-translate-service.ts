@@ -178,7 +178,7 @@ async function callImOutgoingLlm(
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
           generationConfig: {
             temperature: 0.2,
-            maxOutputTokens: 220,
+            maxOutputTokens: 768,
             ...(withZeroThink ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
           },
         }),
@@ -218,7 +218,7 @@ async function callImOutgoingLlm(
           { role: 'user', content: userPrompt },
         ],
         temperature: 0.2,
-        max_tokens: 220,
+        max_tokens: 768,
       }),
       signal: createAbortSignal(12_000),
     })
@@ -269,6 +269,10 @@ async function callImOutgoingLlm(
           .slice(0, 2)
       : []
     return { translated: mainCandidate, alternatives: alts }
+  }
+
+  if (/^\s*(?:```|\{)/.test(raw) || /"main"\s*:/.test(raw)) {
+    throw new Error('AI 译文 JSON 解析失败，请重试')
   }
 
   return {
@@ -328,7 +332,12 @@ export class ImTranslateService {
     }
     const fetchFn = deps.fetchFn ?? fetch
     const startedAt = Date.now()
+    const forceAi = req.engine === 'ai'
     const shouldTryAi = req.engine !== 'free' && Boolean(deps.llmProvider)
+
+    if (forceAi && !deps.llmProvider) {
+      throw new Error('已设为强制 AI 模式，请先配置可用的大模型 API Key')
+    }
 
     if (shouldTryAi && deps.llmProvider) {
       try {
@@ -339,8 +348,11 @@ export class ImTranslateService {
           usedEngine: 'ai',
           latencyMs: Math.max(1, Date.now() - startedAt),
         }
-      } catch {
-        // Fall back smoothly to free translation when AI call fails
+      } catch (err) {
+        if (forceAi) {
+          throw err instanceof Error ? err : new Error(String(err))
+        }
+        // Fall back smoothly to free translation when AI call fails in 'auto' mode
       }
     }
 

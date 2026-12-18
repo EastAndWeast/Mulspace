@@ -118,13 +118,13 @@ describe('ImTranslateService', () => {
         ?.thinkingConfig?.thinkingBudget,
     ).toBe(0)
 
-    // Falls back gracefully to free translate when AI endpoint fails
+    // 'auto' mode falls back gracefully to free translate when AI endpoint fails
     const fallbackRes = await service.translateOutgoing(
       {
         text: '好的，我们马上核对',
         targetLang: 'en',
         tone: 'concise',
-        engine: 'ai',
+        engine: 'auto',
       },
       {
         llmProvider: geminiProvider,
@@ -140,5 +140,41 @@ describe('ImTranslateService', () => {
     )
     expect(fallbackRes.usedEngine).toBe('free')
     expect(fallbackRes.translated).toBe("Got it, we'll check right away.")
+
+    // 'ai' mode rejects failures and truncated JSON strictly without leaking raw JSON or silent fallback
+    await expect(
+      service.translateOutgoing(
+        {
+          text: '好的，我们马上核对',
+          targetLang: 'en',
+          tone: 'business',
+          engine: 'ai',
+        },
+        {
+          llmProvider: geminiProvider,
+          fetchFn: async () =>
+            new Response(
+              JSON.stringify({
+                candidates: [{ content: { parts: [{ text: '```json\n{"main":"Got it' }] } }],
+              }),
+              { status: 200 },
+            ),
+        },
+      ),
+    ).rejects.toThrow('AI 译文 JSON 解析失败')
+
+    await expect(
+      service.translateOutgoing(
+        {
+          text: '好的',
+          targetLang: 'en',
+          tone: 'business',
+          engine: 'ai',
+        },
+        {
+          llmProvider: null,
+        },
+      ),
+    ).rejects.toThrow('强制 AI 模式')
   })
 })

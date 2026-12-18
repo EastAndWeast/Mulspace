@@ -27,11 +27,27 @@ export function downsampleFloat32ToInt16Pcm(
   const inRate = inputSampleRate > 0 ? inputSampleRate : targetSampleRate
   const outRate = targetSampleRate > 0 ? targetSampleRate : inRate
 
-  if (inRate === outRate || inRate < outRate) {
+  if (inRate === outRate) {
     const out = new Int16Array(samples.length)
     for (let i = 0; i < samples.length; i += 1) {
       const s = Math.max(-1, Math.min(1, samples[i] ?? 0))
       out[i] = s < 0 ? Math.round(s * 32768) : Math.round(s * 32767)
+    }
+    return out
+  }
+
+  if (inRate < outRate) {
+    const ratio = inRate / outRate
+    const outLen = Math.max(1, Math.round(samples.length / ratio))
+    const out = new Int16Array(outLen)
+    for (let i = 0; i < outLen; i += 1) {
+      const pos = i * ratio
+      const idx = Math.floor(pos)
+      const frac = pos - idx
+      const s0 = samples[idx] ?? 0
+      const s1 = samples[Math.min(samples.length - 1, idx + 1)] ?? s0
+      const val = Math.max(-1, Math.min(1, s0 + (s1 - s0) * frac))
+      out[i] = val < 0 ? Math.round(val * 32768) : Math.round(val * 32767)
     }
     return out
   }
@@ -176,16 +192,24 @@ export function buildOpenAiRealtimeSessionUpdate(
   cfg: MeetingRealtimeApiConfig,
   tone: MeetingTone,
 ): Record<string, unknown> {
-  const defaultVoice = cfg.provider === 'zhipu-realtime' ? 'tongtong' : 'alloy'
+  const isZhipu = cfg.provider === 'zhipu-realtime'
+  const defaultVoice = isZhipu ? 'tongtong' : 'alloy'
   return {
     type: 'session.update',
     session: {
       modalities: ['text', 'audio'],
-      ...(cfg.model.trim() ? { model: cfg.model.trim() } : {}),
       instructions: buildInterpreterSystemPrompt(tone),
       voice: cfg.voice.trim() || defaultVoice,
       input_audio_format: 'pcm16',
-      output_audio_format: 'pcm16',
+      output_audio_format: isZhipu ? 'pcm' : 'pcm16',
+      ...(isZhipu
+        ? {
+            beta_fields: {
+              chat_mode: 'audio',
+              tts_source: 'e2e',
+            },
+          }
+        : {}),
       turn_detection: {
         type: 'server_vad',
         threshold: 0.5,
@@ -275,6 +299,7 @@ export class MeetingRealtimeSession {
   private currentEn = ''
   private turnSpeechStartAt = 0
   private emittedFirstAudio = false
+  private turnFirstAudioMs: number | undefined = undefined
 
   constructor(
     private readonly config: MeetingRealtimeApiConfig,
@@ -291,13 +316,27 @@ export class MeetingRealtimeSession {
 
     const socketUrl = buildRealtimeSocketUrl(this.config, this.fallbackGeminiKey)
     const ws = new WebSocket(socketUrl)
+    ws.binaryType = 'arraybuffer'
     this.ws = ws
+    const textDecoder = new TextDecoder()
 
     const readyPromise = new Promise<void>((resolve, reject) => {
       let settled = false
+      let sessionUpdateSent = false
+      let openFallbackTimer: number | null = null
+      const sendOpenAiSessionUpdate = () => {
+        if (sessionUpdateSent || this.closed || ws.readyState !== WebSocket.OPEN) return
+        sessionUpdateSent = true
+        if (openFallbackTimer) {
+          window.clearTimeout(openFallbackTimer)
+          openFallbackTimer = null
+        }
+        ws.send(JSON.stringify(buildOpenAiRealtimeSessionUpdate(this.config, this.tone)))
+      }
       const timeout = window.setTimeout(() => {
         if (!settled) {
           settled = true
+          if (openFallbackTimer) window.clearTimeout(openFallbackTimer)
           reject(new Error('实时语音 WebSocket 连接超时，请检查网络与 API Key'))
         }
       }, 10_000)
@@ -307,14 +346,16 @@ export class MeetingRealtimeSession {
           ws.close()
           return
         }
-        const initMsg =
-          this.config.provider === 'gemini-live'
-            ? buildGeminiLiveSetupMessage(this.config, this.tone)
-            : buildOpenAiRealtimeSessionUpdate(this.config, this.tone)
-        ws.send(JSON.stringify(initMsg))
+        if (this.config.provider === 'gemini-live') {
+          ws.send(JSON.stringify(buildGeminiLiveSetupMessage(this.config, this.tone)))
+        } else {
+          // OpenAI & Zhipu GLM-Realtime expect session.update after session.created; fallback in 350ms if omitted
+          openFallbackTimer = window.setTimeout(sendOpenAiSessionUpdate, 350)
+        }
       }
 
       ws.onerror = () => {
+        if (openFallbackTimer) window.clearTimeout(openFallbackTimer)
         if (!settled) {
           settled = true
           window.clearTimeout(timeout)
@@ -326,6 +367,7 @@ export class MeetingRealtimeSession {
       }
 
       ws.onclose = (ev) => {
+        if (openFallbackTimer) window.clearTimeout(openFallbackTimer)
         if (!settled) {
           settled = true
           window.clearTimeout(timeout)
@@ -337,12 +379,12 @@ export class MeetingRealtimeSession {
         }
       }
 
-      ws.onmessage = async (ev) => {
+      ws.onmessage = (ev) => {
         let textData = ''
         if (typeof ev.data === 'string') {
           textData = ev.data
-        } else if (ev.data instanceof Blob) {
-          textData = await ev.data.text()
+        } else if (ev.data instanceof ArrayBuffer) {
+          textData = textDecoder.decode(ev.data)
         } else {
           return
         }
@@ -387,6 +429,7 @@ export class MeetingRealtimeSession {
             if (!this.emittedFirstAudio && this.turnSpeechStartAt > 0) {
               this.emittedFirstAudio = true
               ttfaMs = Math.max(1, Date.now() - this.turnSpeechStartAt)
+              this.turnFirstAudioMs = ttfaMs
             }
             this.callbacks.onPcmAudio(msg.audioPcmBase64, msg.sampleRate ?? 24000, ttfaMs)
           }
@@ -394,6 +437,14 @@ export class MeetingRealtimeSession {
             this.flushTurn()
           }
           return
+        }
+
+        const objType =
+          parsedJson && typeof parsedJson === 'object'
+            ? (parsedJson as { type?: unknown }).type
+            : undefined
+        if (objType === 'session.created') {
+          sendOpenAiSessionUpdate()
         }
 
         const msg = parseOpenAiRealtimeServerMessage(parsedJson)
@@ -418,11 +469,13 @@ export class MeetingRealtimeSession {
         if (msg.speechStarted) {
           this.turnSpeechStartAt = Date.now()
           this.emittedFirstAudio = false
+          this.turnFirstAudioMs = undefined
           this.callbacks.onStateChange('speaking')
         }
         if (msg.speechStopped) {
           this.turnSpeechStartAt = Date.now()
           this.emittedFirstAudio = false
+          this.turnFirstAudioMs = undefined
           this.callbacks.onStateChange('connected')
         }
         if (msg.inputText) {
@@ -438,6 +491,7 @@ export class MeetingRealtimeSession {
           if (!this.emittedFirstAudio && this.turnSpeechStartAt > 0) {
             this.emittedFirstAudio = true
             ttfaMs = Math.max(1, Date.now() - this.turnSpeechStartAt)
+            this.turnFirstAudioMs = ttfaMs
           }
           this.callbacks.onPcmAudio(msg.audioPcmBase64, msg.sampleRate ?? 24000, ttfaMs)
         }
@@ -457,14 +511,12 @@ export class MeetingRealtimeSession {
   private flushTurn(): void {
     const src = this.currentZh.trim()
     const dst = this.currentEn.trim()
-    const ttfaMs =
-      this.emittedFirstAudio && this.turnSpeechStartAt > 0
-        ? Math.max(1, Date.now() - this.turnSpeechStartAt)
-        : undefined
+    const ttfaMs = this.turnFirstAudioMs
     this.currentZh = ''
     this.currentEn = ''
     this.turnSpeechStartAt = 0
     this.emittedFirstAudio = false
+    this.turnFirstAudioMs = undefined
     this.callbacks.onStateChange('connected')
     if (src || dst) {
       this.callbacks.onTurnComplete({
@@ -512,6 +564,7 @@ export class MeetingRealtimeSession {
       if (rms > 0.018 && this.config.provider === 'gemini-live') {
         this.turnSpeechStartAt = Date.now()
         this.emittedFirstAudio = false
+        this.turnFirstAudioMs = undefined
         this.callbacks.onStateChange('speaking')
       }
 

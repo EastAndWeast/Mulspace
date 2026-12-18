@@ -11,13 +11,16 @@ export function matchReleaseAsset(
 
   if (platform === 'darwin') {
     const archTag = arch === 'arm64' ? 'arm64' : 'x64'
-    const exactZip = byLower.find((a) => a.name.endsWith('.zip') && a.name.includes(archTag))
+    const isWinArchive = (name: string) => /(?:^|[-_.])win(?:32|64)?(?:[-_.]|$)/i.test(name)
+    const exactZip = byLower.find(
+      (a) => a.name.endsWith('.zip') && !isWinArchive(a.name) && a.name.includes(archTag),
+    )
     if (exactZip) return exactZip.asset
 
     const exactDmg = byLower.find((a) => a.name.endsWith('.dmg') && a.name.includes(archTag))
     if (exactDmg) return exactDmg.asset
 
-    const anyZip = byLower.find((a) => a.name.endsWith('.zip'))
+    const anyZip = byLower.find((a) => a.name.endsWith('.zip') && !isWinArchive(a.name))
     if (anyZip) return anyZip.asset
 
     const anyDmg = byLower.find((a) => a.name.endsWith('.dmg'))

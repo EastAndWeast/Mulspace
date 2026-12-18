@@ -935,7 +935,7 @@ export function validateSubmitFeedbackInput(raw: unknown): SubmitFeedbackInput {
   })?.trim()
   const pageUrl = assertOptionalString(obj.pageUrl, 'feedback.pageUrl', {
     allowEmpty: true,
-    maxLen: 1024,
+    maxLen: 4096,
   })?.trim()
   const includeCrashLog = assertOptionalBoolean(obj.includeCrashLog, 'feedback.includeCrashLog')
   return {

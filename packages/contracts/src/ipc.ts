@@ -358,6 +358,7 @@ export const IPC_CHANNELS = {
   TAB_IM_UPDATE_CONFIG: 'wb:tab:im-update-config',
   TAB_IM_TRANSLATE_BATCH: 'wb:tab:im-translate-batch',
   TAB_IM_TRANSLATE_OUTGOING: 'wb:tab:im-translate-outgoing',
+  TAB_IM_STATE_SYNC: 'wb:tab:im-state-sync',
 } as const
 
 export interface BrowserApi {

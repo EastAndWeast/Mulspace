@@ -32,6 +32,7 @@ const TAB_IM_TRANSLATE_BATCH_CHANNEL: typeof IPC_CHANNELS.TAB_IM_TRANSLATE_BATCH
   'wb:tab:im-translate-batch'
 const TAB_IM_TRANSLATE_OUTGOING_CHANNEL: typeof IPC_CHANNELS.TAB_IM_TRANSLATE_OUTGOING =
   'wb:tab:im-translate-outgoing'
+const TAB_IM_STATE_SYNC_CHANNEL: typeof IPC_CHANNELS.TAB_IM_STATE_SYNC = 'wb:tab:im-state-sync'
 
 const DEFAULT_IM_CONFIG: ImRuntimeConfig = {
   autoTranslateIncoming: true,
@@ -70,12 +71,25 @@ export function shouldTranslateIncomingText(raw: string): boolean {
   if (/^(https?:\/\/\S+|[@#][^\s]+|[\d\s.,:%$€£¥+\-/*=?!()[\]{}]+)$/i.test(clean)) {
     return false
   }
+  // Skip emoji-only or symbol-only messages with no letters/words
+  if (!/[\p{L}]/u.test(clean)) {
+    return false
+  }
+  // Japanese Kana always indicates Japanese text that should be translated to Chinese
+  if (/[\u3040-\u30ff]/.test(clean)) {
+    return true
+  }
   const cjkChars = (clean.match(/[\u4e00-\u9fff]/g) ?? []).length
   const latinChars = (clean.match(/[a-zA-Z]/g) ?? []).length
   const totalVisible = clean.replace(/\s+/g, '').length
   if (totalVisible === 0) return false
-  // Already primarily Chinese with negligible non-Chinese sentence structure
-  if (cjkChars >= 2 && cjkChars / totalVisible >= 0.3 && latinChars < 6) {
+  // Already primarily Chinese (allow single English brand/product names like "明天用 Telegram 沟通")
+  const hasMultiWordEnglish = /[a-zA-Z]{2,}\s+[a-zA-Z]{2,}/.test(clean)
+  if (
+    cjkChars >= 2 &&
+    latinChars < 16 &&
+    (cjkChars / totalVisible >= 0.45 || !hasMultiWordEnglish)
+  ) {
     return false
   }
   // Skip pure timestamps / tiny markers like "12:30 PM" or "AM"
@@ -142,7 +156,7 @@ export const PLATFORM_SELECTORS: Record<ImPlatform, PlatformSelectors> = {
     ignoreInsideMessageSelector: '[data-wb-im-injected="1"], .c-message__edited_label',
   },
   telegram: {
-    messageSelector: '.translatable-message, .Message .text-content, .bubble .message',
+    messageSelector: '.translatable-message, .Message .text-content, .bubble .translatable-message',
     composerSelector:
       '#editable-message-text, .input-message-input[contenteditable="true"], [role="textbox"][contenteditable="true"]',
     sendButtonSelector:
@@ -193,7 +207,7 @@ export function isDarkSurfaceForElement(el: HTMLElement | null): boolean {
     let cur: HTMLElement | null = el
     while (cur && cur !== document.body && cur !== document.documentElement) {
       const parsed = parseCssColorLuminance(window.getComputedStyle(cur).backgroundColor)
-      if (parsed && parsed.alpha >= 0.15) {
+      if (parsed && parsed.alpha >= 0.5) {
         return parsed.luminance < 130
       }
       cur = cur.parentElement
@@ -209,7 +223,7 @@ export function isDarkSurfaceForElement(el: HTMLElement | null): boolean {
     for (const root of [document.body, document.documentElement]) {
       if (!root) continue
       const parsed = parseCssColorLuminance(window.getComputedStyle(root).backgroundColor)
-      if (parsed && parsed.alpha >= 0.15) {
+      if (parsed && parsed.alpha >= 0.5) {
         return parsed.luminance < 130
       }
     }
@@ -258,7 +272,15 @@ function extractCleanMessageText(el: HTMLElement, ignoreSelector: string): strin
   if (ignoreSelector) {
     clone.querySelectorAll(ignoreSelector).forEach((node) => node.remove())
   }
-  return (clone.innerText || clone.textContent || '').replace(/\n{3,}/g, '\n\n').trim()
+  clone.querySelectorAll('br').forEach((br) => br.replaceWith('\n'))
+  clone.querySelectorAll('p, div, li, blockquote').forEach((blk) => {
+    if (blk.nextSibling) blk.append('\n')
+  })
+  return (clone.textContent || clone.innerText || '').replace(/\n{3,}/g, '\n\n').trim()
+}
+
+function normalizeTextForCompare(raw: string): string {
+  return raw.replace(/\s+/g, ' ').trim()
 }
 
 function getComposerText(el: HTMLElement): string {
@@ -285,14 +307,17 @@ function replaceComposerText(el: HTMLElement, nextText: string): boolean {
       return true
     }
 
-    const sel = window.getSelection()
-    if (sel) {
-      const range = document.createRange()
-      range.selectNodeContents(el)
-      sel.removeAllRanges()
-      sel.addRange(range)
+    const selectAll = (): void => {
+      const sel = window.getSelection()
+      if (sel) {
+        const range = document.createRange()
+        range.selectNodeContents(el)
+        sel.removeAllRanges()
+        sel.addRange(range)
+      }
     }
 
+    selectAll()
     let replaced = false
     try {
       replaced = document.execCommand('insertText', false, nextText)
@@ -300,8 +325,10 @@ function replaceComposerText(el: HTMLElement, nextText: string): boolean {
       replaced = false
     }
 
-    const afterExec = getComposerText(el).trim()
-    if (!replaced || afterExec !== nextText.trim()) {
+    const targetNorm = normalizeTextForCompare(nextText)
+    const afterExecNorm = normalizeTextForCompare(getComposerText(el))
+    if (!replaced || afterExecNorm !== targetNorm) {
+      selectAll()
       try {
         const dt = new DataTransfer()
         dt.setData('text/plain', nextText)
@@ -311,7 +338,8 @@ function replaceComposerText(el: HTMLElement, nextText: string): boolean {
       } catch {
         // Fallback below
       }
-      if (getComposerText(el).trim() !== nextText.trim()) {
+      const isLexical = el.hasAttribute('data-lexical-editor')
+      if (!isLexical && normalizeTextForCompare(getComposerText(el)) !== targetNorm) {
         el.textContent = nextText
         el.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertText', data: nextText }))
       }
@@ -328,15 +356,23 @@ export function installImTranslatorBridge(): void {
 
   const selectors = PLATFORM_SELECTORS[platform]
   let config: ImRuntimeConfig = { ...DEFAULT_IM_CONFIG }
+  let moduleEnabled = true
   const localIncomingCache = new Map<string, string>()
   const noteByMsgEl = new WeakMap<HTMLElement, { noteEl: HTMLElement; srcText: string }>()
 
   let activeComposer: HTMLElement | null = null
+  let composerResizeObserver: ResizeObserver | null = null
+  let scanObserver: MutationObserver | null = null
+  let scanIntervalId: number | null = null
   let popoverOpen = false
   let settingsMenuOpen = false
   let helpCardOpen = false
   let translating = false
   let bypassAutoEnter = false
+  let outgoingReqSeq = 0
+  let lastTranslatedText = ''
+  let lastTranslatedComp: HTMLElement | null = null
+  let lastCompositionEndAt = 0
   let currentDraftSource = ''
   let currentResult: ImOutgoingResult | null = null
   let errorText = ''
@@ -346,21 +382,81 @@ export function installImTranslatorBridge(): void {
 
   const tripleSpace = createTripleSpaceTracker(850)
 
+  const syncToast = (): void => {
+    if (toastText && moduleEnabled) {
+      toastEl.hidden = false
+      toastEl.textContent = toastText
+    } else {
+      toastEl.hidden = true
+    }
+  }
+
+  const updateMenuDiag = (): void => {
+    if (!settingsMenuOpen) return
+    const countEl = shadow.getElementById('wb-im-menu-count')
+    if (countEl) {
+      const noteCount = document.querySelectorAll('[data-wb-im-injected="1"]').length
+      countEl.textContent = `已译 ${noteCount} 条`
+    }
+    const errEl = shadow.getElementById('wb-im-menu-err')
+    if (errEl) {
+      if (lastIncomingError) {
+        errEl.hidden = false
+        errEl.textContent = `异常：${lastIncomingError}`
+      } else {
+        errEl.hidden = true
+        errEl.textContent = ''
+      }
+    }
+  }
+
+  const applyModuleEnabledState = (
+    nextEnabled: boolean,
+    nextConfig?: Partial<ImRuntimeConfig>,
+  ): void => {
+    moduleEnabled = nextEnabled
+    if (nextConfig && typeof nextConfig === 'object') {
+      config = { ...DEFAULT_IM_CONFIG, ...nextConfig }
+    }
+    if (!moduleEnabled) {
+      outgoingReqSeq += 1
+      popoverOpen = false
+      settingsMenuOpen = false
+      helpCardOpen = false
+      translating = false
+      currentResult = null
+      pendingMsgSet.clear()
+      clearAllInjectedNotes()
+      statusBtn.hidden = true
+      menuEl.hidden = true
+      composerBarEl.hidden = true
+      helpCardEl.hidden = true
+      popoverEl.hidden = true
+      popoverEl.innerHTML = ''
+      syncToast()
+      return
+    }
+    statusBtn.hidden = false
+    applyThemeClass()
+    syncUi()
+    if (config.autoTranslateIncoming) {
+      scheduleScan()
+    } else {
+      clearAllInjectedNotes()
+    }
+  }
+
   const refreshConfig = async (): Promise<void> => {
     try {
       const remote = (await ipcRenderer.invoke(TAB_IM_GET_CONFIG_CHANNEL)) as Partial<ImRuntimeConfig>
       if (remote && typeof remote === 'object') {
-        config = { ...DEFAULT_IM_CONFIG, ...remote }
-        applyThemeClass()
-        syncUi()
-        if (config.autoTranslateIncoming) {
-          scheduleScan()
-        } else {
-          clearAllInjectedNotes()
-        }
+        applyModuleEnabledState(true, remote)
       }
-    } catch {
-      // Keep default config if IPC unavailable
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/停用/.test(msg)) {
+        applyModuleEnabledState(false)
+      }
     }
   }
 
@@ -381,18 +477,21 @@ export function installImTranslatorBridge(): void {
         config = { ...DEFAULT_IM_CONFIG, ...saved }
         syncUi()
       }
-    } catch {
-      // Ignore transient IPC update failures
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/停用/.test(msg)) {
+        applyModuleEnabledState(false)
+      }
     }
   }
 
   const showToast = (msg: string): void => {
     toastText = msg
-    syncUi()
+    syncToast()
     if (toastTimer) window.clearTimeout(toastTimer)
     toastTimer = window.setTimeout(() => {
       toastText = ''
-      syncUi()
+      syncToast()
     }, 2400)
   }
 
@@ -434,6 +533,9 @@ export function installImTranslatorBridge(): void {
     const dark = isPageDark(refEl)
     document.documentElement.setAttribute('data-wb-im-dark', dark ? '1' : '0')
     host.classList.toggle('is-dark', dark)
+    document.querySelectorAll<HTMLElement>('[data-wb-im-injected="1"]').forEach((note) => {
+      applyBilingualNoteStyles(note, dark)
+    })
   }
 
   // Shadow DOM Overlay UI (status chip, floating trigger, outgoing confirmation popover)
@@ -992,16 +1094,26 @@ export function installImTranslatorBridge(): void {
   }
 
   const positionAroundComposer = (): void => {
-    if (!activeComposer || !document.contains(activeComposer)) {
+    if (!moduleEnabled || !activeComposer || !document.contains(activeComposer)) {
       composerBarEl.hidden = true
       helpCardEl.hidden = true
       if (!popoverOpen) popoverEl.hidden = true
       return
     }
+    const style = window.getComputedStyle(activeComposer)
     const rect = activeComposer.getBoundingClientRect()
-    if (rect.width < 40 || rect.height < 14) {
+    const inViewport =
+      rect.bottom >= 0 && rect.top <= (window.innerHeight || 900) && rect.right >= 0 && rect.left <= (window.innerWidth || 1400)
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      rect.width < 40 ||
+      rect.height < 14 ||
+      !inViewport
+    ) {
       composerBarEl.hidden = true
       helpCardEl.hidden = true
+      if (!popoverOpen) popoverEl.hidden = true
       return
     }
 
@@ -1034,21 +1146,37 @@ export function installImTranslatorBridge(): void {
   }
 
   const triggerComposerSend = (comp: HTMLElement): boolean => {
-    const wrapper =
-      comp.closest(
-        '[data-qa="message_input"], .p-message_pane_input, .c-texty_input_unstyled, footer, .input-message-container',
-      ) ??
-      comp.parentElement?.parentElement?.parentElement ??
-      comp.parentElement
-    const sendBtn = wrapper?.querySelector<HTMLElement>(selectors.sendButtonSelector)
-    if (sendBtn) {
-      sendBtn.click()
-      return true
+    const preferredRoots = [
+      comp.closest('.p-message_pane_input'),
+      comp.closest('.c-wysiwyg_container'),
+      comp.closest('[data-qa="message_input"]')?.parentElement,
+      comp.closest('.Composer'),
+      comp.closest('footer'),
+      comp.closest('.input-message-container'),
+    ].filter((n): n is HTMLElement => Boolean(n))
+
+    for (const root of preferredRoots) {
+      const sendBtn = root.querySelector<HTMLElement>(selectors.sendButtonSelector)
+      if (sendBtn) {
+        sendBtn.click()
+        return true
+      }
     }
+
+    let cur: HTMLElement | null = comp.parentElement
+    for (let depth = 0; cur && depth < 7; depth += 1) {
+      const sendBtn = cur.querySelector<HTMLElement>(selectors.sendButtonSelector)
+      if (sendBtn) {
+        sendBtn.click()
+        return true
+      }
+      cur = cur.parentElement
+    }
+
     bypassAutoEnter = true
     try {
       comp.focus()
-      comp.dispatchEvent(
+      const dispatched = comp.dispatchEvent(
         new KeyboardEvent('keydown', {
           key: 'Enter',
           code: 'Enter',
@@ -1058,17 +1186,19 @@ export function installImTranslatorBridge(): void {
           cancelable: true,
         }),
       )
+      return dispatched
     } finally {
       window.setTimeout(() => {
         bypassAutoEnter = false
       }, 0)
     }
-    return true
   }
 
   const closePopover = (refocusComposer = false): void => {
+    outgoingReqSeq += 1
     popoverOpen = false
     translating = false
+    currentResult = null
     errorText = ''
     popoverEl.innerHTML = ''
     popoverEl.hidden = true
@@ -1081,6 +1211,7 @@ export function installImTranslatorBridge(): void {
   const applyTranslationToComposer = (chosenText: string): void => {
     if (!activeComposer) return
     const target = activeComposer
+    outgoingReqSeq += 1
     popoverOpen = false
     translating = false
     currentResult = null
@@ -1090,6 +1221,8 @@ export function installImTranslatorBridge(): void {
     syncUi()
     const ok = replaceComposerText(target, chosenText)
     if (ok) {
+      lastTranslatedComp = target
+      lastTranslatedText = normalizeTextForCompare(chosenText)
       showToast('已替换进输入框，确认后按 Enter 发送')
     }
   }
@@ -1098,16 +1231,20 @@ export function installImTranslatorBridge(): void {
     rawOverrideText?: string,
     overrideTone?: ImOutgoingTone,
   ): Promise<void> => {
-    if (!activeComposer) {
+    if (!moduleEnabled) return
+    if (!activeComposer || !document.contains(activeComposer)) {
       showToast('请先点击聊天输入框并输入中文')
       return
     }
-    const draft = (rawOverrideText ?? getComposerText(activeComposer)).trim()
+    const target = activeComposer
+    const draft = (rawOverrideText ?? getComposerText(target)).trim()
     if (!draft) {
       showToast('输入框为空，请先输入中文内容')
       return
     }
+    const reqId = ++outgoingReqSeq
     currentDraftSource = draft
+    currentResult = null
     translating = true
     errorText = ''
     if (!config.directReplace) {
@@ -1124,6 +1261,7 @@ export function installImTranslatorBridge(): void {
         recentContext: collectRecentContext(),
       })) as ImOutgoingResult
 
+      if (reqId !== outgoingReqSeq || !moduleEnabled) return
       currentResult = res
       translating = false
       if (config.directReplace && !overrideTone) {
@@ -1133,6 +1271,7 @@ export function installImTranslatorBridge(): void {
       popoverOpen = true
       syncUi()
     } catch (err) {
+      if (reqId !== outgoingReqSeq || !moduleEnabled) return
       translating = false
       errorText = err instanceof Error ? err.message : String(err)
       popoverOpen = true
@@ -1141,9 +1280,11 @@ export function installImTranslatorBridge(): void {
   }
 
   const handleAutoEnterTranslation = async (comp: HTMLElement, draft: string): Promise<void> => {
-    if (translating) return
+    if (translating || !moduleEnabled) return
     const targetName =
       config.targetOutgoingLang === 'ja' ? '日文' : config.targetOutgoingLang === 'ko' ? '韩文' : '英文'
+    const reqId = ++outgoingReqSeq
+    currentResult = null
     translating = true
     errorText = ''
     showToast(`正在译为${targetName}…`)
@@ -1159,6 +1300,15 @@ export function installImTranslatorBridge(): void {
       })) as ImOutgoingResult
 
       translating = false
+      if (reqId !== outgoingReqSeq || !moduleEnabled || !document.contains(comp)) {
+        syncUi()
+        return
+      }
+      if (normalizeTextForCompare(getComposerText(comp)) !== normalizeTextForCompare(draft)) {
+        syncUi()
+        return
+      }
+
       const ok = replaceComposerText(comp, res.translated)
       syncUi()
       if (!ok) {
@@ -1169,25 +1319,34 @@ export function installImTranslatorBridge(): void {
         return
       }
 
+      lastTranslatedComp = comp
+      lastTranslatedText = normalizeTextForCompare(res.translated)
+
       if (config.outgoingMode === 'enter-send') {
         window.setTimeout(() => {
+          if (!moduleEnabled || !document.contains(comp)) return
           const currentText = getComposerText(comp).trim()
-          const safeToSend =
-            currentText.length > 0 &&
-            currentText !== draft &&
-            (!containsChineseText(currentText) ||
-              (config.targetOutgoingLang !== 'en' && currentText === res.translated.trim()))
+          const currentNorm = normalizeTextForCompare(currentText)
+          const draftNorm = normalizeTextForCompare(draft)
+          const safeToSend = currentText.length > 0 && currentNorm !== draftNorm
           if (!safeToSend) {
             showToast('译文填入未生效，请手动确认后发送')
             return
           }
-          triggerComposerSend(comp)
-          showToast(`已译为${targetName}并发送`)
+          const sent = triggerComposerSend(comp)
+          lastTranslatedText = ''
+          lastTranslatedComp = null
+          showToast(sent ? `已译为${targetName}并发送` : '已译为英文，请按发送键确认')
         }, 60)
       } else {
         showToast(`已译为${targetName}，确认后按 Enter 发送（Cmd+Z 撤回）`)
       }
     } catch (err) {
+      if (reqId !== outgoingReqSeq || !moduleEnabled) {
+        translating = false
+        syncUi()
+        return
+      }
       translating = false
       errorText = err instanceof Error ? err.message : String(err)
       popoverOpen = true
@@ -1257,7 +1416,7 @@ export function installImTranslatorBridge(): void {
       menuEl.innerHTML = `
         <div class="wb-im-menu-head">
           <span>IM 双向翻译</span>
-          <span class="wb-im-menu-count">已译 ${noteCount} 条</span>
+          <span class="wb-im-menu-count" id="wb-im-menu-count">已译 ${noteCount} 条</span>
         </div>
         <div class="wb-im-seg-wrap">
           <div class="wb-im-seg-label">发消息模式</div>
@@ -1320,12 +1479,9 @@ export function installImTranslatorBridge(): void {
           </div>
         </details>
         <button type="button" class="wb-im-menu-btn" id="wb-im-rescan-btn">立即扫描当前消息</button>
-        ${lastIncomingError ? '<div class="wb-im-menu-err" id="wb-im-menu-err"></div>' : ''}
+        <div class="wb-im-menu-err" id="wb-im-menu-err" hidden></div>
       `
-      const errDiv = shadow.getElementById('wb-im-menu-err')
-      if (errDiv && lastIncomingError) {
-        errDiv.textContent = `异常：${lastIncomingError}`
-      }
+      updateMenuDiag()
       menuEl.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
         btn.onclick = () => {
           const next = btn.dataset.mode as ImOutgoingMode
@@ -1463,13 +1619,7 @@ export function installImTranslatorBridge(): void {
       popoverEl.hidden = true
     }
 
-    if (toastText) {
-      toastEl.hidden = false
-      toastEl.textContent = toastText
-    } else {
-      toastEl.hidden = true
-    }
-
+    syncToast()
     positionAroundComposer()
   }
 
@@ -1517,8 +1667,23 @@ export function installImTranslatorBridge(): void {
   const pendingMsgSet = new Set<HTMLElement>()
   let batchInFlight = false
 
+  const removeInjectedNoteFor = (el: HTMLElement): void => {
+    const prev = noteByMsgEl.get(el)
+    if (prev) {
+      if (document.contains(prev.noteEl)) prev.noteEl.remove()
+      noteByMsgEl.delete(el)
+    }
+    el.querySelector(':scope > [data-wb-im-injected="1"]')?.remove()
+    if (
+      el.nextElementSibling instanceof HTMLElement &&
+      el.nextElementSibling.getAttribute('data-wb-im-injected') === '1'
+    ) {
+      el.nextElementSibling.remove()
+    }
+  }
+
   const flushBatch = async (): Promise<void> => {
-    if (!config.autoTranslateIncoming || batchInFlight || pendingMsgSet.size === 0) return
+    if (!moduleEnabled || !config.autoTranslateIncoming || batchInFlight || pendingMsgSet.size === 0) return
     batchInFlight = true
     try {
       const batchEls: Array<{ el: HTMLElement; text: string }> = []
@@ -1526,7 +1691,10 @@ export function installImTranslatorBridge(): void {
         pendingMsgSet.delete(el)
         if (!document.contains(el)) continue
         const clean = extractCleanMessageText(el, selectors.ignoreInsideMessageSelector)
-        if (!shouldTranslateIncomingText(clean)) continue
+        if (!shouldTranslateIncomingText(clean)) {
+          removeInjectedNoteFor(el)
+          continue
+        }
         const existing = noteByMsgEl.get(el)
         if (existing && existing.srcText === clean && document.contains(existing.noteEl)) continue
         batchEls.push({ el, text: clean })
@@ -1551,21 +1719,23 @@ export function installImTranslatorBridge(): void {
         )) as string[]
         for (let i = 0; i < toFetch.length; i += 1) {
           const src = toFetch[i]!
-          const dst = translatedList[i]?.trim()
-          if (dst && dst !== src) {
-            if (localIncomingCache.size >= 800) {
-              const firstKey = localIncomingCache.keys().next().value
-              if (firstKey !== undefined) localIncomingCache.delete(firstKey)
-            }
-            localIncomingCache.set(src, dst)
+          const dst = translatedList[i]?.trim() ?? ''
+          if (localIncomingCache.size >= 800) {
+            const firstKey = localIncomingCache.keys().next().value
+            if (firstKey !== undefined) localIncomingCache.delete(firstKey)
           }
+          // Cache sentinel '' when unchanged so emoji/short tokens do not poll every 1.5s forever
+          localIncomingCache.set(src, dst && dst !== src ? dst : '')
         }
       }
 
       ensurePageStyles()
       for (const { el, text } of batchEls) {
         const translated = localIncomingCache.get(text)
-        if (!translated || !document.contains(el)) continue
+        if (!translated || !document.contains(el)) {
+          if (translated === '') removeInjectedNoteFor(el)
+          continue
+        }
         const dark = isDarkSurfaceForElement(el)
         const prev = noteByMsgEl.get(el)
         const existingChild = el.querySelector(':scope > [data-wb-im-injected="1"]') as HTMLElement | null
@@ -1589,14 +1759,8 @@ export function installImTranslatorBridge(): void {
           noteEl.setAttribute('data-wb-im-injected', '1')
           applyBilingualNoteStyles(noteEl, dark)
           noteEl.textContent = translated
-          const parentStyle = el.parentElement ? window.getComputedStyle(el.parentElement) : null
-          const isHorizontalFlex = Boolean(
-            parentStyle &&
-              parentStyle.display.includes('flex') &&
-              !parentStyle.flexDirection.startsWith('column'),
-          )
           const isBlockEl = ['DIV', 'P', 'SECTION', 'ARTICLE'].includes(el.tagName)
-          if (isHorizontalFlex && isBlockEl) {
+          if (isBlockEl) {
             el.appendChild(noteEl)
           } else {
             el.insertAdjacentElement('afterend', noteEl)
@@ -1605,13 +1769,18 @@ export function installImTranslatorBridge(): void {
         }
       }
       lastIncomingError = ''
-      if (settingsMenuOpen) syncUi()
+      updateMenuDiag()
     } catch (err) {
-      lastIncomingError = err instanceof Error ? err.message : String(err)
-      if (settingsMenuOpen) syncUi()
+      const msg = err instanceof Error ? err.message : String(err)
+      if (/停用/.test(msg)) {
+        applyModuleEnabledState(false)
+        return
+      }
+      lastIncomingError = msg
+      updateMenuDiag()
     } finally {
       batchInFlight = false
-      if (pendingMsgSet.size > 0 && config.autoTranslateIncoming) {
+      if (pendingMsgSet.size > 0 && moduleEnabled && config.autoTranslateIncoming) {
         scheduleScan()
       }
     }
@@ -1619,7 +1788,7 @@ export function installImTranslatorBridge(): void {
 
   const scanVisibleMessages = (): void => {
     scanTimer = null
-    if (!config.autoTranslateIncoming) return
+    if (!moduleEnabled || !config.autoTranslateIncoming) return
     applyThemeClass()
     const candidates = Array.from(
       document.querySelectorAll(selectors.messageSelector),
@@ -1634,7 +1803,14 @@ export function installImTranslatorBridge(): void {
       if (rect.width === 0 || rect.height === 0) continue
       if (rect.bottom < -240 || rect.top > vh + 240) continue
       const clean = extractCleanMessageText(el, selectors.ignoreInsideMessageSelector)
-      if (!shouldTranslateIncomingText(clean)) continue
+      if (!shouldTranslateIncomingText(clean)) {
+        removeInjectedNoteFor(el)
+        continue
+      }
+      if (localIncomingCache.get(clean) === '') {
+        removeInjectedNoteFor(el)
+        continue
+      }
       const existing = noteByMsgEl.get(el)
       if (existing && existing.srcText === clean && document.contains(existing.noteEl)) continue
       pendingMsgSet.add(el)
@@ -1645,22 +1821,60 @@ export function installImTranslatorBridge(): void {
   }
 
   const scheduleScan = (): void => {
-    if (!config.autoTranslateIncoming || scanTimer !== null) return
+    if (!moduleEnabled || !config.autoTranslateIncoming || scanTimer !== null) return
     scanTimer = window.setTimeout(scanVisibleMessages, 180)
   }
 
   const findComposerTarget = (target: EventTarget | null): HTMLElement | null => {
     if (!(target instanceof HTMLElement)) return null
-    return target.closest(selectors.composerSelector) as HTMLElement | null
+    const matched = target.closest(selectors.composerSelector) as HTMLElement | null
+    if (!matched) return null
+    if (matched.closest('[role="search"], [data-tab="3"], [aria-label*="Search" i], [aria-label*="搜索"]')) {
+      return null
+    }
+    return matched
   }
+
+  document.addEventListener(
+    'compositionend',
+    () => {
+      lastCompositionEndAt = Date.now()
+    },
+    true,
+  )
+
+  document.addEventListener(
+    'input',
+    (ev) => {
+      const comp = findComposerTarget(ev.target)
+      if (comp && lastTranslatedComp === comp) {
+        if (normalizeTextForCompare(getComposerText(comp)) !== lastTranslatedText) {
+          lastTranslatedText = ''
+          lastTranslatedComp = null
+        }
+      }
+      if (comp) {
+        positionAroundComposer()
+      }
+    },
+    true,
+  )
 
   document.addEventListener(
     'focusin',
     (ev) => {
+      if (!moduleEnabled) return
       const comp = findComposerTarget(ev.target)
       if (comp) {
         activeComposer = comp
         tripleSpace.reset()
+        composerResizeObserver?.disconnect()
+        if (typeof ResizeObserver !== 'undefined') {
+          composerResizeObserver = new ResizeObserver(() => {
+            positionAroundComposer()
+          })
+          composerResizeObserver.observe(comp)
+        }
         positionAroundComposer()
       }
     },
@@ -1715,9 +1929,17 @@ export function installImTranslatorBridge(): void {
     true,
   )
 
+  const isAutocompleteMenuOpen = (): boolean =>
+    Boolean(
+      document.querySelector(
+        '[data-qa="autocomplete_popover"], .c-texty_autocomplete, .Composer-autocomplete, [data-testid="mention-list"]',
+      ),
+    )
+
   document.addEventListener(
     'keydown',
     (ev) => {
+      if (!moduleEnabled) return
       if (popoverOpen) {
         if (ev.key === 'Escape') {
           ev.preventDefault()
@@ -1732,21 +1954,35 @@ export function installImTranslatorBridge(): void {
         }
       }
 
+      const isImeActive =
+        ev.isComposing || ev.keyCode === 229 || Date.now() - lastCompositionEndAt < 90
+
       const targetComposer = findComposerTarget(ev.target)
       if (
         !popoverOpen &&
         !bypassAutoEnter &&
-        !ev.isComposing &&
+        !isImeActive &&
         ev.key === 'Enter' &&
         !ev.shiftKey &&
         !ev.ctrlKey &&
         !ev.metaKey &&
         !ev.altKey &&
         targetComposer &&
+        !isAutocompleteMenuOpen() &&
         (config.outgoingMode === 'enter-replace' || config.outgoingMode === 'enter-send')
       ) {
         activeComposer = targetComposer
         const draft = getComposerText(targetComposer).trim()
+        const draftNorm = normalizeTextForCompare(draft)
+        if (
+          lastTranslatedComp === targetComposer &&
+          lastTranslatedText &&
+          draftNorm === lastTranslatedText
+        ) {
+          lastTranslatedText = ''
+          lastTranslatedComp = null
+          return
+        }
         if (draft && containsChineseText(draft)) {
           ev.preventDefault()
           ev.stopPropagation()
@@ -1774,13 +2010,16 @@ export function installImTranslatorBridge(): void {
 
       if (
         config.enableTripleSpace &&
+        targetComposer &&
+        !popoverOpen &&
+        !ev.repeat &&
         !ev.ctrlKey &&
         !ev.metaKey &&
         !ev.altKey
       ) {
-        const hit = tripleSpace.onKey(ev.key, ev.isComposing, Date.now())
+        const hit = tripleSpace.onKey(ev.key, isImeActive, Date.now())
         if (hit) {
-          const clean = trimTrailingTripleSpace(getComposerText(comp))
+          const clean = trimTrailingTripleSpace(getComposerText(targetComposer))
           if (clean) {
             ev.preventDefault()
             ev.stopPropagation()
@@ -1802,6 +2041,14 @@ export function installImTranslatorBridge(): void {
   )
   window.addEventListener('resize', positionAroundComposer)
 
+  const isOwnNode = (node: Node | null): boolean =>
+    Boolean(
+      node instanceof HTMLElement &&
+        (node.id === 'wb-im-translator-host' ||
+          node.getAttribute('data-wb-im-injected') === '1' ||
+          node.closest('#wb-im-translator-host, [data-wb-im-injected="1"]')),
+    )
+
   const mount = (): void => {
     if (!document.getElementById('wb-im-translator-host')) {
       document.documentElement.appendChild(host)
@@ -1811,26 +2058,57 @@ export function installImTranslatorBridge(): void {
     syncUi()
     scheduleScan()
 
-    const observer = new MutationObserver((mutations) => {
-      const touchesOwn = mutations.every(
-        (m) =>
-          (m.target instanceof HTMLElement &&
-            (m.target.id === 'wb-im-translator-host' ||
-              Boolean(m.target.closest('[data-wb-im-injected="1"]')))) ||
-          false,
-      )
-      if (!touchesOwn) {
+    scanObserver?.disconnect()
+    scanObserver = new MutationObserver((mutations) => {
+      if (!moduleEnabled || !config.autoTranslateIncoming) return
+      const touchesOwnOnly = mutations.every((m) => {
+        if (isOwnNode(m.target) || (m.target instanceof Text && isOwnNode(m.target.parentNode))) {
+          return true
+        }
+        if (m.type === 'childList') {
+          const addedAllOwn = Array.from(m.addedNodes).every((n) => isOwnNode(n))
+          const removedAllOwn = Array.from(m.removedNodes).every((n) => isOwnNode(n))
+          return addedAllOwn && removedAllOwn && (m.addedNodes.length > 0 || m.removedNodes.length > 0)
+        }
+        return false
+      })
+      if (!touchesOwnOnly) {
         scheduleScan()
+        if (activeComposer && !document.contains(activeComposer)) {
+          activeComposer = null
+          positionAroundComposer()
+        }
       }
     })
     if (document.documentElement) {
-      observer.observe(document.documentElement, { childList: true, subtree: true, characterData: true })
+      scanObserver.observe(document.documentElement, { childList: true, subtree: true })
     }
-    window.setInterval(() => {
-      if (config.autoTranslateIncoming && document.visibilityState === 'visible') {
+    if (scanIntervalId !== null) window.clearInterval(scanIntervalId)
+    scanIntervalId = window.setInterval(() => {
+      if (moduleEnabled && config.autoTranslateIncoming && document.visibilityState === 'visible') {
         scheduleScan()
       }
     }, 1500)
+    ipcRenderer.on(
+      TAB_IM_STATE_SYNC_CHANNEL,
+      (_ev, payload: { enabled?: boolean; config?: Partial<ImRuntimeConfig> }) => {
+        if (payload && typeof payload === 'object') {
+          applyModuleEnabledState(payload.enabled !== false, payload.config)
+        }
+      },
+    )
+    window.addEventListener(
+      'pagehide',
+      () => {
+        scanObserver?.disconnect()
+        composerResizeObserver?.disconnect()
+        if (scanIntervalId !== null) {
+          window.clearInterval(scanIntervalId)
+          scanIntervalId = null
+        }
+      },
+      { once: true },
+    )
     void refreshConfig()
   }
 

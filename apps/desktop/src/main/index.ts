@@ -301,6 +301,10 @@ async function bootstrap(): Promise<void> {
     onEnable: () => proxyService.setSuspended(false),
     onDisable: () => proxyService.setSuspended(true),
   })
+  moduleRegistry.registerHooks('ai-assistant', {
+    onEnable: () => agentService.setSuspended(false),
+    onDisable: () => agentService.setSuspended(true),
+  })
   moduleRegistry.registerHooks('page-translate', {
     onConfigChange: async (cfg) => {
       const nextLang = typeof cfg.defaultTargetLang === 'string' ? cfg.defaultTargetLang : currentSettings.translateTargetLang
@@ -319,6 +323,26 @@ async function bootstrap(): Promise<void> {
         await storage.saveSettings(currentSettings)
         kernel.events.emit('settings:updated', { settings: currentSettings })
       }
+    },
+  })
+  moduleRegistry.registerHooks('im-translator', {
+    onEnable: (cfg) => {
+      windowManager.broadcastImStateSync({
+        enabled: true,
+        config: resolveImRuntimeConfig(cfg) as unknown as Record<string, unknown>,
+      })
+    },
+    onDisable: () => {
+      windowManager.broadcastImStateSync({
+        enabled: false,
+        config: resolveImRuntimeConfig(moduleRegistry.getConfig('im-translator')) as unknown as Record<string, unknown>,
+      })
+    },
+    onConfigChange: (cfg) => {
+      windowManager.broadcastImStateSync({
+        enabled: moduleRegistry.isEnabled('im-translator'),
+        config: resolveImRuntimeConfig(cfg) as unknown as Record<string, unknown>,
+      })
     },
   })
   await moduleRegistry.init()
@@ -408,15 +432,31 @@ async function bootstrap(): Promise<void> {
     .use(agentService)
     .use(updateService)
 
+  if (!moduleRegistry.isEnabled('chrome-extensions')) {
+    await extensionService.setSuspended(true)
+  }
+  if (!moduleRegistry.isEnabled('proxy-manager')) {
+    await proxyService.setSuspended(true)
+  }
+  if (!moduleRegistry.isEnabled('ai-assistant')) {
+    await agentService.setSuspended(true)
+  }
   const { backgroundReady } = await kernel.startWithDeferredBackground(3)
-  void backgroundReady.then(async () => {
-    if (!moduleRegistry.isEnabled('chrome-extensions')) {
-      await extensionService.setSuspended(true)
-    }
-    if (!moduleRegistry.isEnabled('proxy-manager')) {
-      await proxyService.setSuspended(true)
-    }
-  })
+  void backgroundReady
+    .then(async () => {
+      if (!moduleRegistry.isEnabled('chrome-extensions')) {
+        await extensionService.setSuspended(true)
+      }
+      if (!moduleRegistry.isEnabled('proxy-manager')) {
+        await proxyService.setSuspended(true)
+      }
+      if (!moduleRegistry.isEnabled('ai-assistant')) {
+        await agentService.setSuspended(true)
+      }
+    })
+    .catch((err) => {
+      console.warn('[Kernel] background startup warning:', err instanceof Error ? err.message : String(err))
+    })
 
   app.on('render-process-gone', (_event, wc, details) => {
     if (details.reason === 'clean-exit') return
@@ -1583,7 +1623,13 @@ function registerIpcHandlers(deps: {
   )
   ipcMain.on(
     IPC_CHANNELS.MEETING_INJECT_PCM,
-    (_e, pcmBase64: unknown, sampleRate: unknown) => {
+    (event, pcmBase64: unknown, sampleRate: unknown) => {
+      if (!windowManager.isTrustedChromeSender(event.sender, event.senderFrame)) {
+        return
+      }
+      if (!moduleRegistry.isEnabled('meeting-copilot')) {
+        return
+      }
       if (typeof pcmBase64 !== 'string' || pcmBase64.length === 0 || pcmBase64.length > 2 * 1024 * 1024) {
         return
       }
@@ -1600,15 +1646,18 @@ function registerIpcHandlers(deps: {
 
   ipcMain.on(IPC_CHANNELS.TAB_MEETING_CAPTION, (event, rawPayload: unknown) => {
     try {
+      if (!moduleRegistry.isEnabled('meeting-copilot')) return
       if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return
+      const senderUrl = event.sender.getURL()
+      if (!/^https:\/\/meet\.google\.com\//i.test(senderUrl)) return
       const tab = windowManager.findTabByWebContentsId(event.sender.id)
       if (!tab || !rawPayload || typeof rawPayload !== 'object') return
-      const payload = rawPayload as { speaker?: unknown; text?: unknown; url?: unknown }
+      const payload = rawPayload as { speaker?: unknown; text?: unknown }
       if (typeof payload.text !== 'string') return
       meetingCopilotService.handleTabCaption(tab.tabId, tab.workspaceId, {
         speaker: typeof payload.speaker === 'string' ? payload.speaker.slice(0, 80) : '对方',
         text: payload.text.slice(0, 2000),
-        url: typeof payload.url === 'string' ? payload.url.slice(0, 1024) : tab.url,
+        url: senderUrl.slice(0, 1024),
       })
     } catch {
       // Ignore malformed tab caption event
@@ -1617,7 +1666,10 @@ function registerIpcHandlers(deps: {
 
   ipcMain.on(IPC_CHANNELS.TAB_MEETING_STATUS, (event, rawPayload: unknown) => {
     try {
+      if (!moduleRegistry.isEnabled('meeting-copilot')) return
       if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) return
+      const senderUrl = event.sender.getURL()
+      if (!/^https:\/\/meet\.google\.com\//i.test(senderUrl)) return
       const tab = windowManager.findTabByWebContentsId(event.sender.id)
       if (!tab || !rawPayload || typeof rawPayload !== 'object') return
       const p = rawPayload as Record<string, unknown>
@@ -1627,7 +1679,7 @@ function registerIpcHandlers(deps: {
         captionsDetected: Boolean(p.captionsDetected),
         aiSpeaking: Boolean(p.aiSpeaking),
         realMicMutedByCopilot: Boolean(p.realMicMutedByCopilot),
-        url: typeof p.url === 'string' ? p.url.slice(0, 1024) : tab.url,
+        url: senderUrl.slice(0, 1024),
       })
     } catch {
       // Ignore malformed status event

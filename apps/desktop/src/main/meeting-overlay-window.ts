@@ -32,7 +32,10 @@ export class MeetingOverlayWindow {
     const ses = session.defaultSession
     const isAllowed = (webContents: WebContents | null | undefined, permission: string): boolean => {
       if (!webContents || webContents.isDestroyed()) return false
-      if (permission !== 'media' && permission !== 'audioCapture') return false
+      const isClipboard =
+        permission === 'clipboard-sanitized-write' || permission === 'clipboard-read'
+      const isAudio = permission === 'media' || permission === 'audioCapture'
+      if (!isClipboard && !isAudio) return false
       if (this.options.isTrustedChrome?.(webContents)) return true
       return Boolean(this.win && !this.win.isDestroyed() && webContents.id === this.win.webContents.id)
     }

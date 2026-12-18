@@ -4654,6 +4654,7 @@ html.wb-meeting-overlay-surface #root {
 .wb-update-remind-banner__desc {
   font-size: 12px;
   line-height: 1.45;
+  white-space: pre-wrap;
   color: var(--wb-sys-color-on-surface-variant);
 }
 

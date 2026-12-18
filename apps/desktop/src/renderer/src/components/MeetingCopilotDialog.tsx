@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   Captions,
   Check,
@@ -349,9 +349,15 @@ export function MeetingCopilotDialog({
   const [savingModels, setSavingModels] = useState(false)
   const [testingConn, setTestingConn] = useState(false)
   const [testResult, setTestResult] = useState<MeetingTestConnectionResult | null>(null)
+  const wasOpenRef = useRef(false)
 
   useEffect(() => {
-    if (!open) return
+    if (!open) {
+      wasOpenRef.current = false
+      return
+    }
+    if (wasOpenRef.current) return
+    wasOpenRef.current = true
     setBusyStep(null)
     setSummaryBusy(false)
     setTestResult(null)

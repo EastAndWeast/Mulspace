@@ -79,7 +79,9 @@ export function FeedbackDialog({
         title: title.trim(),
         description: description.trim(),
         ...(contact.trim() ? { contact: contact.trim() } : {}),
-        ...(hasHttpTabUrl && includePageUrl && activeTabUrl ? { pageUrl: activeTabUrl } : {}),
+        ...(hasHttpTabUrl && includePageUrl && activeTabUrl
+          ? { pageUrl: activeTabUrl.slice(0, 4096) }
+          : {}),
         includeCrashLog: Boolean(diagnostics?.hasCrashLog && includeCrashLog),
       })
       setSubmitted(res)

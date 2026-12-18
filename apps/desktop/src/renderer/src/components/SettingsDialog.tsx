@@ -19,6 +19,7 @@ export interface SettingsDialogProps {
   themes: ThemeManifest[]
   memorySummary: TabMemorySummary
   updateState: UpdateState
+  extensionsEnabled?: boolean
   onClose: () => void
   onUpdateSettings: (patch: Partial<AppSettings>) => Promise<void>
   onSweepMemory: () => Promise<void>
@@ -35,6 +36,7 @@ export function SettingsDialog({
   themes,
   memorySummary,
   updateState,
+  extensionsEnabled = true,
   onClose,
   onUpdateSettings,
   onSweepMemory,
@@ -227,15 +229,17 @@ export function SettingsDialog({
           >
             打开市场
           </Button>
-          <Button
-            variant="tonal"
-            onClick={() => {
-              onClose()
-              onOpenChromeWebStore()
-            }}
-          >
-            Chrome 商店
-          </Button>
+          {extensionsEnabled ? (
+            <Button
+              variant="tonal"
+              onClick={() => {
+                onClose()
+                onOpenChromeWebStore()
+              }}
+            >
+              Chrome 商店
+            </Button>
+          ) : null}
         </div>
       </div>
 

@@ -49,4 +49,37 @@ describe('translate-service', () => {
     expect(requestCount).toBe(1)
     expect(outputs).toEqual(['你好', '   ', '世界', '你好'])
   })
+
+  it('rejects HTTP 200 MyMemory error strings and handles fullwidth batch brackets', async () => {
+    await expect(
+      translateSingleText('Hello team', 'zh-CN', async (url) => {
+        if (url.includes('translate.googleapis.com')) {
+          throw new Error('blocked')
+        }
+        expect(url).not.toContain('autodetect')
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            responseStatus: 403,
+            responseData: {
+              translatedText: "'AUTODETECT' IS AN INVALID SOURCE LANGUAGE",
+            },
+          }),
+        }
+      }),
+    ).rejects.toThrow('翻译服务连接失败')
+
+    let calls = 0
+    const batchOut = await translateTexts(['First line', 'Second line'], 'zh-CN', async () => {
+      calls++
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [[['第一行 【【 WB_SEG_9482 】】 第二行']]],
+      }
+    })
+    expect(calls).toBe(1)
+    expect(batchOut).toEqual(['第一行', '第二行'])
+  })
 })

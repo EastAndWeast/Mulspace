@@ -149,37 +149,33 @@ export async function synthesizeOpenAiTts(
   model = 'tts-1',
 ): Promise<MeetingTtsPreviewResult> {
   const base = (provider.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
-  const openAiVoice = ['alloy', 'echo', 'fable', 'onyx', 'nova', 'shimmer'].includes(voice)
-    ? voice
-    : 'alloy'
-  try {
-    const res = await fetchFn(`${base}/audio/speech`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
-      },
-      body: JSON.stringify({
-        model: model.trim() || 'tts-1',
-        input: text.slice(0, 2000),
-        voice: openAiVoice,
-        response_format: 'mp3',
-      }),
-      signal: createAbortSignal(15_000),
-    })
-    if (res.ok) {
-      const buf = Buffer.from(await res.arrayBuffer())
-      if (buf.byteLength > 128) {
-        return {
-          audioBase64: buf.toString('base64'),
-          mimeType: 'audio/mpeg',
-        }
-      }
-    }
-  } catch {
-    // Fall back silently to free TTS so live meeting speech never gets stuck
+  const openAiVoice = voice.trim() || 'alloy'
+  const res = await fetchFn(`${base}/audio/speech`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+    },
+    body: JSON.stringify({
+      model: model.trim() || 'tts-1',
+      input: text.slice(0, 2000),
+      voice: openAiVoice,
+      response_format: 'mp3',
+    }),
+    signal: createAbortSignal(15_000),
+  })
+  if (!res.ok) {
+    const snippet = await res.text().catch(() => '')
+    throw new Error(`TTS 请求失败 (${res.status}): ${snippet.slice(0, 200)}`)
   }
-  return synthesizeEnglishFreeTts(text, { voice, fetchFn })
+  const buf = Buffer.from(await res.arrayBuffer())
+  if (buf.byteLength <= 128) {
+    throw new Error('TTS 返回音频为空或格式异常')
+  }
+  return {
+    audioBase64: buf.toString('base64'),
+    mimeType: 'audio/mpeg',
+  }
 }
 
 function buildContextLines(history: MeetingTranscriptEntry[]): string {

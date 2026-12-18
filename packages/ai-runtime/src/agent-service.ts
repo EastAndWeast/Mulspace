@@ -247,6 +247,7 @@ export class AgentService implements IKernelModule, IAgentRuntime {
   private readonly skillRegistry: SkillRegistry
   private readonly mcpClient = new McpClientManager()
   private readonly mcpServer: BrowserMcpServer
+  private suspended = false
   private readonly cancelledTasks = new Set<string>()
   private readonly pendingConfirmations = new Map<string, PendingToolConfirmation>()
   private readonly pendingTakeoverResumes = new Map<string, PendingTakeoverResume>()
@@ -399,7 +400,9 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     await this.skillRegistry.reloadFromDisk()
     this.mcpClient.setServers(state.mcpServers)
     await this.loadPersistedSessions()
-    await this.mcpServer.start()
+    if (!this.suspended) {
+      await this.mcpServer.start()
+    }
 
     ctx.events.on('workspace:deleted', ({ workspaceId }) => {
       this.workspaceSessions.delete(workspaceId)
@@ -414,6 +417,16 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     this.pendingConfirmations.clear()
     await Promise.allSettled(Array.from(this.persistChains.values()))
     await this.mcpServer.stop()
+  }
+
+  async setSuspended(suspended: boolean): Promise<void> {
+    if (this.suspended === suspended) return
+    this.suspended = suspended
+    if (suspended) {
+      await this.mcpServer.stop()
+    } else if (this.ctx) {
+      await this.mcpServer.start()
+    }
   }
 
   getMessages(workspaceId: WorkspaceId): AgentMessage[] {

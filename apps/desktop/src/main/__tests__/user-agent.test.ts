@@ -373,5 +373,23 @@ describe('Google Sign-In UA compatibility helpers', () => {
     )
     expect(onGoogleSub['User-Agent']).toContain('Firefox/136.0')
     expect(onGoogleSub['Sec-CH-UA']).toBeUndefined()
+
+    // In-flight 302 redirect from accounts.google.com carrying Firefox UA must restore Chrome UA
+    const onRedirectRestoreUa = applyRequestUserAgentAndClientHints(
+      {
+        'User-Agent':
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:136.0) Gecko/20100101 Firefox/136.0',
+        'Sec-CH-UA': '"Chromium";v="146"',
+      },
+      winChromeUa,
+      hints,
+      {
+        requestUrl: 'https://meet.google.com/new',
+        referrer: 'https://accounts.google.com/',
+        resourceType: 'mainFrame',
+      },
+    )
+    expect(onRedirectRestoreUa['User-Agent']).toBe(winChromeUa)
+    expect(onRedirectRestoreUa['Sec-CH-UA']).toContain('Google Chrome')
   })
 })

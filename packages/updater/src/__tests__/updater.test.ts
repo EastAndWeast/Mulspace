@@ -47,6 +47,13 @@ describe('updater', () => {
     ]
     expect(matchReleaseAsset(withZip, 'darwin', 'arm64')?.name).toBe('Mulspace-0.2.0-mac-arm64.zip')
     expect(matchReleaseAsset(withZip, 'darwin', 'x64')?.name).toBe('Mulspace-0.2.0-mac-x64.zip')
+
+    // Ensure macOS x64 ignores a Windows x64 zip even if listed first
+    const winZipFirst = [
+      { name: 'Mulspace-1.0.35-win-x64.zip', downloadUrl: 'https://example.com/win-x64.zip', sizeBytes: 100 },
+      { name: 'Mulspace-1.0.35-mac-x64.dmg', downloadUrl: 'https://example.com/mac-x64.dmg', sizeBytes: 100 },
+    ]
+    expect(matchReleaseAsset(winZipFirst, 'darwin', 'x64')?.name).toBe('Mulspace-1.0.35-mac-x64.dmg')
   })
 
   it('validates update download URLs and asset filenames strictly', () => {

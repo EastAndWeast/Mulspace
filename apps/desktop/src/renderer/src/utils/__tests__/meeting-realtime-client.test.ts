@@ -19,6 +19,10 @@ describe('meeting-realtime-client helpers', () => {
     expect(pcm.length).toBe(160)
     const b64 = int16ToBase64(pcm)
     expect(Buffer.from(b64, 'base64').byteLength).toBe(320)
+
+    // Upsamples 16kHz headset input cleanly to 24kHz for OpenAI Realtime
+    const up = downsampleFloat32ToInt16Pcm(new Float32Array(160).fill(0.25), 16000, 24000)
+    expect(up.length).toBe(240)
   })
 
   it('builds Gemini Live setup payload, URL with key, and parses audio/transcription server messages', () => {
@@ -79,12 +83,32 @@ describe('meeting-realtime-client helpers', () => {
     }
     const zhipuSession = buildOpenAiRealtimeSessionUpdate(zhipuCfg, 'technical') as {
       type: string
-      session: { model?: string; voice: string; input_audio_format: string }
+      session: {
+        model?: string
+        voice: string
+        input_audio_format: string
+        output_audio_format: string
+        beta_fields?: Record<string, string>
+      }
     }
     expect(zhipuSession.type).toBe('session.update')
-    expect(zhipuSession.session.model).toBe('glm-realtime')
+    expect(zhipuSession.session.model).toBeUndefined()
     expect(zhipuSession.session.voice).toBe('tongtong')
     expect(zhipuSession.session.input_audio_format).toBe('pcm16')
+    expect(zhipuSession.session.output_audio_format).toBe('pcm')
+    expect(zhipuSession.session.beta_fields).toEqual({ chat_mode: 'audio', tts_source: 'e2e' })
+
+    const openAiSession = buildOpenAiRealtimeSessionUpdate(
+      {
+        provider: 'openai-realtime',
+        endpoint: 'wss://api.openai.com/v1/realtime',
+        model: 'gpt-realtime-mini',
+        voice: 'alloy',
+      },
+      'business',
+    ) as { session: { model?: string; output_audio_format: string } }
+    expect(openAiSession.session.model).toBeUndefined()
+    expect(openAiSession.session.output_audio_format).toBe('pcm16')
 
     expect(
       buildRealtimeSocketUrl({
