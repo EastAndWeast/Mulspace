@@ -354,6 +354,10 @@ export const IPC_CHANNELS = {
   TAB_MEETING_CAPTION: 'wb:tab:meeting-caption',
   TAB_MEETING_STATUS: 'wb:tab:meeting-status',
   TAB_MEETING_COMMAND: 'wb:tab:meeting-command',
+  TAB_IM_GET_CONFIG: 'wb:tab:im-get-config',
+  TAB_IM_UPDATE_CONFIG: 'wb:tab:im-update-config',
+  TAB_IM_TRANSLATE_BATCH: 'wb:tab:im-translate-batch',
+  TAB_IM_TRANSLATE_OUTGOING: 'wb:tab:im-translate-outgoing',
 } as const
 
 export interface BrowserApi {

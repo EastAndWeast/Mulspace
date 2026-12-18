@@ -1389,6 +1389,10 @@ export class MeetingCopilotService {
     })
   }
 
+  getDedicatedTranslateProvider(): LLMProviderConfig | null {
+    return this.pickDedicatedTranslateProvider()
+  }
+
   private pickDedicatedTranslateProvider(): LLMProviderConfig | null {
     const api = this.config.translateApi
     if (!api) return null

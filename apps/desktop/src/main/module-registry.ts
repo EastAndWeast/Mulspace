@@ -196,6 +196,95 @@ export const BUILTIN_FEATURE_MANIFESTS: FeatureModuleManifest[] = [
       },
     ],
   },
+  {
+    id: 'im-translator',
+    name: 'IM 聊天双向翻译',
+    version: '1.0.0',
+    kind: 'builtin-feature',
+    category: 'productivity',
+    description:
+      'Slack / Telegram / WhatsApp 网页版自动接收双语消息气泡 + 输入框原位中译英（支持 3 连空格、快捷键 Cmd/Ctrl+Shift+E 与悬浮按钮）。',
+    mountPoints: ['Slack / Telegram / WhatsApp 网页版', '聊天输入框原位中译英'],
+    defaultEnabled: true,
+    configSchema: [
+      {
+        key: 'autoTranslateIncoming',
+        label: '自动在收到的英文消息下方显示中文译文',
+        type: 'boolean',
+        defaultValue: true,
+      },
+      {
+        key: 'outgoingMode',
+        label: '发消息中译英模式',
+        description: '默认开启「回车中→英」：输入中文按 Enter 先译为英文，再按 Enter 发送。',
+        type: 'select',
+        defaultValue: 'enter-replace',
+        options: [
+          { value: 'enter-replace', label: '回车中→英（按 Enter 变英文，再按 Enter 发送）' },
+          { value: 'enter-send', label: '回车直发英文（按 Enter 自动译为英文并发送）' },
+          { value: 'manual', label: '手动翻译（Enter 原样发中文，3空格/快捷键转英文）' },
+        ],
+      },
+      {
+        key: 'targetOutgoingLang',
+        label: '回复客户的默认目标语言',
+        type: 'select',
+        defaultValue: 'en',
+        options: [
+          { value: 'en', label: 'English（英文）' },
+          { value: 'ja', label: '日本語' },
+          { value: 'ko', label: '한국어' },
+        ],
+      },
+      {
+        key: 'tone',
+        label: '回复英文表达语气',
+        type: 'select',
+        defaultValue: 'business',
+        options: [
+          { value: 'business', label: '商务专业' },
+          { value: 'concise', label: '简洁直白' },
+          { value: 'friendly', label: '友好礼貌' },
+        ],
+      },
+      {
+        key: 'engine',
+        label: '回复中译英引擎策略',
+        description: '看消息默认走免费高速通道；发消息在“智能优选”下优先调用已配置 AI 润色。',
+        type: 'select',
+        defaultValue: 'auto',
+        options: [
+          { value: 'auto', label: '智能优选（有 Key 用 AI，无 Key 免费）' },
+          { value: 'free', label: '仅免费通道' },
+          { value: 'ai', label: '强制 AI 上下文润色' },
+        ],
+      },
+      {
+        key: 'directReplace',
+        label: '译后直接替换输入框内容（免弹窗确认）',
+        type: 'boolean',
+        defaultValue: false,
+      },
+      {
+        key: 'enableTripleSpace',
+        label: '启用连按 3 次空格触发中译英',
+        type: 'boolean',
+        defaultValue: true,
+      },
+      {
+        key: 'enableShortcut',
+        label: '启用快捷键 Cmd/Ctrl + Shift + E 触发',
+        type: 'boolean',
+        defaultValue: true,
+      },
+      {
+        key: 'showFloatingButton',
+        label: '在聊天输入框旁显示「译」悬浮触发按钮',
+        type: 'boolean',
+        defaultValue: true,
+      },
+    ],
+  },
 ]
 
 const MANIFEST_BY_ID = new Map<BuiltinFeatureModuleId, FeatureModuleManifest>(
@@ -400,6 +489,7 @@ export class FeatureModuleRegistry {
       passwordCapture: pwEnabled && capturePrompt,
       passwordAutofill: pwEnabled && inlineAutofill,
       meetingCopilot: this.isEnabled('meeting-copilot'),
+      imTranslator: this.isEnabled('im-translator'),
     }
   }
 

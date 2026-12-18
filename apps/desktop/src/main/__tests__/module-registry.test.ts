@@ -71,6 +71,7 @@ describe('FeatureModuleRegistry', () => {
       passwordCapture: true,
       passwordAutofill: false,
       meetingCopilot: true,
+      imTranslator: true,
     })
 
     // Turn on Pure Mode -> disables every module & turns off preload flags
@@ -82,6 +83,7 @@ describe('FeatureModuleRegistry', () => {
       passwordCapture: false,
       passwordAutofill: false,
       meetingCopilot: false,
+      imTranslator: false,
     })
 
     // Reload from disk while in Pure Mode -> stays in Pure Mode
@@ -99,6 +101,7 @@ describe('FeatureModuleRegistry', () => {
       passwordCapture: true,
       passwordAutofill: false,
       meetingCopilot: true,
+      imTranslator: true,
     })
   })
 

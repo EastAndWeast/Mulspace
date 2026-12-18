@@ -8,6 +8,7 @@ import type {
   TabPreloadModuleFlags,
   WebNotificationPermissionState,
 } from '@wb/contracts'
+import { installImTranslatorBridge } from './im-translator.js'
 
 const TAB_PASSWORD_CANDIDATE_CHANNEL: typeof IPC_CHANNELS.TAB_PASSWORD_CANDIDATE =
   'wb:tab:password-candidate'
@@ -33,6 +34,7 @@ if (window === window.top) {
     passwordCapture: true,
     passwordAutofill: true,
     meetingCopilot: true,
+    imTranslator: true,
     disableWebAuthn: false,
   }
   try {
@@ -42,11 +44,15 @@ if (window === window.top) {
         passwordCapture: raw.passwordCapture !== false,
         passwordAutofill: raw.passwordAutofill !== false,
         meetingCopilot: raw.meetingCopilot !== false,
+        imTranslator: raw.imTranslator !== false,
         disableWebAuthn: raw.disableWebAuthn === true,
       }
     }
   } catch {
     // Keep safe defaults if sync channel is unavailable
+  }
+  if (preloadModuleFlags.imTranslator) {
+    installImTranslatorBridge()
   }
 
   let lastKey = ''

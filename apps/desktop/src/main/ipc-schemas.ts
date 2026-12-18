@@ -957,6 +957,7 @@ const VALID_BUILTIN_MODULE_IDS = new Set<BuiltinFeatureModuleId>([
   'multab-todo',
   'chrome-extensions',
   'meeting-copilot',
+  'im-translator',
 ])
 
 export function assertBuiltinModuleId(raw: unknown): BuiltinFeatureModuleId {

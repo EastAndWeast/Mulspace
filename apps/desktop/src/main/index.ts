@@ -79,6 +79,7 @@ import {
   assertFiniteInt,
   assertOptionalBoolean,
   assertOptionalString,
+  assertPlainObject,
   assertSafeId,
   assertString,
   assertStringArray,
@@ -127,6 +128,12 @@ import { translateSingleText } from './translate-service.js'
 import { createElectronNetFetch } from './electron-net-fetch.js'
 import { getFeedbackDiagnostics, submitFeedback } from './feedback-service.js'
 import { FeatureModuleRegistry } from './module-registry.js'
+import {
+  ImTranslateService,
+  isSupportedImUrl,
+  resolveImRuntimeConfig,
+  sanitizeImConfigPatch,
+} from './im-translate-service.js'
 import { MeetingCopilotService } from './meeting-copilot-service.js'
 import { MeetingOverlayWindow } from './meeting-overlay-window.js'
 import { installDownloadedUpdate } from './update-installer.js'
@@ -1485,6 +1492,7 @@ function registerIpcHandlers(deps: {
         passwordCapture: true,
         passwordAutofill: true,
         meetingCopilot: true,
+        imTranslator: true,
         disableWebAuthn,
       }
     }
@@ -1624,6 +1632,111 @@ function registerIpcHandlers(deps: {
     } catch {
       // Ignore malformed status event
     }
+  })
+
+  const imTranslateService = new ImTranslateService()
+  const requireImTabContext = (event: Electron.IpcMainInvokeEvent) => {
+    if (!event.senderFrame || event.senderFrame !== event.sender.mainFrame) {
+      throw new Error('仅支持在主框架内调用 IM 翻译')
+    }
+    const tab = windowManager.findTabByWebContentsId(event.sender.id)
+    const senderUrl = event.sender.getURL()
+    if (!tab || !isSupportedImUrl(senderUrl)) {
+      throw new Error('当前页面不在 Slack / Telegram / WhatsApp 白名单内')
+    }
+    if (!moduleRegistry.isEnabled('im-translator')) {
+      throw new Error('IM 聊天双向翻译模块当前已在功能市场停用')
+    }
+    return tab
+  }
+  const pickImLlmProvider = () => {
+    const dedicated = meetingCopilotService.getDedicatedTranslateProvider()
+    if (dedicated) return dedicated
+    const providers = currentSettings.llmProviders ?? []
+    const enabled = providers.filter((p) => p.enabled && (Boolean(p.apiKey?.trim()) || p.kind === 'ollama'))
+    return enabled.find((p) => p.id === currentSettings.activeLlmProviderId) ?? enabled[0] ?? null
+  }
+
+  rawHandle(IPC_CHANNELS.TAB_IM_GET_CONFIG, (event) => {
+    requireImTabContext(event)
+    return resolveImRuntimeConfig(moduleRegistry.getConfig('im-translator'))
+  })
+  rawHandle(IPC_CHANNELS.TAB_IM_UPDATE_CONFIG, async (event, rawPatch: unknown) => {
+    requireImTabContext(event)
+    const patch = sanitizeImConfigPatch(rawPatch)
+    const nextState = await moduleRegistry.updateConfig('im-translator', patch)
+    const updated = nextState.modules.find((m) => m.manifest.id === 'im-translator')
+    return resolveImRuntimeConfig(updated?.config)
+  })
+  rawHandle(
+    IPC_CHANNELS.TAB_IM_TRANSLATE_BATCH,
+    async (event, rawTexts: unknown, rawTargetLang: unknown) => {
+      const tab = requireImTabContext(event)
+      if (!Array.isArray(rawTexts)) {
+        throw new Error('IM 批量翻译参数必须是文本数组')
+      }
+      const texts = rawTexts
+        .slice(0, 30)
+        .filter((item): item is string => typeof item === 'string')
+        .map((item) => item.slice(0, 1600))
+      const targetLang =
+        typeof rawTargetLang === 'string' && rawTargetLang.trim()
+          ? rawTargetLang.trim().slice(0, 16)
+          : 'zh-CN'
+      if (!app.isPackaged) {
+        console.log(`[IM-Translator] incoming batch: ${texts.length} item(s) -> ${targetLang}`)
+      }
+      try {
+        const res = await imTranslateService.translateIncomingBatch(
+          texts,
+          targetLang,
+          windowManager.createWorkspaceFetch(tab.workspaceId),
+        )
+        if (!app.isPackaged) {
+          console.log(`[IM-Translator] incoming translated: ${res.length} item(s)`)
+        }
+        return res
+      } catch (err) {
+        if (!app.isPackaged) {
+          console.warn(
+            `[IM-Translator] incoming batch failed:`,
+            err instanceof Error ? err.message : String(err),
+          )
+        }
+        throw err
+      }
+    },
+  )
+  rawHandle(IPC_CHANNELS.TAB_IM_TRANSLATE_OUTGOING, (event, rawPayload: unknown) => {
+    const tab = requireImTabContext(event)
+    const obj = assertPlainObject(rawPayload, 'imOutgoingTranslate')
+    const cfg = resolveImRuntimeConfig(moduleRegistry.getConfig('im-translator'))
+    const text = assertString(obj.text, 'imOutgoing.text', { maxLen: 2000 })
+    const targetLang =
+      typeof obj.targetLang === 'string' && ['en', 'ja', 'ko'].includes(obj.targetLang)
+        ? obj.targetLang
+        : cfg.targetOutgoingLang
+    const tone =
+      obj.tone === 'business' || obj.tone === 'concise' || obj.tone === 'friendly'
+        ? obj.tone
+        : cfg.tone
+    const engine =
+      obj.engine === 'auto' || obj.engine === 'free' || obj.engine === 'ai'
+        ? obj.engine
+        : cfg.engine
+    const recentContext = Array.isArray(obj.recentContext)
+      ? (obj.recentContext as unknown[])
+          .slice(0, 6)
+          .filter((item): item is string => typeof item === 'string')
+          .map((item) => item.slice(0, 400))
+      : undefined
+    return imTranslateService.translateOutgoing(
+      { text, targetLang, tone, engine, recentContext },
+      {
+        fetchFn: windowManager.createWorkspaceFetch(tab.workspaceId),
+        llmProvider: pickImLlmProvider(),
+      },
+    )
   })
 
   // Multab Website Workbench & 6-Digit Sync

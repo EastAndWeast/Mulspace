@@ -7,6 +7,7 @@ export type BuiltinFeatureModuleId =
   | 'multab-todo'
   | 'chrome-extensions'
   | 'meeting-copilot'
+  | 'im-translator'
 
 export type FeatureModuleKind =
   | 'builtin-feature'
@@ -72,5 +73,6 @@ export interface TabPreloadModuleFlags {
   passwordCapture: boolean
   passwordAutofill: boolean
   meetingCopilot: boolean
+  imTranslator: boolean
   disableWebAuthn?: boolean
 }

@@ -1,0 +1,144 @@
+import { describe, expect, it, vi } from 'vitest'
+import type { LLMProviderConfig } from '@wb/contracts'
+import {
+  ImTranslateService,
+  isSupportedImUrl,
+  resolveImRuntimeConfig,
+  sanitizeImConfigPatch,
+} from '../im-translate-service.js'
+
+describe('ImTranslateService', () => {
+  it('validates IM platform whitelist URLs and config patches strictly', () => {
+    expect(isSupportedImUrl('https://app.slack.com/client/T1/C1')).toBe(true)
+    expect(isSupportedImUrl('https://web.telegram.org/k/')).toBe(true)
+    expect(isSupportedImUrl('https://web.whatsapp.com/')).toBe(true)
+    expect(isSupportedImUrl('https://evil.slack.com.attacker.test/')).toBe(false)
+    expect(isSupportedImUrl('http://app.slack.com/client/T1/C1')).toBe(false)
+
+    expect(resolveImRuntimeConfig(undefined).outgoingMode).toBe('enter-replace')
+
+    expect(
+      sanitizeImConfigPatch({
+        tone: 'friendly',
+        outgoingMode: 'enter-send',
+        directReplace: true,
+        targetOutgoingLang: 'en',
+        ignoredField: 'nope',
+      }),
+    ).toEqual({
+      tone: 'friendly',
+      outgoingMode: 'enter-send',
+      directReplace: true,
+      targetOutgoingLang: 'en',
+    })
+
+    expect(sanitizeImConfigPatch({ outgoingMode: 'invalid-mode' })).toEqual({})
+  })
+
+  it('deduplicates and caches incoming batch translations cleanly', async () => {
+    const service = new ImTranslateService()
+    const fetchMock = vi.fn(async (url: string) => {
+      const parsed = new URL(url)
+      const q = parsed.searchParams.get('q') ?? ''
+      const translated = q.replace('Hello team', '大家好').replace('Please confirm', '请确认')
+      return new Response(JSON.stringify([[[translated]]]), { status: 200 })
+    })
+
+    const first = await service.translateIncomingBatch(
+      ['Hello team', 'Please confirm', 'Hello team'],
+      'zh-CN',
+      fetchMock,
+    )
+    expect(first).toEqual(['大家好', '请确认', '大家好'])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    // Subsequent identical request hits cache with zero extra HTTP calls
+    const second = await service.translateIncomingBatch(['Please confirm', 'Hello team'], 'zh-CN', fetchMock)
+    expect(second).toEqual(['请确认', '大家好'])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('uses zero-thinking Gemini or OpenAI-compatible AI polish with recent context, and falls back to free engine', async () => {
+    const service = new ImTranslateService()
+    const geminiProvider: LLMProviderConfig = {
+      id: 'im_gem',
+      name: 'Gemini',
+      kind: 'gemini',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      apiKey: 'test-key',
+      model: 'gemini-2.5-flash',
+      enabled: true,
+    }
+
+    let capturedBody: Record<string, unknown> = {}
+    const geminiRes = await service.translateOutgoing(
+      {
+        text: '我们本地电汇通常 2 到 3 小时到账，今天收款没有额外手续费。',
+        targetLang: 'en',
+        tone: 'business',
+        engine: 'auto',
+        recentContext: ['Bruce: Are there any fees for this type of payment collection?'],
+      },
+      {
+        llmProvider: geminiProvider,
+        fetchFn: async (_url, init) => {
+          capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          main: 'Local wire transfers usually clear within 2–3 hours, and there are no additional fees for this collection today.',
+                          alternatives: [
+                            'Local wires normally arrive in 2–3 hours with zero extra fees.',
+                          ],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          )
+        },
+      },
+    )
+
+    expect(geminiRes.usedEngine).toBe('ai')
+    expect(geminiRes.translated).toContain('2–3 hours')
+    expect(geminiRes.alternatives).toEqual([
+      'Local wires normally arrive in 2–3 hours with zero extra fees.',
+    ])
+    expect(
+      (capturedBody.generationConfig as { thinkingConfig?: { thinkingBudget?: number } })
+        ?.thinkingConfig?.thinkingBudget,
+    ).toBe(0)
+
+    // Falls back gracefully to free translate when AI endpoint fails
+    const fallbackRes = await service.translateOutgoing(
+      {
+        text: '好的，我们马上核对',
+        targetLang: 'en',
+        tone: 'concise',
+        engine: 'ai',
+      },
+      {
+        llmProvider: geminiProvider,
+        fetchFn: async (url) => {
+          if (url.includes('generativelanguage.googleapis.com')) {
+            return new Response('rate limited', { status: 429 })
+          }
+          return new Response(JSON.stringify([[["Got it, we'll check right away."]]]), {
+            status: 200,
+          })
+        },
+      },
+    )
+    expect(fallbackRes.usedEngine).toBe('free')
+    expect(fallbackRes.translated).toBe("Got it, we'll check right away.")
+  })
+})
