@@ -1,5 +1,5 @@
 {
   "remindMode": "prompt",
-  "remindTitle": "翻译连接与系统代理体验优化 (v1.0.37)",
-  "remindMessage": "修复 Windows + Clash 规则模式下免费翻译与语音合成被分流直连导致连接失败的问题：新增多源兜底（translate.google.com / clients5 / googleapis / MyMemory）与失败冷却降级、Windows 系统代理状态自动刷新重试，并清理 IM 翻译错误提示文案。"
+  "remindTitle": "自动更新安装体验修复 (v1.0.38)",
+  "remindMessage": "修复 Windows 未签名安装包无法通过用户确认自动静默升级的问题（严格保留 SHA-512 完整性校验与篡改强拒），同时修复 macOS 更新目录 app.asar 清理残留并加固原位替换脚本的失败日志与自动回滚恢复。"
 }

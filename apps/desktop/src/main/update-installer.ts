@@ -3,9 +3,32 @@ import { computeFileSha512, isSha512Equal, normalizeSha512Hex } from '@wb/update
 import { shell } from 'electron'
 import { execFile, spawn } from 'node:child_process'
 import { constants } from 'node:fs'
-import { access, chmod, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { access, chmod, mkdir, readdir, stat, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { join, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
+
+const nodeRequire = createRequire(import.meta.url)
+type RmFn = (path: string, options?: { recursive?: boolean; force?: boolean }) => Promise<void>
+let cachedRemoveNoAsar: RmFn | null = null
+
+async function removePathNoAsar(targetPath: string): Promise<void> {
+  if (!cachedRemoveNoAsar) {
+    try {
+      const origFs = nodeRequire('original-fs') as { promises?: { rm?: RmFn } }
+      if (typeof origFs?.promises?.rm === 'function') {
+        cachedRemoveNoAsar = (p, opts) => origFs.promises!.rm!(p, opts)
+      }
+    } catch {
+      // Plain Node/Vitest environment without Electron's original-fs
+    }
+    if (!cachedRemoveNoAsar) {
+      const fsPromises = await import('node:fs/promises')
+      cachedRemoveNoAsar = (p, opts) => fsPromises.rm(p, opts)
+    }
+  }
+  await cachedRemoveNoAsar(targetPath, { recursive: true, force: true })
+}
 
 const execFileAsync = promisify(execFile)
 const EXPECTED_MAC_BUNDLE_ID = 'com.eastandweast.mulspace'
@@ -241,7 +264,7 @@ async function verifyMacZipBundle(
     }
     await verifyMacBundle(stagedApp)
   } finally {
-    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+    await removePathNoAsar(stagingDir).catch(() => undefined)
   }
 }
 
@@ -294,42 +317,64 @@ async function applyMacZipInPlace(
 
     await verifyMacBundle(stagedApp)
   } catch (err) {
-    await rm(stagingDir, { recursive: true, force: true }).catch(() => undefined)
+    await removePathNoAsar(stagingDir).catch(() => undefined)
     throw err
   }
 
   const scriptPath = join(updatesDir, 'apply-update.sh')
   const scriptContent = [
     '#!/bin/sh',
-    'set -eu',
+    'set -u',
     'PID="$1"',
     'APP_BUNDLE="$2"',
     'STAGED_APP="$3"',
     'STAGING_DIR="$4"',
     'ZIP_PATH="$5"',
+    'UPDATES_DIR="$(dirname "$0")"',
+    'LOG_FILE="$UPDATES_DIR/apply-update.log"',
+    'BACKUP="$APP_BUNDLE/.Contents.bak.$$"',
+    '',
+    'log() {',
+    '  printf "[%s] %s\\n" "$(date "+%Y-%m-%d %H:%M:%S")" "$1" >> "$LOG_FILE" 2>/dev/null || true',
+    '}',
+    '',
+    'fail_and_recover() {',
+    '  log "ERROR: $1"',
+    '  if [ ! -d "$APP_BUNDLE/Contents" ] && [ -d "$BACKUP" ]; then',
+    '    mv "$BACKUP" "$APP_BUNDLE/Contents" 2>/dev/null || true',
+    '    log "Restored backup Contents directory."',
+    '  fi',
+    '  if [ -e "$ZIP_PATH" ]; then',
+    '    /usr/bin/open -R "$ZIP_PATH" 2>/dev/null || true',
+    '  fi',
+    '  /usr/bin/open -n "$APP_BUNDLE" 2>/dev/null || true',
+    '  exit 1',
+    '}',
     '',
     'i=0',
     'while kill -0 "$PID" 2>/dev/null; do',
     '  i=$((i + 1))',
     '  if [ "$i" -ge 150 ]; then',
-    '    exit 1',
+    '    fail_and_recover "Timed out waiting for PID $PID to exit"',
     '  fi',
     '  sleep 0.2',
     'done',
     '',
-    'BACKUP="$APP_BUNDLE/.Contents.bak.$$"',
-    'rm -rf "$BACKUP"',
-    'mv "$APP_BUNDLE/Contents" "$BACKUP"',
-    'if mv "$STAGED_APP/Contents" "$APP_BUNDLE/Contents" 2>/dev/null || /usr/bin/ditto "$STAGED_APP/Contents" "$APP_BUNDLE/Contents"; then',
-    '  rm -rf "$BACKUP" "$STAGING_DIR" "$ZIP_PATH"',
+    'rm -rf "$BACKUP" 2>/dev/null || true',
+    'if ! mv "$APP_BUNDLE/Contents" "$BACKUP" 2>>"$LOG_FILE"; then',
+    '  fail_and_recover "Failed to move existing Contents to backup"',
+    'fi',
+    'if mv "$STAGED_APP/Contents" "$APP_BUNDLE/Contents" 2>>"$LOG_FILE" || /usr/bin/ditto "$STAGED_APP/Contents" "$APP_BUNDLE/Contents" 2>>"$LOG_FILE"; then',
+    '  /usr/bin/xattr -dr com.apple.quarantine "$APP_BUNDLE" 2>/dev/null || true',
+    '  rm -rf "$BACKUP" "$STAGING_DIR" "$ZIP_PATH" 2>/dev/null || true',
     '  touch "$APP_BUNDLE" 2>/dev/null || true',
-    '  /usr/bin/open -n "$APP_BUNDLE"',
+    '  log "Update applied successfully."',
+    '  /usr/bin/open -n "$APP_BUNDLE" 2>/dev/null || true',
+    '  rm -f "$0" 2>/dev/null || true',
     'else',
     '  rm -rf "$APP_BUNDLE/Contents" 2>/dev/null || true',
-    '  mv "$BACKUP" "$APP_BUNDLE/Contents" 2>/dev/null || true',
-    '  exit 1',
+    '  fail_and_recover "Failed to move or ditto staged Contents into app bundle"',
     'fi',
-    'rm -f "$0"',
     '',
   ].join('\n')
 
@@ -401,33 +446,46 @@ export async function installDownloadedUpdate(options: {
         await verifyWin(resolvedFile)
       } catch (err) {
         if (err instanceof WindowsUnsignedInstallerError) {
-          const action = options.confirmUnsignedWindowsInstall
-            ? await options.confirmUnsignedWindowsInstall(resolvedFile)
-            : 'cancel'
+          if (!options.confirmUnsignedWindowsInstall) {
+            return {
+              ok: false,
+              mode: 'cancelled',
+              message: 'Windows 安装包未签名，已默认取消安装',
+            }
+          }
+          const action = await options.confirmUnsignedWindowsInstall(resolvedFile)
           if (action === 'reveal') {
             shell.showItemInFolder(resolvedFile)
             return {
               ok: true,
               mode: 'revealed',
-              message:
-                '安装包已通过 SHA-512 校验（未签名），已为您在文件夹中定位文件；出于安全策略限制不会自动执行',
+              message: '已在文件夹中定位更新包，可随时双击安装',
             }
           }
-          return {
-            ok: false,
-            mode: 'cancelled',
-            message: 'Windows 安装包未签名，已默认取消安装',
+          if (action !== 'silent') {
+            return {
+              ok: false,
+              mode: 'cancelled',
+              message: '已取消本次更新安装',
+            }
           }
+          // Fall through to spawn NSIS installer after explicit user confirmation
+        } else {
+          throw err
         }
-        throw err
       }
       const child = spawnFn(resolvedFile, ['/S', '--updated', '--force-run'], {
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
       })
+      if (typeof child.on === 'function') {
+        child.on('error', () => {
+          shell.showItemInFolder(resolvedFile)
+        })
+      }
       child.unref()
-      setTimeout(options.requestQuit, 250)
+      setTimeout(options.requestQuit, 150)
       return {
         ok: true,
         mode: 'silent-relaunch',

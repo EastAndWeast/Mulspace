@@ -1,7 +1,29 @@
 import { createHash, timingSafeEqual } from 'node:crypto'
 import { createReadStream, createWriteStream } from 'node:fs'
 import { mkdir, readdir, rename, rm, stat } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { basename, join } from 'node:path'
+
+const nodeRequire = createRequire(import.meta.url)
+type RmFn = (path: string, options?: { recursive?: boolean; force?: boolean }) => Promise<void>
+let cachedRemoveNoAsar: RmFn | null = null
+
+async function removePathNoAsar(targetPath: string): Promise<void> {
+  if (!cachedRemoveNoAsar) {
+    try {
+      const origFs = nodeRequire('original-fs') as { promises?: { rm?: RmFn } }
+      if (typeof origFs?.promises?.rm === 'function') {
+        cachedRemoveNoAsar = (p, opts) => origFs.promises!.rm!(p, opts)
+      }
+    } catch {
+      // Plain Node/Vitest environment without Electron's original-fs
+    }
+    if (!cachedRemoveNoAsar) {
+      cachedRemoveNoAsar = (p, opts) => rm(p, opts)
+    }
+  }
+  await cachedRemoveNoAsar(targetPath, { recursive: true, force: true })
+}
 import {
   createServiceToken,
   type IKernelContext,
@@ -575,7 +597,7 @@ export class UpdateService implements IKernelModule {
       await Promise.allSettled(
         entries
           .filter((name) => !keepNames.has(name))
-          .map((name) => rm(join(downloadDir, name), { recursive: true, force: true })),
+          .map((name) => removePathNoAsar(join(downloadDir, name))),
       )
     } catch {
       // ignore cleanup failures

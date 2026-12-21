@@ -1446,20 +1446,20 @@ function registerIpcHandlers(deps: {
         confirmUnsignedWindowsInstall: async (filePath) => {
           const win = windowManager.getPrimaryBaseWindow()
           const msgOptions = {
-            type: 'warning' as const,
-            title: '未签名安装包安全提示',
+            type: 'question' as const,
+            title: '确认自动安装更新并重启',
             message:
-              '新版本安装包已通过 GitHub Release SHA-512 完整性校验，但未包含有效 Windows 代码签名。',
-            detail: `安装包：${filePath}\n\n出于安全策略限制，不会自动执行未签名安装包；确认后仅会在文件夹中定位该文件，或选择取消。`,
-            buttons: ['取消', '在文件夹中定位'],
+              '新版本安装包已通过 GitHub Release SHA-512 完整性校验，当前独立安装包暂未配置 Windows 代码签名。',
+            detail: `安装包：${filePath}\n\n确认后将关闭 Mulspace 并在后台自动完成覆盖升级后重启；原有安装目录、桌面与任务栏固定图标将保持不变。`,
+            buttons: ['立即安装并重启', '在文件夹中定位', '取消'],
             defaultId: 0,
-            cancelId: 0,
+            cancelId: 2,
           }
           const res =
             win && !win.isDestroyed()
               ? await dialog.showMessageBox(win, msgOptions)
               : await dialog.showMessageBox(msgOptions)
-          return res.response === 1 ? 'reveal' : 'cancel'
+          return res.response === 0 ? 'silent' : res.response === 1 ? 'reveal' : 'cancel'
         },
       })
       if (result.mode !== 'silent-relaunch') {
