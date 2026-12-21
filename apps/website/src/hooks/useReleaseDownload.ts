@@ -48,23 +48,26 @@ export interface ReleaseDownloadState {
 const PLATFORM_ORDER: DownloadPlatformId[] = ['mac-arm64', 'mac-x64', 'win-x64']
 
 export function useReleaseDownload(): ReleaseDownloadState {
-  const [detectedPlatform, setDetectedPlatform] = useState<DownloadPlatformId | null>(() =>
-    detectVisitorPlatformSync(),
-  )
-  const detectedOs = useMemo<VisitorOs>(() => {
-    if (detectedPlatform === 'win-x64') return 'windows'
-    if (detectedPlatform === 'mac-arm64' || detectedPlatform === 'mac-x64') return 'macos'
-    return detectVisitorOsSync()
-  }, [detectedPlatform])
+  // Start with null so client hydration always matches SSR prerendered HTML.
+  const [detectedPlatform, setDetectedPlatform] = useState<DownloadPlatformId | null>(null)
+  const [detectedOs, setDetectedOs] = useState<VisitorOs>(null)
   const [manifest, setManifest] = useState<LatestReleaseManifest>(FALLBACK_MANIFEST)
 
   useEffect(() => {
     let active = true
     const controller = new AbortController()
 
+    setDetectedOs(detectVisitorOsSync())
+    setDetectedPlatform(detectVisitorPlatformSync())
+
     void detectVisitorPlatformAsync().then((platform) => {
       if (active) {
         setDetectedPlatform(platform)
+        if (platform === 'win-x64') {
+          setDetectedOs('windows')
+        } else if (platform === 'mac-arm64' || platform === 'mac-x64') {
+          setDetectedOs('macos')
+        }
       }
     })
 

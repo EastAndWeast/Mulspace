@@ -12,6 +12,7 @@ interface FooterSectionProps {
   }
   winDownload: PlatformDownloadLink
   platformLinks: PlatformDownloadLink[]
+  isHome?: boolean
 }
 
 export function FooterSection({
@@ -19,6 +20,7 @@ export function FooterSection({
   macDownloads,
   winDownload,
   platformLinks,
+  isHome = true,
 }: FooterSectionProps) {
   return (
     <section className="footer-section" aria-labelledby="cta-heading">
@@ -68,8 +70,14 @@ export function FooterSection({
         </p>
 
         <footer className="site-footer">
-          <a href="#top" className="site-footer__link">
+          <a href={isHome ? '#top' : '/'} className="site-footer__link">
             Mulspace
+          </a>
+          <span className="site-footer__sep" aria-hidden="true">
+            |
+          </span>
+          <a href="/guides" className="site-footer__link">
+            使用指南
           </a>
           <span className="site-footer__sep" aria-hidden="true">
             |

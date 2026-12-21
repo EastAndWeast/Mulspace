@@ -1,10 +1,10 @@
-import { Folder, Layers, ShieldCheck, Sparkles } from 'lucide-react'
+import { AppWindow, Globe, Layers, ShieldCheck } from 'lucide-react'
 import { SCENARIOS, type ScenarioId } from '../data/content'
 
-const SCENARIO_ICONS: Record<ScenarioId, typeof Sparkles> = {
-  personal: Sparkles,
-  client: Folder,
+const SCENARIO_ICONS: Record<ScenarioId, typeof Layers> = {
   operations: Layers,
+  client: Globe,
+  workspace: AppWindow,
 }
 
 export function ScenariosSection() {
@@ -39,6 +39,7 @@ export function ScenariosSection() {
                       </div>
                     </div>
                     <p className="scenario-col__desc">{item.description}</p>
+                    <p className="scenario-col__examples">适合：{item.examples}</p>
                   </article>
                 )
               })}

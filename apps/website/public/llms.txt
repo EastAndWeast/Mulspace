@@ -1,0 +1,37 @@
+# Mulspace — Multi-Account Workspace AI Browser
+
+> Mulspace is a free, open-source (GPL-3.0) multi-account workspace AI browser for macOS (Apple Silicon arm64 and Intel x64) and Windows (x64). Each workspace stores its own independent login session, cookies, storage, and extensions so users can stay signed into multiple accounts on the same website simultaneously. Data is stored locally and Mulspace collects no telemetry, usage analytics, or crash reports.
+
+## Official & Verifiable Links
+- Website: https://mulspace.tianao1128.top/
+- Guides & FAQ Hub: https://mulspace.tianao1128.top/guides
+- Downloads (GitHub Releases): https://github.com/EastAndWeast/Mulspace/releases
+- Source Code (GitHub): https://github.com/EastAndWeast/Mulspace
+- Privacy Policy: https://github.com/EastAndWeast/Mulspace/blob/main/PRIVACY.md
+- License (GPL-3.0): https://github.com/EastAndWeast/Mulspace/blob/main/LICENSE
+- Code Signing Policy: https://github.com/EastAndWeast/Mulspace/blob/main/CODE_SIGNING_POLICY.md
+
+## Core Verified Capabilities
+- Unlimited isolated browser workspaces (`persist:ws-<id>` partitions for cookies, LocalStorage, IndexedDB, cache, and Service Workers).
+- Multiple accounts on the same website remain signed in simultaneously across different workspaces without repeated sign-outs or incognito windows.
+- Visual account separation with custom workspace names and accent colors to reduce account mix-ups.
+- Per-workspace proxy routing (direct, system, custom HTTP/SOCKS5, or Clash/V2Ray/mihomo subscriptions) without changing host system global proxy; fail-closed behavior blocks workspace traffic if its bound proxy fails.
+- Bidirectional IM chat translation for WhatsApp Web, Telegram Web, and Slack Web (auto Chinese translation under incoming messages; in-place Chinese-to-English/Japanese/Korean translation on Enter, triple-space, or shortcut, with business/concise/friendly tones).
+- Google Meet Meeting Copilot (Beta): always-on-top bilingual EN/ZH captions, Chinese-to-English speaking prompts, driverless virtual microphone for AI-spoken English, and screen-share overlay hiding.
+- Built-in full-page bilingual and selection webpage translation (with multi-provider free fallback and optional AI polishing).
+- Workspace-scoped AI assistant, skills, and bidirectional MCP integration with strict cross-workspace data isolation; users configure their own model providers (OpenAI-compatible APIs, Anthropic, Gemini, or local Ollama).
+- Local-first storage with no telemetry, usage statistics, or crash reporting.
+- Chrome extension support (per-workspace isolation) and built-in Multab start-page workbench (bookmarks, groups, quick notes).
+
+## Guides (Chinese)
+- 同一个网站怎么同时登录多个账号？: https://mulspace.tianao1128.top/guides/multi-account-same-site
+- 外贸用 WhatsApp、Telegram、Slack 聊客户，怎么自动双向翻译？: https://mulspace.tianao1128.top/guides/foreign-trade-chat-translation
+- 和海外客户开 Google Meet，怎么看实时中英双语字幕并英文发言？: https://mulspace.tianao1128.top/guides/google-meet-bilingual-captions
+- 管理多个工作账号，怎么避免串号和误操作？: https://mulspace.tianao1128.top/guides/avoid-account-mixup
+- 不同账号怎么走不同的网络线路，且不影响电脑其他软件？: https://mulspace.tianao1128.top/guides/per-space-proxy
+- 多账号环境下使用 AI 助手，怎么防止跨账号读取信息？: https://mulspace.tianao1128.top/guides/isolated-ai-browser
+
+## Supported Platforms
+- macOS Apple Silicon (`arm64`): `.dmg` / `.zip`
+- macOS Intel (`x64`): `.dmg` / `.zip`
+- Windows (`x64`): `.exe` (NSIS installer) / `.zip`

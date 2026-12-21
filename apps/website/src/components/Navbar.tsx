@@ -8,28 +8,33 @@ import type { VisitorOs } from '../lib/downloads'
 interface NavbarProps {
   detectedOs: VisitorOs
   primaryDownload: PrimaryDownloadState
+  isHome?: boolean
 }
 
-export function Navbar({ detectedOs, primaryDownload }: NavbarProps) {
+export function Navbar({ detectedOs, primaryDownload, isHome = true }: NavbarProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const useDirectNavDownload = detectedOs === 'windows' && primaryDownload.isDirect
+  const homePrefix = isHome ? '' : '/'
 
   return (
     <header className="site-header" id="top">
       <div className="container">
         <nav className="site-nav" aria-label="主导航">
-          <a href="#top" className="brand-link">
+          <a href={isHome ? '#top' : '/'} className="brand-link">
             <img src={brandIcon} alt="Mulspace 标志" className="brand-icon" width={38} height={38} />
             <span className="brand-name">Mulspace</span>
           </a>
 
           <div className="nav-actions">
             <div className="nav-links">
-              <a href="#product" className="nav-link">
+              <a href={`${homePrefix}#product`} className="nav-link">
                 产品
               </a>
-              <a href="#scenarios" className="nav-link">
+              <a href={`${homePrefix}#scenarios`} className="nav-link">
                 工作场景
+              </a>
+              <a href="/guides" className="nav-link">
+                指南
               </a>
               <a
                 href={LINKS.repo}
@@ -42,7 +47,7 @@ export function Navbar({ detectedOs, primaryDownload }: NavbarProps) {
             </div>
 
             <a
-              href={useDirectNavDownload ? primaryDownload.href : '#product'}
+              href={useDirectNavDownload ? primaryDownload.href : `${homePrefix}#product`}
               download={useDirectNavDownload ? primaryDownload.filename : undefined}
               className="btn-dark btn-dark--nav"
             >
@@ -66,18 +71,25 @@ export function Navbar({ detectedOs, primaryDownload }: NavbarProps) {
           <div id="mobile-nav-drawer" className="mobile-drawer">
             <div className="mobile-drawer__list">
               <a
-                href="#product"
+                href={`${homePrefix}#product`}
                 className="mobile-drawer__link"
                 onClick={() => setMenuOpen(false)}
               >
                 产品
               </a>
               <a
-                href="#scenarios"
+                href={`${homePrefix}#scenarios`}
                 className="mobile-drawer__link"
                 onClick={() => setMenuOpen(false)}
               >
                 工作场景
+              </a>
+              <a
+                href="/guides"
+                className="mobile-drawer__link"
+                onClick={() => setMenuOpen(false)}
+              >
+                使用指南
               </a>
               <a
                 href={LINKS.repo}

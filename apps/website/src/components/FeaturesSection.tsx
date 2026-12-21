@@ -1,8 +1,9 @@
-import { Bot, LockKeyhole, Route, ShieldCheck } from 'lucide-react'
+import { Bot, Languages, LockKeyhole, Route, ShieldCheck } from 'lucide-react'
 import { FEATURES, type FeatureIconId } from '../data/content'
 
 const FEATURE_ICONS: Record<FeatureIconId, typeof ShieldCheck> = {
   isolation: ShieldCheck,
+  trade: Languages,
   proxy: Route,
   ai: Bot,
   local: LockKeyhole,

@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { ChevronUp, FileText, Play, Plug } from 'lucide-react'
+import { ChevronUp, FileText, Languages, Play, Plug } from 'lucide-react'
 import { AI_CAPABILITIES, type AiCapabilityItem } from '../data/content'
 
 const AI_ICONS: Record<AiCapabilityItem['id'], typeof FileText> = {
   summarize: FileText,
   tools: Plug,
+  meeting: Languages,
 }
 
 export function AiSection() {

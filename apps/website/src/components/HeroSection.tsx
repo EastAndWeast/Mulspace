@@ -1,5 +1,5 @@
 import { Fragment, useState } from 'react'
-import { Folder, Layers, Sparkles } from 'lucide-react'
+import { AppWindow, Globe, Layers } from 'lucide-react'
 import productDark from '../assets/product-dark.png'
 import productLight from '../assets/product-light.png'
 import { HERO_HIGHLIGHTS, LINKS, SCENARIOS, type ScenarioId } from '../data/content'
@@ -7,10 +7,10 @@ import type { PlatformDownloadLink, PrimaryDownloadState } from '../hooks/useRel
 import type { VisitorOs } from '../lib/downloads'
 import { DownloadButtons } from './DownloadButtons'
 
-const SCENARIO_ICONS: Record<ScenarioId, typeof Sparkles> = {
-  personal: Sparkles,
-  client: Folder,
+const SCENARIO_ICONS: Record<ScenarioId, typeof Layers> = {
   operations: Layers,
+  client: Globe,
+  workspace: AppWindow,
 }
 
 interface HeroSectionProps {
@@ -31,7 +31,7 @@ export function HeroSection({
   winDownload,
   platformLinks,
 }: HeroSectionProps) {
-  const [activeScenario, setActiveScenario] = useState<ScenarioId>('personal')
+  const [activeScenario, setActiveScenario] = useState<ScenarioId>('operations')
   const currentScenario = SCENARIOS.find((item) => item.id === activeScenario) ?? SCENARIOS[0]!
 
   return (
@@ -67,13 +67,12 @@ export function HeroSection({
               macDownloads={macDownloads}
               winDownload={winDownload}
             />
-
-            <span className="hero-actions__divider" aria-hidden="true" />
-            <span className="hero-meta">
-              macOS / Windows · GPL v3 开源
-              {primaryDownload.version ? ` · v${primaryDownload.version}` : ''}
-            </span>
           </div>
+
+          <p className="hero-meta">
+            macOS / Windows · GPL v3 开源
+            {primaryDownload.version ? ` · v${primaryDownload.version}` : ''}
+          </p>
 
           <p className="hero-download-links" aria-label="各平台安装包直链">
             <span className="download-links__prefix">全部版本：</span>
