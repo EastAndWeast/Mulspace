@@ -1,5 +1,5 @@
 {
   "remindMode": "prompt",
-  "remindTitle": "稳定性与体验升级 (v1.0.36)",
-  "remindMessage": "修复 Google Meet 默认静音与 WebSocket 极速同传连接、IM 翻译日文回车循环与中文输入法兼容、功能市场实时停用、截图裁剪与标注编辑、自动更新提醒及长链接反馈等一批核心问题。"
+  "remindTitle": "翻译连接与系统代理体验优化 (v1.0.37)",
+  "remindMessage": "修复 Windows + Clash 规则模式下免费翻译与语音合成被分流直连导致连接失败的问题：新增多源兜底（translate.google.com / clients5 / googleapis / MyMemory）与失败冷却降级、Windows 系统代理状态自动刷新重试，并清理 IM 翻译错误提示文案。"
 }

@@ -24,8 +24,13 @@ describe('MeetingCopilotService & meeting-tts', () => {
     expect(chunks.join(' ')).toContain('release checklist')
   })
 
-  it('synthesizes multi-chunk English MP3 audio via free TTS endpoint', async () => {
-    const fetchMock = vi.fn(async () => {
+  it('synthesizes multi-chunk English MP3 audio via free TTS endpoint with host fallback', async () => {
+    const calledUrls: string[] = []
+    const fetchMock = vi.fn(async (url: string) => {
+      calledUrls.push(url)
+      if (url.includes('translate.google.com')) {
+        throw new Error('primary host blocked')
+      }
       return new Response(new Uint8Array(256).fill(7), { status: 200 })
     })
     const res = await synthesizeEnglishFreeTts('Hello world. Ready to start now.', {
@@ -34,6 +39,8 @@ describe('MeetingCopilotService & meeting-tts', () => {
     })
     expect(res.mimeType).toBe('audio/mpeg')
     expect(Buffer.from(res.audioBase64, 'base64').byteLength).toBe(256)
+    expect(calledUrls[0]).toContain('translate.google.com')
+    expect(calledUrls.some((u) => u.includes('translate.googleapis.com'))).toBe(true)
     expect(fetchMock).toHaveBeenCalledWith(
       expect.stringContaining('tl=en-GB'),
       expect.any(Object),

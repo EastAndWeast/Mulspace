@@ -201,6 +201,8 @@ export class BrowserWindowManager
   private readonly recentExternalProtocolRequests = new Map<string, number>()
   private readonly lastAppliedIsolation = new Map<WorkspaceId, string>()
   private readonly appliedProxySigByPartition = new Map<string, string>()
+  private readonly lastSystemProxyReloadAtByPartition = new Map<string, number>()
+  private readonly systemProxyExplicitPartitions = new Set<string>()
   private readonly blockedProxyReasonByPartition = new Map<string, string>()
   private readonly proxyBlockHookedPartitions = new Set<string>()
   private readonly aiBusyTabIds = new Set<TabId>()
@@ -839,8 +841,13 @@ export class BrowserWindowManager
 
     const prevSig = this.appliedProxySigByPartition.get(workspace.partition)
     if (!prevSig && config.mode === 'system') {
-      // Fresh Electron sessions default to system proxy; avoid redundant cache/connection tear-down at startup
+      // Fresh Electron sessions default to system proxy; avoid redundant cache/connection tear-down at startup,
+      // while forcing Chromium to pick up any OS/Clash system proxy state on Windows.
       this.appliedProxySigByPartition.set(workspace.partition, sig)
+      void session
+        .fromPartition(workspace.partition, { cache: true })
+        .forceReloadProxyConfig()
+        .catch(() => {})
       return
     }
     if (prevSig === sig) {
@@ -3021,7 +3028,35 @@ export class BrowserWindowManager
         throw new Error(`工作区代理未就绪，已阻断联网请求：${blockedReason}`)
       }
       const ses = this.getWorkspaceSession(workspaceId)
-      return ses.fetch(input as Parameters<typeof ses.fetch>[0], init as Parameters<typeof ses.fetch>[1])
+      try {
+        return await ses.fetch(
+          input as Parameters<typeof ses.fetch>[0],
+          init as Parameters<typeof ses.fetch>[1],
+        )
+      } catch (err) {
+        const ws = this.workspaceService.get(workspaceId)
+        const proxyMode = ws?.proxy.mode ?? 'system'
+        if (proxyMode === 'system' && !this.isWorkspaceProxyBlocked(workspaceId)) {
+          const partition = ws?.partition ?? `persist:ws-${workspaceId}`
+          const now = Date.now()
+          const lastReload = this.lastSystemProxyReloadAtByPartition.get(partition) ?? 0
+          if (now - lastReload >= 10_000) {
+            this.lastSystemProxyReloadAtByPartition.set(partition, now)
+            if (!this.systemProxyExplicitPartitions.has(partition)) {
+              await ses.setProxy({ mode: 'system' }).catch(() => {})
+              this.systemProxyExplicitPartitions.add(partition)
+            }
+            await ses.forceReloadProxyConfig().catch(() => {})
+            if (!init?.signal?.aborted) {
+              return ses.fetch(
+                input as Parameters<typeof ses.fetch>[0],
+                init as Parameters<typeof ses.fetch>[1],
+              )
+            }
+          }
+        }
+        throw err
+      }
     }) as typeof fetch
   }
 

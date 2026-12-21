@@ -9,6 +9,152 @@ export interface FetchResponseLike {
 export type FetchLike = (input: string, init?: RequestInit) => Promise<FetchResponseLike>
 
 const SEGMENT_SEP = '\n[[WB_SEG_9482]]\n'
+const PROVIDER_COOLDOWN_MS = 60_000
+
+type TranslateProviderId = 'google' | 'clients5' | 'googleapis' | 'mymemory'
+
+interface TranslateProviderDef {
+  id: TranslateProviderId
+  timeoutMs: number
+  buildUrl: (text: string, targetLang: string) => string
+  parse: (data: unknown) => string | null
+}
+
+const failedUntilByProvider = new Map<TranslateProviderId, number>()
+
+export function resetTranslateProviderHealth(): void {
+  failedUntilByProvider.clear()
+}
+
+function parseGoogleSingleResponse(data: unknown): string | null {
+  if (Array.isArray(data) && Array.isArray(data[0])) {
+    const translated = (data[0] as unknown[])
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+      .join('')
+    return translated || null
+  }
+  return null
+}
+
+function parseClients5Response(data: unknown): string | null {
+  if (!Array.isArray(data) || data.length === 0) return null
+  if (Array.isArray(data[0]) && typeof data[0][0] === 'string') {
+    return data[0][0] || null
+  }
+  if (typeof data[0] === 'string') {
+    return data[0] || null
+  }
+  return null
+}
+
+function buildMyMemoryUrl(text: string, targetLang: string): string {
+  const hasCjk = /[\u4e00-\u9fff]/.test(text)
+  const hasKana = /[\u3040-\u30ff]/.test(text)
+  const srcLang = hasKana ? 'ja' : hasCjk && !/^zh/i.test(targetLang) ? 'zh-CN' : 'en'
+  return `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`
+}
+
+function parseMyMemoryResponse(data: unknown): string | null {
+  const obj = data as {
+    responseStatus?: number | string
+    responseData?: { translatedText?: string }
+  } | null
+  const statusNum = Number(obj?.responseStatus ?? 200)
+  const translated = obj?.responseData?.translatedText?.trim()
+  if (
+    statusNum === 200 &&
+    translated &&
+    !/MYMEMORY WARNING|INVALID SOURCE LANGUAGE|PLEASE SELECT TWO DISTINCT/i.test(translated)
+  ) {
+    return translated
+  }
+  return null
+}
+
+const FREE_TRANSLATE_PROVIDERS: readonly TranslateProviderDef[] = [
+  {
+    id: 'google',
+    timeoutMs: 6_500,
+    buildUrl: (text, targetLang) =>
+      `https://translate.google.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`,
+    parse: parseGoogleSingleResponse,
+  },
+  {
+    id: 'clients5',
+    timeoutMs: 6_000,
+    buildUrl: (text, targetLang) =>
+      `https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl=${encodeURIComponent(targetLang)}&q=${encodeURIComponent(text)}`,
+    parse: parseClients5Response,
+  },
+  {
+    id: 'googleapis',
+    timeoutMs: 5_500,
+    buildUrl: (text, targetLang) =>
+      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`,
+    parse: parseGoogleSingleResponse,
+  },
+  {
+    id: 'mymemory',
+    timeoutMs: 5_500,
+    buildUrl: buildMyMemoryUrl,
+    parse: parseMyMemoryResponse,
+  },
+]
+
+function orderProviders(now: number): TranslateProviderDef[] {
+  const healthy: TranslateProviderDef[] = []
+  const cooledDown: TranslateProviderDef[] = []
+  for (const provider of FREE_TRANSLATE_PROVIDERS) {
+    const failedUntil = failedUntilByProvider.get(provider.id) ?? 0
+    if (failedUntil <= now) {
+      healthy.push(provider)
+    } else {
+      cooledDown.push(provider)
+    }
+  }
+  return [...healthy, ...cooledDown]
+}
+
+function summarizeFetchError(err: unknown, timedOut: boolean): string {
+  if (timedOut) return 'timeout'
+  const raw = err instanceof Error ? err.message : String(err)
+  const netMatch = raw.match(/\b(ERR_[A-Z0-9_]+|ENOTFOUND|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN)\b/)
+  if (netMatch?.[1]) return netMatch[1]
+  if (/timeout|aborted/i.test(raw)) return 'timeout'
+  if (/network|fetch failed/i.test(raw)) return 'network'
+  if (/代理未就绪|阻断/.test(raw)) return 'proxy_blocked'
+  return 'error'
+}
+
+async function fetchJsonWithTimeout(
+  url: string,
+  timeoutMs: number,
+  fetchFn: FetchLike,
+): Promise<{ res: FetchResponseLike; data?: unknown }> {
+  const controller = new AbortController()
+  let timedOut = false
+  const timer = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, timeoutMs)
+  try {
+    const res = await fetchFn(url, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    })
+    if (!res.ok) {
+      return { res }
+    }
+    const data = (await res.json()) as unknown
+    return { res, data }
+  } catch (err) {
+    throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+      __wbTimedOut: timedOut,
+    })
+  } finally {
+    clearTimeout(timer)
+  }
+}
 
 export async function translateSingleText(
   text: string,
@@ -18,62 +164,41 @@ export async function translateSingleText(
   const trimmed = text.trim()
   if (!trimmed) return text
 
-  const createSignal = (): AbortSignal | undefined =>
-    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-      ? AbortSignal.timeout(10_000)
-      : undefined
+  const now = Date.now()
+  const ordered = orderProviders(now)
+  const failures: string[] = []
 
-  try {
-    const googleUrl =
-      `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`
-    const res = await fetchFn(googleUrl, {
-      headers: { Accept: 'application/json' },
-      signal: createSignal(),
-    })
-    if (res.ok) {
-      const data = (await res.json()) as unknown
-      if (Array.isArray(data) && Array.isArray(data[0])) {
-        const translated = (data[0] as unknown[])
-          .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
-          .join('')
-        if (translated) return translated
+  for (const provider of ordered) {
+    try {
+      const { res, data } = await fetchJsonWithTimeout(
+        provider.buildUrl(text, targetLang),
+        provider.timeoutMs,
+        fetchFn,
+      )
+      if (!res.ok) {
+        failedUntilByProvider.set(provider.id, Date.now() + PROVIDER_COOLDOWN_MS)
+        failures.push(`${provider.id}: HTTP ${res.status}`)
+        continue
       }
-    }
-  } catch {
-    // Fall back to MyMemory below
-  }
-
-  try {
-    const hasCjk = /[\u4e00-\u9fff]/.test(text)
-    const hasKana = /[\u3040-\u30ff]/.test(text)
-    const srcLang = hasKana ? 'ja' : hasCjk && !/^zh/i.test(targetLang) ? 'zh-CN' : 'en'
-    const myMemoryUrl =
-      `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`
-    const res = await fetchFn(myMemoryUrl, {
-      headers: { Accept: 'application/json' },
-      signal: createSignal(),
-    })
-    if (res.ok) {
-      const data = (await res.json()) as {
-        responseStatus?: number | string
-        responseDetails?: string
-        responseData?: { translatedText?: string }
-      }
-      const statusNum = Number(data?.responseStatus ?? 200)
-      const translated = data?.responseData?.translatedText?.trim()
-      if (
-        statusNum === 200 &&
-        translated &&
-        !/MYMEMORY WARNING|INVALID SOURCE LANGUAGE|PLEASE SELECT TWO DISTINCT/i.test(translated)
-      ) {
+      const translated = provider.parse(data)
+      if (translated) {
+        failedUntilByProvider.delete(provider.id)
         return translated
       }
+      failedUntilByProvider.set(provider.id, Date.now() + PROVIDER_COOLDOWN_MS)
+      failures.push(`${provider.id}: invalid`)
+    } catch (err) {
+      const timedOut = Boolean((err as { __wbTimedOut?: boolean } | null)?.__wbTimedOut)
+      failedUntilByProvider.set(provider.id, Date.now() + PROVIDER_COOLDOWN_MS)
+      failures.push(`${provider.id}: ${summarizeFetchError(err, timedOut)}`)
     }
-  } catch {
-    // Throw unified Chinese error below
   }
 
-  throw new Error('翻译服务连接失败，请检查网络或当前工作区代理配置')
+  throw new Error(
+    failures.length > 0
+      ? `翻译服务连接失败，请检查网络或当前工作区代理配置（${failures.join('；')}）`
+      : '翻译服务连接失败，请检查网络或当前工作区代理配置',
+  )
 }
 
 export async function translateTexts(

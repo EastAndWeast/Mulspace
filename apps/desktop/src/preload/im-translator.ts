@@ -446,6 +446,11 @@ export function installImTranslatorBridge(): void {
     }
   }
 
+  const formatIpcError = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err)
+    return raw.replace(/^Error invoking remote method '[^']+':\s*(?:Error:\s*)?/i, '').trim() || raw
+  }
+
   const refreshConfig = async (): Promise<void> => {
     try {
       const remote = (await ipcRenderer.invoke(TAB_IM_GET_CONFIG_CHANNEL)) as Partial<ImRuntimeConfig>
@@ -453,7 +458,7 @@ export function installImTranslatorBridge(): void {
         applyModuleEnabledState(true, remote)
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = formatIpcError(err)
       if (/停用/.test(msg)) {
         applyModuleEnabledState(false)
       }
@@ -478,7 +483,7 @@ export function installImTranslatorBridge(): void {
         syncUi()
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = formatIpcError(err)
       if (/停用/.test(msg)) {
         applyModuleEnabledState(false)
       }
@@ -1273,7 +1278,7 @@ export function installImTranslatorBridge(): void {
     } catch (err) {
       if (reqId !== outgoingReqSeq || !moduleEnabled) return
       translating = false
-      errorText = err instanceof Error ? err.message : String(err)
+      errorText = formatIpcError(err)
       popoverOpen = true
       syncUi()
     }
@@ -1348,7 +1353,7 @@ export function installImTranslatorBridge(): void {
         return
       }
       translating = false
-      errorText = err instanceof Error ? err.message : String(err)
+      errorText = formatIpcError(err)
       popoverOpen = true
       syncUi()
     }
@@ -1771,7 +1776,7 @@ export function installImTranslatorBridge(): void {
       lastIncomingError = ''
       updateMenuDiag()
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err)
+      const msg = formatIpcError(err)
       if (/停用/.test(msg)) {
         applyModuleEnabledState(false)
         return

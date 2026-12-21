@@ -74,27 +74,30 @@ async function fetchFreeTtsChunk(
   lang: string,
   fetchFn: MeetingFetchLike,
 ): Promise<Buffer | null> {
+  const hosts = ['translate.google.com', 'translate.googleapis.com']
   const clients = ['gtx', 'tw-ob']
-  for (const client of clients) {
-    try {
-      const url = `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=${client}&tl=${encodeURIComponent(
-        lang,
-      )}&q=${encodeURIComponent(chunk)}`
-      const res = await fetchFn(url, {
-        headers: {
-          Accept: 'audio/mpeg, audio/*;q=0.9',
-          'User-Agent':
-            'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
-        },
-        signal: createAbortSignal(10_000),
-      })
-      if (!res.ok) continue
-      const bytes = Buffer.from(await res.arrayBuffer())
-      if (bytes.byteLength > 128) {
-        return bytes
+  for (const host of hosts) {
+    for (const client of clients) {
+      try {
+        const url = `https://${host}/translate_tts?ie=UTF-8&client=${client}&tl=${encodeURIComponent(
+          lang,
+        )}&q=${encodeURIComponent(chunk)}`
+        const res = await fetchFn(url, {
+          headers: {
+            Accept: 'audio/mpeg, audio/*;q=0.9',
+            'User-Agent':
+              'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+          },
+          signal: createAbortSignal(6_500),
+        })
+        if (!res.ok) continue
+        const bytes = Buffer.from(await res.arrayBuffer())
+        if (bytes.byteLength > 128) {
+          return bytes
+        }
+      } catch {
+        // Try next client/host fallback
       }
-    } catch {
-      // Try next client fallback
     }
   }
   return null
