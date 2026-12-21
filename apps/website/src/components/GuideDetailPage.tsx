@@ -3,6 +3,14 @@ import { getGuideBySlug, type GuideArticle } from '../data/guides'
 import type { PlatformDownloadLink } from '../hooks/useReleaseDownload'
 import type { VisitorOs } from '../lib/downloads'
 import { DownloadButtons } from './DownloadButtons'
+import { ScenarioVisual, type ScenarioVisualVariant } from './ScenarioVisuals'
+
+const GUIDE_VISUAL_MAP: Record<string, ScenarioVisualVariant> = {
+  'multi-account-same-site': 'operations',
+  'avoid-account-mixup': 'workspace',
+  'foreign-trade-chat-translation': 'client',
+  'google-meet-bilingual-captions': 'meeting',
+}
 
 interface GuideDetailPageProps {
   guide: GuideArticle
@@ -23,6 +31,7 @@ export function GuideDetailPage({
   const related = guide.relatedSlugs
     .map((slug) => getGuideBySlug(slug))
     .filter((item): item is GuideArticle => Boolean(item))
+  const visualVariant = GUIDE_VISUAL_MAP[guide.slug]
 
   return (
     <article className="guide-page" aria-labelledby="guide-article-title">
@@ -47,6 +56,12 @@ export function GuideDetailPage({
             <span className="guide-answer-box__label">直接结论</span>
             <p className="guide-answer-box__text">{guide.directAnswer}</p>
           </div>
+
+          {visualVariant && (
+            <div className="guide-visual-wrap">
+              <ScenarioVisual variant={visualVariant} />
+            </div>
+          )}
 
           <div className="guide-prose">
             {guide.sections.map((section) => (

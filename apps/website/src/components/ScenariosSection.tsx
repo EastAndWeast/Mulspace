@@ -1,5 +1,6 @@
 import { AppWindow, Globe, Layers, ShieldCheck } from 'lucide-react'
 import { SCENARIOS, type ScenarioId } from '../data/content'
+import { ScenarioVisual } from './ScenarioVisuals'
 
 const SCENARIO_ICONS: Record<ScenarioId, typeof Layers> = {
   operations: Layers,
@@ -44,17 +45,32 @@ export function ScenariosSection() {
                 )
               })}
             </div>
-
-            <div className="scenarios-footnote">
-              <ShieldCheck
-                size={19}
-                strokeWidth={1.9}
-                className="scenarios-footnote__icon"
-                aria-hidden="true"
-              />
-              <span>每个空间各自保存登录状态，不同工作账号互不影响。</span>
-            </div>
           </div>
+        </div>
+
+        <div className="scenarios-visuals" aria-label="三大工作场景界面示意图">
+          {SCENARIOS.map((item, idx) => (
+            <figure key={item.id} className="scenario-visual-card">
+              <ScenarioVisual variant={item.id} />
+              <figcaption className="scenario-visual-card__caption">
+                <span className="scenario-visual-card__num">
+                  {String(idx + 1).padStart(2, '0')}
+                </span>
+                <span>{item.name}</span>
+                <span className="scenario-visual-card__sub">· {item.subtitle}</span>
+              </figcaption>
+            </figure>
+          ))}
+        </div>
+
+        <div className="scenarios-footnote">
+          <ShieldCheck
+            size={19}
+            strokeWidth={1.9}
+            className="scenarios-footnote__icon"
+            aria-hidden="true"
+          />
+          <span>每个空间各自保存登录状态，不同工作账号互不影响。上方为简化界面示意。</span>
         </div>
       </div>
     </section>
