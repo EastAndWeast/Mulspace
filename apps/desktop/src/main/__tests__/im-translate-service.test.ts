@@ -177,4 +177,43 @@ describe('ImTranslateService', () => {
       ),
     ).rejects.toThrow('强制 AI 模式')
   })
+
+  it('falls back to configured LLM provider for incoming batch when free endpoints return HTTP 429', async () => {
+    const { resetTranslateProviderHealth } = await import('../translate-service.js')
+    resetTranslateProviderHealth()
+    const service = new ImTranslateService()
+    const openaiProvider: LLMProviderConfig = {
+      id: 'im_oai',
+      name: 'OpenAI',
+      kind: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      enabled: true,
+    }
+
+    const out = await service.translateIncomingBatch(
+      ['Are there any fees?', 'Accept US dollars'],
+      'zh-CN',
+      async (url) => {
+        if (url.includes('/chat/completions')) {
+          return new Response(
+            JSON.stringify({
+              choices: [
+                {
+                  message: {
+                    content: JSON.stringify({ items: ['有手续费吗？', '接受美元'] }),
+                  },
+                },
+              ],
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('rate limited', { status: 429 })
+      },
+      { llmProvider: openaiProvider },
+    )
+    expect(out).toEqual(['有手续费吗？', '接受美元'])
+  })
 })

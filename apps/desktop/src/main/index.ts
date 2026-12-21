@@ -1743,6 +1743,7 @@ function registerIpcHandlers(deps: {
           texts,
           targetLang,
           windowManager.createWorkspaceFetch(tab.workspaceId),
+          { llmProvider: pickImLlmProvider() },
         )
         if (!app.isPackaged) {
           console.log(`[IM-Translator] incoming translated: ${res.length} item(s)`)

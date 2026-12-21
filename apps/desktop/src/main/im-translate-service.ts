@@ -281,6 +281,122 @@ async function callImOutgoingLlm(
   }
 }
 
+async function callImIncomingBatchLlm(
+  provider: LLMProviderConfig,
+  texts: string[],
+  targetLang: string,
+  fetchFn: MeetingFetchLike,
+): Promise<string[]> {
+  const targetDesc = /^zh/i.test(targetLang)
+    ? 'Simplified Chinese'
+    : targetLang === 'ja'
+      ? 'Japanese'
+      : targetLang === 'ko'
+        ? 'Korean'
+        : targetLang
+  const systemPrompt =
+    `Translate each IM chat message in the JSON array into natural ${targetDesc}.\n` +
+    `Preserve @mentions, code identifiers, numbers, and URLs.\n` +
+    `Return ONLY strict JSON matching {"items":["..."]} with the exact same array length (${texts.length}).`
+  const userPrompt = JSON.stringify(texts)
+
+  let raw = ''
+  if (provider.kind === 'gemini') {
+    const base = (
+      provider.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
+    ).replace(/\/+$/, '')
+    const model = provider.model || 'gemini-2.5-flash'
+    const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(
+      provider.apiKey ?? '',
+    )}`
+    const send = (withZeroThink: boolean) =>
+      fetchFn(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            temperature: 0.1,
+            maxOutputTokens: 2048,
+            ...(withZeroThink ? { thinkingConfig: { thinkingBudget: 0 } } : {}),
+          },
+        }),
+        signal: createAbortSignal(15_000),
+      })
+    let res = await send(true)
+    if (res.status === 400) {
+      const errSnippet = await res.clone().text().catch(() => '')
+      if (/thinking/i.test(errSnippet)) {
+        res = await send(false)
+      }
+    }
+    if (!res.ok) {
+      throw new Error(`Gemini batch translate HTTP ${res.status}`)
+    }
+    const data = (await res.json()) as {
+      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>
+    }
+    raw = (data.candidates?.[0]?.content?.parts ?? [])
+      .map((p) => p.text ?? '')
+      .join('')
+      .trim()
+  } else if (provider.kind === 'openai-compatible') {
+    const base = (provider.baseUrl || 'https://api.openai.com/v1').replace(/\/+$/, '')
+    const res = await fetchFn(`${base}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+      },
+      body: JSON.stringify({
+        model: provider.model,
+        messages: [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userPrompt },
+        ],
+        temperature: 0.1,
+        max_tokens: 2048,
+      }),
+      signal: createAbortSignal(15_000),
+    })
+    if (!res.ok) {
+      throw new Error(`AI batch translate HTTP ${res.status}`)
+    }
+    const data = (await res.json()) as {
+      choices?: Array<{ message?: { content?: string } }>
+    }
+    raw = data.choices?.[0]?.message?.content?.trim() ?? ''
+  } else {
+    const client = new LLMClient()
+    const wrappedFetch: typeof fetch = (input, init) =>
+      fetchFn(
+        typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url,
+        init,
+      )
+    const res = await client.chat(
+      provider,
+      [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      [],
+      wrappedFetch,
+    )
+    raw = res.content.trim()
+  }
+
+  const parsed = extractJsonObjectFromText<{ items?: unknown }>(raw)
+  if (
+    !Array.isArray(parsed?.items) ||
+    parsed.items.length !== texts.length ||
+    !parsed.items.every((item) => typeof item === 'string')
+  ) {
+    throw new Error('AI 批量译文格式不匹配')
+  }
+  return parsed.items.map((item, idx) => item.trim() || texts[idx]!)
+}
+
 export class ImTranslateService {
   private readonly incomingCache = new Map<string, string>()
 
@@ -288,6 +404,7 @@ export class ImTranslateService {
     texts: string[],
     targetLang = 'zh-CN',
     fetchFn: MeetingFetchLike = fetch,
+    options?: { llmProvider?: LLMProviderConfig | null },
   ): Promise<string[]> {
     if (texts.length === 0) return []
     const cleanLang = targetLang.trim() || 'zh-CN'
@@ -305,7 +422,24 @@ export class ImTranslateService {
     }
 
     if (misses.length > 0) {
-      const translatedMisses = await translateTexts(misses, cleanLang, fetchFn)
+      let translatedMisses: string[]
+      try {
+        translatedMisses = await translateTexts(misses, cleanLang, fetchFn)
+      } catch (freeErr) {
+        if (!options?.llmProvider) {
+          throw freeErr
+        }
+        try {
+          translatedMisses = await callImIncomingBatchLlm(
+            options.llmProvider,
+            misses,
+            cleanLang,
+            fetchFn,
+          )
+        } catch {
+          throw freeErr
+        }
+      }
       for (let i = 0; i < misses.length; i += 1) {
         const src = misses[i]!
         const dst = translatedMisses[i]?.trim()

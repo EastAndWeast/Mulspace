@@ -1,5 +1,5 @@
 {
   "remindMode": "prompt",
-  "remindTitle": "自动更新安装体验修复 (v1.0.38)",
-  "remindMessage": "修复 Windows 未签名安装包无法通过用户确认自动静默升级的问题（严格保留 SHA-512 完整性校验与篡改强拒），同时修复 macOS 更新目录 app.asar 清理残留并加固原位替换脚本的失败日志与自动回滚恢复。"
+  "remindTitle": "翻译限流兜底升级 (v1.0.39)",
+  "remindMessage": "修复共享代理出口 IP 触发 Google / MyMemory HTTP 429 限流导致翻译失败的问题：新增必应（Bing）与有道（Youdao）免费翻译源兜底、Google 429 联动 5 分钟冷却降级，以及 IM 收消息批量翻译的已配置大模型自动兜底。"
 }

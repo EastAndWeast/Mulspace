@@ -10,7 +10,7 @@ describe('translate-service', () => {
     resetTranslateProviderHealth()
   })
 
-  it('uses translate.google.com first and falls back through clients5, googleapis, and MyMemory', async () => {
+  it('uses translate.google.com first and falls back through bing, youdao, clients5, googleapis, and MyMemory', async () => {
     const primaryRes = await translateSingleText('Hello world', 'zh-CN', async (url) => {
       expect(url).toContain('translate.google.com')
       return {
@@ -35,11 +35,124 @@ describe('translate-service', () => {
     })
     expect(seenHosts).toEqual([
       'translate.google.com',
+      'cn.bing.com',
+      'www.bing.com',
+      'm.youdao.com',
       'clients5.google.com',
       'translate.googleapis.com',
       'api.mymemory.translated.net',
     ])
     expect(fallbackRes).toBe('早上好')
+  })
+
+  it('falls back to Bing on Google HTTP 429, caches token, and skips all Google endpoints while rate-limited', async () => {
+    let bingPageFetches = 0
+    const firstHosts: string[] = []
+    const bingRes1 = await translateSingleText('Are there any fees?', 'zh-CN', async (url, init) => {
+      const host = new URL(url).hostname
+      firstHosts.push(host)
+      if (host === 'translate.google.com') {
+        return { ok: false, status: 429, json: async () => ({}) }
+      }
+      if (url === 'https://cn.bing.com/translator') {
+        bingPageFetches++
+        expect(init?.headers).toBeDefined()
+        return {
+          ok: true,
+          status: 200,
+          url: 'https://cn.bing.com/translator',
+          json: async () => ({}),
+          text: async () =>
+            '<div data-iid="translator.5023"></div><script>var a={IG:"ABC123"};params_AbusePreventionHelper = [1234567,"tok_xyz",3600000];</script>',
+        }
+      }
+      if (url.includes('cn.bing.com/ttranslatev3')) {
+        expect(String(init?.body ?? '')).toContain('token=tok_xyz')
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ translations: [{ text: '有任何费用吗？', to: 'zh-Hans' }] }],
+        }
+      }
+      throw new Error(`unexpected url: ${url}`)
+    })
+    expect(bingRes1).toBe('有任何费用吗？')
+    expect(bingPageFetches).toBe(1)
+    expect(firstHosts).toEqual([
+      'translate.google.com',
+      'cn.bing.com',
+      'cn.bing.com',
+    ])
+
+    // Second call skips google/clients5/googleapis (429 cooldown) and reuses cached Bing token
+    const secondHosts: string[] = []
+    const bingRes2 = await translateSingleText('Good morning', 'zh-CN', async (url) => {
+      secondHosts.push(new URL(url).hostname)
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ translations: [{ text: '早上好', to: 'zh-Hans' }] }],
+      }
+    })
+    expect(bingRes2).toBe('早上好')
+    expect(bingPageFetches).toBe(1)
+    expect(secondHosts).toEqual(['cn.bing.com'])
+  })
+
+  it('refreshes Bing token once on HTTP 401 and falls back to Youdao with HTML entity decoding', async () => {
+    let bingPageFetches = 0
+    let bingPostCount = 0
+    const refreshed = await translateSingleText('Hello', 'zh-CN', async (url, init) => {
+      if (url.includes('translate.google.com')) {
+        return { ok: false, status: 429, json: async () => ({}) }
+      }
+      if (url === 'https://cn.bing.com/translator') {
+        bingPageFetches++
+        return {
+          ok: true,
+          status: 200,
+          url: 'https://cn.bing.com/translator',
+          json: async () => ({}),
+          text: async () =>
+            `data-iid="translator.5023" IG:"IG${bingPageFetches}" params_AbusePreventionHelper = [1,"tok_${bingPageFetches}",3600000]`,
+        }
+      }
+      if (url.includes('ttranslatev3')) {
+        bingPostCount++
+        if (bingPostCount === 1) {
+          return { ok: false, status: 401, json: async () => ({}) }
+        }
+        expect(String(init?.body ?? '')).toContain('token=tok_2')
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ translations: [{ text: '你好', to: 'zh-Hans' }] }],
+        }
+      }
+      throw new Error(`unexpected url: ${url}`)
+    })
+    expect(refreshed).toBe('你好')
+    expect(bingPageFetches).toBe(2)
+    expect(bingPostCount).toBe(2)
+
+    resetTranslateProviderHealth()
+    const youdaoRes = await translateTexts(['Hello & <world>', 'Good morning'], 'zh-CN', async (url) => {
+      if (url.includes('translate.google.com')) {
+        return { ok: false, status: 429, json: async () => ({}) }
+      }
+      if (url.includes('bing.com')) {
+        return { ok: false, status: 503, json: async () => ({}) }
+      }
+      expect(url).toBe('https://m.youdao.com/translate')
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({}),
+        text: async () =>
+          '<ul id="translateResult"><li>你好 &amp; &lt;世界&gt;\n[[WB_SEG_9482]]\n早上好</li></ul>',
+      }
+    })
+    expect(youdaoRes).toEqual(['你好 & <world>'.replace('world', '世界'), '早上好'])
   })
 
   it('parses clients5 array formats and deprioritizes recently failed providers', async () => {
@@ -50,13 +163,21 @@ describe('translate-service', () => {
       if (host === 'translate.google.com') {
         throw new Error('ERR_CONNECTION_TIMED_OUT')
       }
+      if (host === 'cn.bing.com' || host === 'www.bing.com' || host === 'm.youdao.com') {
+        return { ok: true, status: 200, json: async () => ({}) }
+      }
       return {
         ok: true,
         status: 200,
         json: async () => [['你好', 'en']],
       }
     })
-    expect(firstHosts).toEqual(['translate.google.com', 'clients5.google.com'])
+    expect(firstHosts).toEqual([
+      'translate.google.com',
+      'cn.bing.com',
+      'm.youdao.com',
+      'clients5.google.com',
+    ])
     expect(nestedRes).toBe('你好')
 
     const secondHosts: string[] = []
@@ -68,7 +189,7 @@ describe('translate-service', () => {
         json: async () => ['世界'],
       }
     })
-    // translate.google.com is on cooldown so clients5 is tried first
+    // google, bing, and youdao are on cooldown so clients5 is tried first
     expect(secondHosts).toEqual(['clients5.google.com'])
     expect(flatRes).toBe('世界')
   })
@@ -119,7 +240,7 @@ describe('translate-service', () => {
         }
       }),
     ).rejects.toThrow(
-      '翻译服务连接失败，请检查网络或当前工作区代理配置（google: ERR_CONNECTION_RESET；clients5: ERR_CONNECTION_RESET；googleapis: HTTP 502；mymemory: invalid）',
+      '翻译服务连接失败，请检查网络或当前工作区代理配置（google: ERR_CONNECTION_RESET；bing: ERR_CONNECTION_RESET；youdao: ERR_CONNECTION_RESET；clients5: ERR_CONNECTION_RESET；googleapis: HTTP 502；mymemory: invalid）',
     )
 
     resetTranslateProviderHealth()
