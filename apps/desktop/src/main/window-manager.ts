@@ -171,6 +171,7 @@ export class BrowserWindowManager
   private static readonly MAX_MANAGED_POPUP_WINDOWS = 8
   private readonly tabViews = new Map<TabId, WebContentsView>()
   private readonly webContentsIdToTabId = new Map<number, TabId>()
+  private readonly tabTranslateSeq = new Map<TabId, number>()
   private readonly deferredNewTabSpecs = new Map<TabId, { tab: Tab; workspace: Workspace }>()
   private readonly tabIdToWorkspaceId = new Map<TabId, WorkspaceId>()
   private readonly precomputedHintsByWorkspace = new Map<WorkspaceId, PrecomputedClientHints>()
@@ -1292,6 +1293,14 @@ export class BrowserWindowManager
     return this.windows.values().next().value?.baseWindow
   }
 
+  getBaseWindowForSender(webContentsId: number): BaseWindow | undefined {
+    const winId = this.chromeWebContentsToWindowId.get(webContentsId)
+    if (winId) {
+      return this.windows.get(winId)?.baseWindow
+    }
+    return this.getPrimaryBaseWindow()
+  }
+
   /** Restores, shows, and focuses the primary window when a second instance launches. */
   focusPrimaryWindow(): void {
     const win = this.getPrimaryBaseWindow()
@@ -1879,6 +1888,7 @@ export class BrowserWindowManager
       }
     }
     this.tabViews.delete(tabId)
+    this.tabTranslateSeq.delete(tabId)
     this.deferredNewTabSpecs.delete(tabId)
     this.tabIdToWorkspaceId.delete(tabId)
     const removedCert = this.allowedInsecureCertByTab.get(tabId)
@@ -3635,7 +3645,7 @@ export class BrowserWindowManager
             const firstRawSize = firstImgRaw.getSize()
             if (firstRawSize.width > 0 && firstRawSize.height > 0) {
               const dpr = win ? screen.getDisplayMatching(win.baseWindow.getBounds()).scaleFactor : 1
-              const downsample = dpr > 1 && effectivePageH > 5000 ? 0.5 : 1
+              const downsample = dpr > 1 && effectivePageH > 5000 ? 1 / dpr : 1
               const frame0Img =
                 downsample < 1
                   ? firstImgRaw.resize({ width: Math.max(1, Math.round(firstRawSize.width * downsample)) })
@@ -3776,9 +3786,9 @@ export class BrowserWindowManager
 
               if (slices.length === 1) {
                 return {
-                  dataUrl: frame0Img.toDataURL(),
-                  width: frame0Size.width,
-                  height: frame0Size.height,
+                  dataUrl: firstImgRaw.toDataURL(),
+                  width: firstRawSize.width,
+                  height: firstRawSize.height,
                 }
               }
 
@@ -3861,6 +3871,10 @@ export class BrowserWindowManager
     if (!view || view.webContents.isDestroyed() || !this.shouldShowTabView(tabId, view)) {
       throw new Error('当前标签页为主页或尚未加载网页，请打开目标网页后再整页翻译')
     }
+    const seq = (this.tabTranslateSeq.get(tabId) ?? 0) + 1
+    this.tabTranslateSeq.set(tabId, seq)
+    const startUrl = view.webContents.getURL()
+
     const rawItems = (await view.webContents.executeJavaScriptInIsolatedWorld(902, [
       { code: EXTRACT_PAGE_TEXTS_SCRIPT },
     ])) as Array<{
@@ -3872,7 +3886,7 @@ export class BrowserWindowManager
     }
     const items = rawItems
       .filter((item) => typeof item?.id === 'number' && typeof item?.text === 'string')
-      .slice(0, 220)
+      .slice(0, 320)
       .map((item) => ({ id: item.id, text: item.text.slice(0, 4000) }))
     if (items.length === 0) {
       return { translatedCount: 0, mode }
@@ -3881,12 +3895,23 @@ export class BrowserWindowManager
       items.map((item) => item.text),
       targetLang.trim(),
       this.createWorkspaceFetch(workspaceId),
+      workspaceId,
     )
+    const currentView = this.tabViews.get(tabId)
+    if (!currentView || currentView.webContents.isDestroyed()) {
+      return { translatedCount: 0, mode }
+    }
+    if (this.tabTranslateSeq.get(tabId) !== seq) {
+      return { translatedCount: 0, mode }
+    }
+    if (currentView.webContents.getURL() !== startUrl) {
+      throw new Error('页面已跳转，请在新页面重新翻译')
+    }
     const entries = items.map((item, idx) => ({
       id: item.id,
       translated: translated[idx] ?? item.text,
     }))
-    const applied = (await view.webContents.executeJavaScriptInIsolatedWorld(902, [
+    const applied = (await currentView.webContents.executeJavaScriptInIsolatedWorld(902, [
       { code: buildApplyTranslationsScript(entries, mode) },
     ])) as number
     return {
@@ -3895,7 +3920,11 @@ export class BrowserWindowManager
     }
   }
 
-  async restoreTabPageTranslation(tabId: TabId): Promise<void> {
+  async restoreTabPageTranslation(workspaceId: WorkspaceId, tabId: TabId): Promise<void> {
+    if (this.tabIdToWorkspaceId.get(tabId) !== workspaceId) {
+      throw new Error('目标标签页不属于当前工作区')
+    }
+    this.tabTranslateSeq.set(tabId, (this.tabTranslateSeq.get(tabId) ?? 0) + 1)
     const view = this.tabViews.get(tabId)
     if (!view || view.webContents.isDestroyed()) return
     await view.webContents.executeJavaScriptInIsolatedWorld(902, [

@@ -369,6 +369,12 @@ export function MeetingCopilotDialog({
     setRealtimeDraft({ ...DEFAULT_REALTIME_API, ...state.config.realtimeApi })
   }, [open, state.config])
 
+  useEffect(() => {
+    if (open && tab === 'models') {
+      setTranslateEngine(state.config.translateEngine)
+    }
+  }, [open, tab, state.config.translateEngine])
+
   const isMeetTab = Boolean(activeTab && /^https:\/\/meet\.google\.com\b/i.test(activeTab.url))
   const isMeetReady = isMeetTab || state.meetStatus.isMeetPage
   const currentMode: MeetingInteractionMode =
@@ -489,7 +495,11 @@ export function MeetingCopilotDialog({
         await window.browserApi.stopMeetingCopilot()
         onToast('已结束会议模式')
       } else {
-        await window.browserApi.startMeetingCopilot(activeWorkspace.id, activeTab?.id, false)
+        await window.browserApi.startMeetingCopilot(
+          activeWorkspace.id,
+          isMeetTab ? activeTab?.id : undefined,
+          false,
+        )
         onToast('已开启会议模式')
       }
     } catch (err) {
@@ -508,7 +518,11 @@ export function MeetingCopilotDialog({
         onToast('已隐藏双语字幕窗')
       } else {
         if (!state.active) {
-          await window.browserApi.startMeetingCopilot(activeWorkspace.id, activeTab?.id, true)
+          await window.browserApi.startMeetingCopilot(
+            activeWorkspace.id,
+            isMeetTab ? activeTab?.id : undefined,
+            true,
+          )
         } else {
           await window.browserApi.setMeetingOverlayVisible(true)
         }
@@ -1474,6 +1488,13 @@ export function MeetingCopilotDialog({
                         <option value="echo">echo（温和男声）</option>
                         <option value="shimmer">shimmer（明快女声）</option>
                         <option value="fable">fable（英伦叙述）</option>
+                        <option value="af_heart">af_heart（Kokoro 本地女声）</option>
+                        {ttsDraft.voice &&
+                        !['nova', 'alloy', 'onyx', 'echo', 'shimmer', 'fable', 'af_heart'].includes(
+                          ttsDraft.voice,
+                        ) ? (
+                          <option value={ttsDraft.voice}>{ttsDraft.voice}</option>
+                        ) : null}
                       </select>
                     </div>
                   </label>

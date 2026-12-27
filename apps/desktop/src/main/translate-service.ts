@@ -38,27 +38,60 @@ interface TranslateAttemptOutcome {
   reason?: string
 }
 
+interface TranslateScopeState {
+  failedUntil: Map<TranslateProviderId, number>
+  bingSession: BingSession | null
+  bingSessionInFlight: Promise<BingSession | { reason: string; status?: number }> | null
+}
+
 interface TranslateProviderDef {
   id: TranslateProviderId
   timeoutMs: number
-  run: (text: string, targetLang: string, fetchFn: FetchLike, timeoutMs: number) => Promise<TranslateAttemptOutcome>
+  run: (
+    text: string,
+    targetLang: string,
+    fetchFn: FetchLike,
+    timeoutMs: number,
+    state: TranslateScopeState,
+  ) => Promise<TranslateAttemptOutcome>
 }
 
-const failedUntilByProvider = new Map<TranslateProviderId, number>()
-let cachedBingSession: BingSession | null = null
+const MAX_SCOPE_STATES = 32
+const scopeStates = new Map<string, TranslateScopeState>()
 
-export function resetTranslateProviderHealth(): void {
-  failedUntilByProvider.clear()
-  cachedBingSession = null
+function getScopeState(scopeKey = 'default'): TranslateScopeState {
+  const key = scopeKey || 'default'
+  let state = scopeStates.get(key)
+  if (!state) {
+    if (scopeStates.size >= MAX_SCOPE_STATES) {
+      const oldest = scopeStates.keys().next().value
+      if (oldest !== undefined) scopeStates.delete(oldest)
+    }
+    state = {
+      failedUntil: new Map<TranslateProviderId, number>(),
+      bingSession: null,
+      bingSessionInFlight: null,
+    }
+    scopeStates.set(key, state)
+  }
+  return state
 }
 
-function recordProviderFailure(id: TranslateProviderId, status?: number): void {
+export function resetTranslateProviderHealth(scopeKey?: string): void {
+  if (scopeKey !== undefined) {
+    scopeStates.delete(scopeKey || 'default')
+    return
+  }
+  scopeStates.clear()
+}
+
+function recordProviderFailure(state: TranslateScopeState, id: TranslateProviderId, status?: number): void {
   const isRateLimit = status === 429
   const until = Date.now() + (isRateLimit ? RATE_LIMIT_COOLDOWN_MS : PROVIDER_COOLDOWN_MS)
-  failedUntilByProvider.set(id, until)
+  state.failedUntil.set(id, until)
   if (isRateLimit && GOOGLE_PROVIDER_IDS.includes(id)) {
     for (const gId of GOOGLE_PROVIDER_IDS) {
-      failedUntilByProvider.set(gId, until)
+      state.failedUntil.set(gId, until)
     }
   }
 }
@@ -84,11 +117,37 @@ function parseClients5Response(data: unknown): string | null {
   return null
 }
 
-function buildMyMemoryUrl(text: string, targetLang: string): string {
-  const hasCjk = /[\u4e00-\u9fff]/.test(text)
+async function translateViaMyMemory(
+  text: string,
+  targetLang: string,
+  fetchFn: FetchLike,
+  timeoutMs: number,
+): Promise<TranslateAttemptOutcome> {
+  if (text.length > 480) {
+    return { skipped: true }
+  }
   const hasKana = /[\u3040-\u30ff]/.test(text)
-  const srcLang = hasKana ? 'ja' : hasCjk && !/^zh/i.test(targetLang) ? 'zh-CN' : 'en'
-  return `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text.slice(0, 480))}&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`
+  const hasHangul = /[\uac00-\ud7af]/.test(text)
+  const hasCjk = /[\u4e00-\u9fff]/.test(text)
+  const srcLang = hasKana ? 'ja' : hasHangul ? 'ko' : hasCjk ? 'zh-CN' : 'en'
+  const srcBase = srcLang.split('-')[0]!.toLowerCase()
+  const dstBase = targetLang.trim().split('-')[0]!.toLowerCase()
+  if (srcBase && dstBase && srcBase === dstBase) {
+    return { skipped: true }
+  }
+  const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(text)}&langpair=${encodeURIComponent(`${srcLang}|${targetLang}`)}`
+  const { res, body } = await fetchWithTimeout(
+    url,
+    { headers: { Accept: 'application/json' } },
+    timeoutMs,
+    fetchFn,
+    (r) => r.json(),
+  )
+  if (!res.ok) {
+    return { status: res.status, reason: `HTTP ${res.status}` }
+  }
+  const translated = parseMyMemoryResponse(body)
+  return translated ? { translated } : { reason: 'invalid' }
 }
 
 function parseMyMemoryResponse(data: unknown): string | null {
@@ -259,16 +318,28 @@ async function translateViaBing(
   targetLang: string,
   fetchFn: FetchLike,
   timeoutMs: number,
+  state: TranslateScopeState,
 ): Promise<TranslateAttemptOutcome> {
   const toLang = mapToBingTargetLang(targetLang)
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let session = cachedBingSession
+    let session = state.bingSession
     if (!session || session.expiresAt <= Date.now()) {
-      const fetched = await fetchBingSession(fetchFn, Math.min(timeoutMs, 6_000))
+      if (!state.bingSessionInFlight) {
+        state.bingSessionInFlight = fetchBingSession(fetchFn, Math.min(timeoutMs, 6_000))
+      }
+      const inFlight = state.bingSessionInFlight
+      let fetched: BingSession | { reason: string; status?: number }
+      try {
+        fetched = await inFlight
+      } finally {
+        if (state.bingSessionInFlight === inFlight) {
+          state.bingSessionInFlight = null
+        }
+      }
       if (!('token' in fetched)) {
         return { status: fetched.status, reason: fetched.reason }
       }
-      cachedBingSession = fetched
+      state.bingSession = fetched
       session = fetched
     }
 
@@ -301,7 +372,7 @@ async function translateViaBing(
     )
 
     if ((res.status === 401 || res.status === 403) && attempt === 0) {
-      cachedBingSession = null
+      if (state.bingSession === session) state.bingSession = null
       continue
     }
     if (!res.ok) {
@@ -311,7 +382,7 @@ async function translateViaBing(
     if (body && typeof body === 'object' && !Array.isArray(body)) {
       const obj = body as { statusCode?: number; ShowCaptcha?: boolean }
       if ((obj.statusCode === 205 || obj.ShowCaptcha) && attempt === 0) {
-        cachedBingSession = null
+        if (state.bingSession === session) state.bingSession = null
         continue
       }
     }
@@ -436,14 +507,19 @@ const FREE_TRANSLATE_PROVIDERS: readonly TranslateProviderDef[] = [
       `https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=${encodeURIComponent(targetLang)}&dt=t&q=${encodeURIComponent(text)}`,
     parseGoogleSingleResponse,
   ),
-  makeJsonProvider('mymemory', 5_500, buildMyMemoryUrl, parseMyMemoryResponse),
+  {
+    id: 'mymemory',
+    timeoutMs: 5_500,
+    run: (text, targetLang, fetchFn, timeoutMs) =>
+      translateViaMyMemory(text, targetLang, fetchFn, timeoutMs),
+  },
 ]
 
-function orderProviders(now: number): TranslateProviderDef[] {
+function orderProviders(state: TranslateScopeState, now: number): TranslateProviderDef[] {
   const healthy: TranslateProviderDef[] = []
   const cooledDown: TranslateProviderDef[] = []
   for (const provider of FREE_TRANSLATE_PROVIDERS) {
-    const failedUntil = failedUntilByProvider.get(provider.id) ?? 0
+    const failedUntil = state.failedUntil.get(provider.id) ?? 0
     if (failedUntil <= now) {
       healthy.push(provider)
     } else {
@@ -457,26 +533,28 @@ export async function translateSingleText(
   text: string,
   targetLang: string,
   fetchFn: FetchLike = fetch,
+  scopeKey = 'default',
 ): Promise<string> {
   const trimmed = text.trim()
   if (!trimmed) return text
 
-  const ordered = orderProviders(Date.now())
+  const state = getScopeState(scopeKey)
+  const ordered = orderProviders(state, Date.now())
   const failures: string[] = []
 
   for (const provider of ordered) {
     try {
-      const outcome = await provider.run(text, targetLang, fetchFn, provider.timeoutMs)
+      const outcome = await provider.run(text, targetLang, fetchFn, provider.timeoutMs, state)
       if (outcome.skipped) continue
       if (outcome.translated) {
-        failedUntilByProvider.delete(provider.id)
+        state.failedUntil.delete(provider.id)
         return outcome.translated
       }
-      recordProviderFailure(provider.id, outcome.status)
+      recordProviderFailure(state, provider.id, outcome.status)
       failures.push(`${provider.id}: ${outcome.reason ?? 'invalid'}`)
     } catch (err) {
       const timedOut = Boolean((err as { __wbTimedOut?: boolean } | null)?.__wbTimedOut)
-      recordProviderFailure(provider.id)
+      recordProviderFailure(state, provider.id)
       failures.push(`${provider.id}: ${summarizeFetchError(err, timedOut)}`)
     }
   }
@@ -492,6 +570,7 @@ export async function translateTexts(
   texts: string[],
   targetLang: string,
   fetchFn: FetchLike = fetch,
+  scopeKey = 'default',
 ): Promise<string[]> {
   if (texts.length === 0) return []
 
@@ -538,12 +617,12 @@ export async function translateTexts(
   for (const chunk of chunks) {
     if (chunk.length === 1) {
       const idx = chunk[0]!
-      translatedUnique[idx] = await translateSingleText(uniqueTexts[idx]!, targetLang, fetchFn)
+      translatedUnique[idx] = await translateSingleText(uniqueTexts[idx]!, targetLang, fetchFn, scopeKey)
       continue
     }
 
     const joined = chunk.map((idx) => uniqueTexts[idx]!).join(SEGMENT_SEP)
-    const batchOut = await translateSingleText(joined, targetLang, fetchFn)
+    const batchOut = await translateSingleText(joined, targetLang, fetchFn, scopeKey)
     const parts = batchOut.split(/\s*[\[【]{2}\s*WB_SEG_9482\s*[\]】]{2}\s*/g)
     if (parts.length === chunk.length) {
       chunk.forEach((idx, pos) => {
@@ -551,7 +630,7 @@ export async function translateTexts(
       })
     } else {
       for (const idx of chunk) {
-        translatedUnique[idx] = await translateSingleText(uniqueTexts[idx]!, targetLang, fetchFn)
+        translatedUnique[idx] = await translateSingleText(uniqueTexts[idx]!, targetLang, fetchFn, scopeKey)
       }
     }
   }
@@ -563,45 +642,55 @@ export async function translateTexts(
 }
 
 export const EXTRACT_PAGE_TEXTS_SCRIPT = `(() => {
-  const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'CODE', 'PRE', 'TEXTAREA', 'INPUT', 'SVG', 'SELECT']);
-  if (!window.__mulspaceTranslateNodes) window.__mulspaceTranslateNodes = [];
-  if (!window.__mulspaceTranslateOrig) window.__mulspaceTranslateOrig = [];
-
-  if (window.__mulspaceTranslateNodes.length > 0 && window.__mulspaceTranslateOrig.length === window.__mulspaceTranslateNodes.length) {
-    const existing = [];
-    for (let i = 0; i < window.__mulspaceTranslateNodes.length; i++) {
-      const n = window.__mulspaceTranslateNodes[i];
-      const orig = window.__mulspaceTranslateOrig[i];
-      if (n && n.isConnected && typeof orig === 'string') {
-        existing.push({ id: i, text: orig });
-      }
-    }
-    if (existing.length > 0) return existing;
+  const SKIP_SELECTOR = 'script, style, noscript, code, pre, textarea, input, svg, select, option, kbd, samp, [contenteditable="true"], [data-mulspace-tr="1"]';
+  const MAX_NODES = 320;
+  if (!(window.__mulspaceTranslateOrigMap instanceof WeakMap)) {
+    window.__mulspaceTranslateOrigMap = new WeakMap();
   }
+  if (!(window.__mulspaceTranslateAllNodes instanceof Set)) {
+    window.__mulspaceTranslateAllNodes = new Set();
+  }
+  const origMap = window.__mulspaceTranslateOrigMap;
+  const allNodes = window.__mulspaceTranslateAllNodes;
 
   const nodes = [];
   const orig = [];
   const results = [];
-  const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
-  let cur;
-  while ((cur = walker.nextNode())) {
-    if (results.length >= 220) break;
-    const parent = cur.parentElement;
-    if (!parent) continue;
-    if (parent.closest('[data-mulspace-tr="1"]')) continue;
-    if (SKIP_TAGS.has(parent.tagName)) continue;
-    if (parent.isContentEditable) continue;
-    const style = window.getComputedStyle(parent);
-    if (!style || style.display === 'none' || style.visibility === 'hidden') continue;
-    const raw = cur.nodeValue || '';
-    const trimmed = raw.trim();
-    if (trimmed.length < 2) continue;
-    if (/^[\\d\\s.,:%+\\-–—/|\\\\()\\[\\]{}!@#$^&*_=~<>?]+$/.test(trimmed)) continue;
-    const id = nodes.length;
-    nodes.push(cur);
-    orig.push(raw);
-    results.push({ id, text: trimmed });
+  const seen = new Set();
+
+  const walkRoot = (root) => {
+    if (!root || results.length >= MAX_NODES) return;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let cur;
+    while ((cur = walker.nextNode())) {
+      if (results.length >= MAX_NODES) break;
+      if (seen.has(cur)) continue;
+      seen.add(cur);
+      const parent = cur.parentElement;
+      if (!parent) continue;
+      if (parent.closest(SKIP_SELECTOR)) continue;
+      if (parent.isContentEditable) continue;
+      const style = window.getComputedStyle(parent);
+      if (!style || style.display === 'none' || style.visibility === 'hidden') continue;
+      const raw = origMap.has(cur) ? origMap.get(cur) : (cur.nodeValue || '');
+      const trimmed = raw.trim();
+      if (trimmed.length < 2) continue;
+      if (/^[\\d\\s.,:%+\\-–—/|\\\\()\\[\\]{}!@#$^&*_=~<>?]+$/.test(trimmed)) continue;
+      origMap.set(cur, raw);
+      allNodes.add(cur);
+      const id = nodes.length;
+      nodes.push(cur);
+      orig.push(raw);
+      results.push({ id, text: trimmed });
+    }
+  };
+
+  const mainRoots = document.querySelectorAll('main, article, [role="main"]');
+  for (const r of mainRoots) {
+    walkRoot(r);
   }
+  walkRoot(document.body || document.documentElement);
+
   window.__mulspaceTranslateNodes = nodes;
   window.__mulspaceTranslateOrig = orig;
   return results;
@@ -617,12 +706,25 @@ export function buildApplyTranslationsScript(
     const mode = ${JSON.stringify(mode)};
     const nodes = window.__mulspaceTranslateNodes || [];
     const orig = window.__mulspaceTranslateOrig || [];
+    const origMap = window.__mulspaceTranslateOrigMap instanceof WeakMap ? window.__mulspaceTranslateOrigMap : null;
+    if (!(window.__mulspaceTranslateAllNodes instanceof Set)) {
+      window.__mulspaceTranslateAllNodes = new Set();
+    }
+    const allNodes = window.__mulspaceTranslateAllNodes;
     document.querySelectorAll('[data-mulspace-tr="1"]').forEach((el) => el.remove());
+    if (mode === 'bilingual' && origMap) {
+      for (const n of allNodes) {
+        if (n && n.isConnected && origMap.has(n)) {
+          n.nodeValue = origMap.get(n);
+        }
+      }
+    }
     let applied = 0;
     for (const item of entries) {
       const node = nodes[item.id];
       const originalRaw = orig[item.id];
       if (!node || !node.isConnected || typeof originalRaw !== 'string') continue;
+      allNodes.add(node);
       if (mode === 'replace') {
         const leading = originalRaw.match(/^\\s*/)?.[0] || '';
         const trailing = originalRaw.match(/\\s*$/)?.[0] || '';
@@ -646,6 +748,14 @@ export function buildApplyTranslationsScript(
 
 export const RESTORE_PAGE_TRANSLATIONS_SCRIPT = `(() => {
   document.querySelectorAll('[data-mulspace-tr="1"]').forEach((el) => el.remove());
+  const origMap = window.__mulspaceTranslateOrigMap instanceof WeakMap ? window.__mulspaceTranslateOrigMap : null;
+  if (origMap && window.__mulspaceTranslateAllNodes instanceof Set) {
+    for (const n of window.__mulspaceTranslateAllNodes) {
+      if (n && n.isConnected && origMap.has(n)) {
+        n.nodeValue = origMap.get(n);
+      }
+    }
+  }
   const nodes = window.__mulspaceTranslateNodes || [];
   const orig = window.__mulspaceTranslateOrig || [];
   for (let i = 0; i < nodes.length; i++) {
@@ -655,4 +765,8 @@ export const RESTORE_PAGE_TRANSLATIONS_SCRIPT = `(() => {
       n.nodeValue = o;
     }
   }
+  window.__mulspaceTranslateAllNodes = new Set();
+  window.__mulspaceTranslateNodes = [];
+  window.__mulspaceTranslateOrig = [];
+  window.__mulspaceTranslateOrigMap = new WeakMap();
 })()`

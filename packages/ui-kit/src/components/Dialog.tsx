@@ -70,6 +70,8 @@ export function trapFocusInContainer(
   return false
 }
 
+const activeDialogStack: symbol[] = []
+
 export interface DialogProps {
   open: boolean
   title: string
@@ -82,9 +84,14 @@ export interface DialogProps {
 export function Dialog({ open, title, onClose, footer, backdropClassName, children }: DialogProps) {
   const panelRef = useRef<HTMLDivElement | null>(null)
   const previousFocusRef = useRef<HTMLElement | null>(null)
+  const onCloseRef = useRef(onClose)
+  onCloseRef.current = onClose
 
   useEffect(() => {
     if (!open) return
+    const dialogId = Symbol('wb-dialog')
+    activeDialogStack.push(dialogId)
+
     previousFocusRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null
 
@@ -93,6 +100,17 @@ export function Dialog({ open, title, onClose, footer, backdropClassName, childr
       if (!panel) return
       const active = document.activeElement
       if (active instanceof Node && panel.contains(active)) return
+      const body = panel.querySelector('.wb-dialog__body')
+      const autoFocusEl = body?.querySelector<HTMLElement>('[data-autofocus]')
+      if (autoFocusEl && !autoFocusEl.hasAttribute('disabled')) {
+        autoFocusEl.focus()
+        return
+      }
+      const bodyFocusables = body ? getFocusableElements(body) : []
+      if (bodyFocusables[0]) {
+        bodyFocusables[0].focus()
+        return
+      }
       const focusables = getFocusableElements(panel)
       if (focusables[0]) {
         focusables[0].focus()
@@ -102,9 +120,12 @@ export function Dialog({ open, title, onClose, footer, backdropClassName, childr
     })
 
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (activeDialogStack[activeDialogStack.length - 1] !== dialogId) return
       if (event.key === 'Escape') {
+        event.preventDefault()
         event.stopPropagation()
-        onClose()
+        event.stopImmediatePropagation()
+        onCloseRef.current()
         return
       }
       if (event.key === 'Tab') {
@@ -115,13 +136,17 @@ export function Dialog({ open, title, onClose, footer, backdropClassName, childr
     return () => {
       window.cancelAnimationFrame(focusTimer)
       window.removeEventListener('keydown', onKeyDown, true)
+      const idx = activeDialogStack.lastIndexOf(dialogId)
+      if (idx >= 0) {
+        activeDialogStack.splice(idx, 1)
+      }
       const prev = previousFocusRef.current
       previousFocusRef.current = null
       if (prev && prev.isConnected) {
         prev.focus()
       }
     }
-  }, [open, onClose])
+  }, [open])
 
   if (!open) return null
 

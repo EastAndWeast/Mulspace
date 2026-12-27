@@ -71,6 +71,8 @@ describe('ImTranslateService', () => {
     }
 
     let capturedBody: Record<string, unknown> = {}
+    let capturedUrl = ''
+    let capturedHeaders: Record<string, string> = {}
     const geminiRes = await service.translateOutgoing(
       {
         text: '我们本地电汇通常 2 到 3 小时到账，今天收款没有额外手续费。',
@@ -81,7 +83,9 @@ describe('ImTranslateService', () => {
       },
       {
         llmProvider: geminiProvider,
-        fetchFn: async (_url, init) => {
+        fetchFn: async (url, init) => {
+          capturedUrl = url
+          capturedHeaders = (init?.headers ?? {}) as Record<string, string>
           capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
           return new Response(
             JSON.stringify({
@@ -109,6 +113,8 @@ describe('ImTranslateService', () => {
     )
 
     expect(geminiRes.usedEngine).toBe('ai')
+    expect(capturedUrl).not.toContain('key=')
+    expect(capturedHeaders['x-goog-api-key']).toBe('test-key')
     expect(geminiRes.translated).toContain('2–3 hours')
     expect(geminiRes.alternatives).toEqual([
       'Local wires normally arrive in 2–3 hours with zero extra fees.',
@@ -215,5 +221,66 @@ describe('ImTranslateService', () => {
       { llmProvider: openaiProvider },
     )
     expect(out).toEqual(['有手续费吗？', '接受美元'])
+  })
+
+  it('respects engine=free and engine=ai strictly on incoming batch translation', async () => {
+    const { resetTranslateProviderHealth } = await import('../translate-service.js')
+    resetTranslateProviderHealth()
+    const service = new ImTranslateService()
+    const openaiProvider: LLMProviderConfig = {
+      id: 'im_oai',
+      name: 'OpenAI',
+      kind: 'openai-compatible',
+      baseUrl: 'https://api.example.com/v1',
+      apiKey: 'sk-test',
+      model: 'gpt-4o-mini',
+      enabled: true,
+    }
+
+    let llmCalled = false
+    await expect(
+      service.translateIncomingBatch(
+        ['Hello team'],
+        'zh-CN',
+        async (url) => {
+          if (url.includes('/chat/completions')) {
+            llmCalled = true
+          }
+          return new Response('rate limited', { status: 429 })
+        },
+        { engine: 'free', llmProvider: openaiProvider, scopeKey: 'ws_free' },
+      ),
+    ).rejects.toThrow('翻译服务连接失败')
+    expect(llmCalled).toBe(false)
+
+    await expect(
+      service.translateIncomingBatch(
+        ['Hello team'],
+        'zh-CN',
+        async () => new Response('', { status: 500 }),
+        { engine: 'ai', llmProvider: null, scopeKey: 'ws_ai' },
+      ),
+    ).rejects.toThrow('强制 AI 模式')
+
+    let freeCalled = false
+    const aiOut = await service.translateIncomingBatch(
+      ['Please confirm'],
+      'zh-CN',
+      async (url) => {
+        if (url.includes('/chat/completions')) {
+          return new Response(
+            JSON.stringify({
+              choices: [{ message: { content: JSON.stringify({ items: ['请确认'] }) } }],
+            }),
+            { status: 200 },
+          )
+        }
+        freeCalled = true
+        return new Response('', { status: 500 })
+      },
+      { engine: 'ai', llmProvider: openaiProvider, scopeKey: 'ws_ai' },
+    )
+    expect(aiOut).toEqual(['请确认'])
+    expect(freeCalled).toBe(false)
   })
 })

@@ -14,6 +14,7 @@ import {
   Sparkles,
   Store,
   Trash2,
+  X,
 } from 'lucide-react'
 import type {
   BuiltinFeatureModuleId,
@@ -163,12 +164,18 @@ export function AppMarketDialog({
   const [categoryFilter, setCategoryFilter] = useState<'all' | FeatureModuleCategory>('all')
   const [expandedConfigIds, setExpandedConfigIds] = useState<Record<string, boolean>>({})
   const [busyKey, setBusyKey] = useState<string | null>(null)
+  const [confirmKey, setConfirmKey] = useState<string | null>(null)
   const [storeUrlOrId, setStoreUrlOrId] = useState('')
 
   useEffect(() => {
     if (!open) return
     setActiveTab(initialTab)
+    setConfirmKey(null)
   }, [initialTab, open])
+
+  useEffect(() => {
+    setConfirmKey(null)
+  }, [activeTab])
 
   const enabledCount = useMemo(
     () => modulesState.modules.filter((m) => m.enabled).length,
@@ -209,6 +216,15 @@ export function AppMarketDialog({
     )
   }, [extensions, normalizedQuery])
 
+  const filteredDiscoverPacks = useMemo(() => {
+    if (!normalizedQuery) return PHASE2_DISCOVER_PACKS
+    return PHASE2_DISCOVER_PACKS.filter((pack) =>
+      `${pack.title} ${pack.badge} ${pack.description} ${pack.status}`
+        .toLowerCase()
+        .includes(normalizedQuery),
+    )
+  }, [normalizedQuery])
+
   const runBusy = async (key: string, fn: () => Promise<void>): Promise<void> => {
     if (busyKey) return
     setBusyKey(key)
@@ -239,10 +255,18 @@ export function AppMarketDialog({
           <Button
             variant="text"
             disabled={busyKey !== null}
-            onClick={() => void runBusy('reset', onResetModules)}
+            onBlur={() => setConfirmKey((prev) => (prev === 'reset' ? null : prev))}
+            onClick={() => {
+              if (confirmKey !== 'reset') {
+                setConfirmKey('reset')
+                return
+              }
+              setConfirmKey(null)
+              void runBusy('reset', onResetModules)
+            }}
           >
             <RotateCcw size={14} />
-            恢复默认配置
+            {confirmKey === 'reset' ? '确认恢复默认？' : '恢复默认配置'}
           </Button>
           <Button variant="filled" onClick={onClose}>
             完成
@@ -262,6 +286,17 @@ export function AppMarketDialog({
                 placeholder="搜索内置功能、Chrome 扩展或配置项..."
                 aria-label="搜索功能或扩展"
               />
+              {query ? (
+                <button
+                  type="button"
+                  className="wb-market-search__clear"
+                  aria-label="清空搜索"
+                  title="清空搜索"
+                  onClick={() => setQuery('')}
+                >
+                  <X size={13} />
+                </button>
+              ) : null}
             </div>
             <div className="wb-market-summary">
               已启用 <strong>{enabledCount}</strong>/{modulesState.modules.length} 个功能模块 ·{' '}
@@ -520,7 +555,17 @@ export function AppMarketDialog({
             ) : null}
 
             <div className="wb-market-ext-install">
-              <div className="wb-market-ext-install__row">
+              <form
+                className="wb-market-ext-install__row"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  if (!extensionsEngineEnabled || busyKey !== null || !storeUrlOrId.trim()) return
+                  void runBusy('install-store', async () => {
+                    await onInstallFromStore(storeUrlOrId.trim())
+                    setStoreUrlOrId('')
+                  })
+                }}
+              >
                 <input
                   type="text"
                   value={storeUrlOrId}
@@ -529,19 +574,14 @@ export function AppMarketDialog({
                   disabled={!extensionsEngineEnabled || busyKey !== null}
                 />
                 <Button
+                  type="submit"
                   variant="filled"
                   disabled={!extensionsEngineEnabled || busyKey !== null || !storeUrlOrId.trim()}
-                  onClick={() =>
-                    void runBusy('install-store', async () => {
-                      await onInstallFromStore(storeUrlOrId.trim())
-                      setStoreUrlOrId('')
-                    })
-                  }
                 >
                   <Download size={14} />
-                  安装扩展
+                  {busyKey === 'install-store' ? '正在安装…' : '安装扩展'}
                 </Button>
-              </div>
+              </form>
               <div className="wb-market-ext-install__actions">
                 <Button
                   variant="tonal"
@@ -632,12 +672,27 @@ export function AppMarketDialog({
                           <Button
                             variant="text"
                             disabled={busyKey !== null}
-                            title="卸载扩展"
-                            onClick={() =>
-                              void runBusy(`remove-ext:${ext.id}`, () => onRemove(ext.id))
+                            title={
+                              confirmKey === `remove-ext:${ext.id}`
+                                ? '再次点击确认卸载扩展'
+                                : '卸载扩展'
                             }
+                            onBlur={() =>
+                              setConfirmKey((prev) =>
+                                prev === `remove-ext:${ext.id}` ? null : prev,
+                              )
+                            }
+                            onClick={() => {
+                              const key = `remove-ext:${ext.id}`
+                              if (confirmKey !== key) {
+                                setConfirmKey(key)
+                                return
+                              }
+                              setConfirmKey(null)
+                              void runBusy(key, () => onRemove(ext.id))
+                            }}
                           >
-                            <Trash2 size={14} />
+                            {confirmKey === `remove-ext:${ext.id}` ? '确认卸载' : <Trash2 size={14} />}
                           </Button>
                         </div>
                       </div>
@@ -654,12 +709,15 @@ export function AppMarketDialog({
             <div className="wb-market-discover-intro">
               <div className="wb-market-discover-intro__title">按需下载与模块化路线（第二批预览）</div>
               <div className="wb-market-discover-intro__desc">
-                第一批已将全量 7 大内置能力与 Chrome 扩展整合至同一市场面板；后续将支持重量级运行时包按需下载与 SHA-256 校验安装，进一步减小默认安装包体积。
+                第一批已将全量 {modulesState.modules.length} 大内置能力与 Chrome 扩展整合至同一市场面板；后续将支持重量级运行时包按需下载与 SHA-256 校验安装，进一步减小默认安装包体积。
               </div>
             </div>
 
+            {filteredDiscoverPacks.length === 0 ? (
+              <div className="wb-market-empty">没有匹配的按需扩展包，请尝试更换搜索关键词。</div>
+            ) : (
             <div className="wb-market-list">
-              {PHASE2_DISCOVER_PACKS.map((pack) => (
+              {filteredDiscoverPacks.map((pack) => (
                 <div key={pack.id} className="wb-market-card">
                   <div className="wb-market-card__head">
                     <div className="wb-market-card__info">
@@ -699,6 +757,7 @@ export function AppMarketDialog({
                 </div>
               ))}
             </div>
+            )}
           </div>
         ) : null}
       </div>

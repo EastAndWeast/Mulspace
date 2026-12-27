@@ -35,6 +35,7 @@ export function FeedbackDialog({
   const [includePageUrl, setIncludePageUrl] = useState(true)
   const [includeCrashLog, setIncludeCrashLog] = useState(true)
   const [diagnostics, setDiagnostics] = useState<FeedbackDiagnosticsInfo | null>(null)
+  const [diagStatus, setDiagStatus] = useState<'loading' | 'ready' | 'error'>('loading')
   const [submitting, setSubmitting] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [submitted, setSubmitted] = useState<SubmitFeedbackResult | null>(null)
@@ -52,14 +53,23 @@ export function FeedbackDialog({
     setError(null)
     setSubmitted(null)
 
+    setDiagnostics(null)
+    setDiagStatus('loading')
+
     let cancelled = false
     void window.browserApi
       .getFeedbackDiagnostics()
       .then((info) => {
-        if (!cancelled) setDiagnostics(info)
+        if (!cancelled) {
+          setDiagnostics(info)
+          setDiagStatus('ready')
+        }
       })
       .catch(() => {
-        if (!cancelled) setDiagnostics(null)
+        if (!cancelled) {
+          setDiagnostics(null)
+          setDiagStatus('error')
+        }
       })
     return () => {
       cancelled = true
@@ -97,7 +107,9 @@ export function FeedbackDialog({
     <Dialog
       open={open}
       title="意见反馈 / 问题上报"
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose()
+      }}
       footer={
         submitted ? (
           <Button variant="filled" onClick={onClose}>
@@ -141,6 +153,7 @@ export function FeedbackDialog({
                 <Button
                   key={opt.id}
                   type="button"
+                  aria-pressed={category === opt.id}
                   variant={category === opt.id ? 'filled' : 'outlined'}
                   onClick={() => setCategory(opt.id)}
                 >
@@ -151,7 +164,14 @@ export function FeedbackDialog({
           </div>
 
           <label className="wb-field-label">
-            <span>简要标题 *</span>
+            <span>
+              简要标题 *
+              {title.trim().length > 0 && title.trim().length < 2 ? (
+                <em style={{ fontStyle: 'normal', fontWeight: 400, opacity: 0.72 }}>
+                  （至少 2 个字）
+                </em>
+              ) : null}
+            </span>
             <Input
               value={title}
               maxLength={120}
@@ -161,7 +181,14 @@ export function FeedbackDialog({
           </label>
 
           <label className="wb-field-label">
-            <span>详细描述 *</span>
+            <span>
+              详细描述 *
+              {description.trim().length > 0 && description.trim().length < 4 ? (
+                <em style={{ fontStyle: 'normal', fontWeight: 400, opacity: 0.72 }}>
+                  （至少 4 个字）
+                </em>
+              ) : null}
+            </span>
             <textarea
               className="wb-feedback-textarea"
               rows={4}
@@ -185,11 +212,13 @@ export function FeedbackDialog({
           <div className="wb-feedback-diag">
             <div className="wb-feedback-diag__head">
               <strong>随同附带的诊断信息</strong>
-              {diagnostics ? (
+              {diagStatus === 'ready' && diagnostics ? (
                 <span>
                   Mulspace v{diagnostics.appVersion} · {diagnostics.platform}
                   {diagnostics.chromeVersion ? ` · Chromium ${diagnostics.chromeVersion}` : ''}
                 </span>
+              ) : diagStatus === 'error' ? (
+                <span>未能读取诊断信息（不影响提交）</span>
               ) : (
                 <span>正在读取版本信息…</span>
               )}

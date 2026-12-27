@@ -166,13 +166,14 @@ async function callImOutgoingLlm(
       provider.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
     ).replace(/\/+$/, '')
     const model = provider.model || 'gemini-2.5-flash'
-    const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(
-      provider.apiKey ?? '',
-    )}`
+    const url = `${base}/models/${encodeURIComponent(model)}:generateContent`
     const send = (withZeroThink: boolean) =>
       fetchFn(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': provider.apiKey ?? '',
+        },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
@@ -306,13 +307,14 @@ async function callImIncomingBatchLlm(
       provider.baseUrl || 'https://generativelanguage.googleapis.com/v1beta'
     ).replace(/\/+$/, '')
     const model = provider.model || 'gemini-2.5-flash'
-    const url = `${base}/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(
-      provider.apiKey ?? '',
-    )}`
+    const url = `${base}/models/${encodeURIComponent(model)}:generateContent`
     const send = (withZeroThink: boolean) =>
       fetchFn(url, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': provider.apiKey ?? '',
+        },
         body: JSON.stringify({
           systemInstruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
@@ -404,10 +406,15 @@ export class ImTranslateService {
     texts: string[],
     targetLang = 'zh-CN',
     fetchFn: MeetingFetchLike = fetch,
-    options?: { llmProvider?: LLMProviderConfig | null },
+    options?: {
+      llmProvider?: LLMProviderConfig | null
+      engine?: ImTranslateEngine
+      scopeKey?: string
+    },
   ): Promise<string[]> {
     if (texts.length === 0) return []
     const cleanLang = targetLang.trim() || 'zh-CN'
+    const engine = options?.engine ?? 'auto'
 
     const misses: string[] = []
     const missSet = new Set<string>()
@@ -423,21 +430,35 @@ export class ImTranslateService {
 
     if (misses.length > 0) {
       let translatedMisses: string[]
-      try {
-        translatedMisses = await translateTexts(misses, cleanLang, fetchFn)
-      } catch (freeErr) {
+      if (engine === 'ai') {
         if (!options?.llmProvider) {
-          throw freeErr
+          throw new Error('已设为强制 AI 模式，请先配置可用的大模型 API Key')
         }
+        translatedMisses = await callImIncomingBatchLlm(
+          options.llmProvider,
+          misses,
+          cleanLang,
+          fetchFn,
+        )
+      } else if (engine === 'free') {
+        translatedMisses = await translateTexts(misses, cleanLang, fetchFn, options?.scopeKey)
+      } else {
         try {
-          translatedMisses = await callImIncomingBatchLlm(
-            options.llmProvider,
-            misses,
-            cleanLang,
-            fetchFn,
-          )
-        } catch {
-          throw freeErr
+          translatedMisses = await translateTexts(misses, cleanLang, fetchFn, options?.scopeKey)
+        } catch (freeErr) {
+          if (!options?.llmProvider) {
+            throw freeErr
+          }
+          try {
+            translatedMisses = await callImIncomingBatchLlm(
+              options.llmProvider,
+              misses,
+              cleanLang,
+              fetchFn,
+            )
+          } catch {
+            throw freeErr
+          }
         }
       }
       for (let i = 0; i < misses.length; i += 1) {
@@ -458,7 +479,7 @@ export class ImTranslateService {
 
   async translateOutgoing(
     req: ImOutgoingTranslateRequest,
-    deps: { fetchFn?: MeetingFetchLike; llmProvider?: LLMProviderConfig | null },
+    deps: { fetchFn?: MeetingFetchLike; llmProvider?: LLMProviderConfig | null; scopeKey?: string },
   ): Promise<ImOutgoingTranslateResult> {
     const clean = req.text.trim()
     if (!clean) {
@@ -490,7 +511,7 @@ export class ImTranslateService {
       }
     }
 
-    const translated = await translateSingleText(clean, req.targetLang || 'en', fetchFn)
+    const translated = await translateSingleText(clean, req.targetLang || 'en', fetchFn, deps.scopeKey)
     return {
       translated: translated.trim(),
       alternatives: [],

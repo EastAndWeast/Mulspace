@@ -19,6 +19,7 @@ export class MeetingOverlayWindow {
   private loadPromise: Promise<void> | null = null
   private lastState: MeetingCopilotState | null = null
   private destroying = false
+  private wantVisible = false
   private permissionInstalled = false
   private protectedFromCapture = true
   private wsAuthHookInstalled = false
@@ -55,6 +56,7 @@ export class MeetingOverlayWindow {
   }
 
   async show(initialState?: MeetingCopilotState): Promise<void> {
+    this.wantVisible = true
     if (initialState) {
       this.lastState = initialState
     }
@@ -62,7 +64,7 @@ export class MeetingOverlayWindow {
     if (this.loadPromise) {
       await this.loadPromise.catch(() => undefined)
     }
-    if (win.isDestroyed()) return
+    if (!this.wantVisible || win.isDestroyed()) return
     win.showInactive()
     win.setAlwaysOnTop(true, 'floating')
     if (this.lastState && !win.webContents.isDestroyed()) {
@@ -71,6 +73,7 @@ export class MeetingOverlayWindow {
   }
 
   hide(): void {
+    this.wantVisible = false
     if (this.win && !this.win.isDestroyed()) {
       this.win.hide()
     }
@@ -84,9 +87,8 @@ export class MeetingOverlayWindow {
   }
 
   sendIncomingAudio(payload: MeetingIncomingAudioEvent): void {
-    if (this.win && !this.win.isDestroyed() && !this.win.webContents.isDestroyed()) {
-      this.win.webContents.send(IPC_CHANNELS.MEETING_INCOMING_AUDIO, payload)
-    }
+    if (!this.isVisible() || !this.win || this.win.webContents.isDestroyed()) return
+    this.win.webContents.send(IPC_CHANNELS.MEETING_INCOMING_AUDIO, payload)
   }
 
   setContentProtection(enabled: boolean): void {
@@ -149,16 +151,16 @@ export class MeetingOverlayWindow {
     this.ensureOverlayAudioPermission()
 
     const workArea = screen.getPrimaryDisplay().workArea
-    const width = 680
-    const height = 264
+    const width = 740
+    const height = 290
     const x = Math.round(workArea.x + (workArea.width - width) / 2)
     const y = Math.round(workArea.y + workArea.height - height - 28)
 
     const overlayWin = new BrowserWindow({
       width,
       height,
-      minWidth: 460,
-      minHeight: 168,
+      minWidth: 560,
+      minHeight: 200,
       x,
       y,
       frame: false,
@@ -204,6 +206,7 @@ export class MeetingOverlayWindow {
     overlayWin.on('close', (event) => {
       if (this.destroying) return
       event.preventDefault()
+      this.wantVisible = false
       overlayWin.hide()
       this.options.onUserClosed?.()
     })

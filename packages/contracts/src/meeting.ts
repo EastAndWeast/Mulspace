@@ -198,6 +198,9 @@ export type TabMeetingCommand =
       muted: boolean
     }
   | {
+      type: 'stop-audio'
+    }
+  | {
       type: 'set-audio-mix'
       outgoingMicMode: MeetingOutgoingMicMode
       outgoingRealMicVolume: number

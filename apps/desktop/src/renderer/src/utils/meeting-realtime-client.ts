@@ -132,6 +132,8 @@ export interface ParsedGeminiServerEvent {
   outputText?: string
   audioPcmBase64?: string
   sampleRate?: number
+  audioChunks?: Array<{ pcmBase64: string; sampleRate: number }>
+  interrupted?: boolean
   turnComplete?: boolean
   error?: string
 }
@@ -152,6 +154,7 @@ export function parseGeminiLiveServerMessage(raw: unknown): ParsedGeminiServerEv
     | {
         inputTranscription?: { text?: string }
         outputTranscription?: { text?: string }
+        interrupted?: boolean
         turnComplete?: boolean
         modelTurn?: {
           parts?: Array<{
@@ -173,14 +176,23 @@ export function parseGeminiLiveServerMessage(raw: unknown): ParsedGeminiServerEv
   }
 
   const parts = sc.modelTurn?.parts ?? []
+  const chunks: Array<{ pcmBase64: string; sampleRate: number }> = []
   for (const part of parts) {
     if (part.inlineData?.data && part.inlineData.mimeType?.toLowerCase().startsWith('audio/pcm')) {
       const rateMatch = /rate=(\d+)/i.exec(part.inlineData.mimeType)
-      out.sampleRate = rateMatch?.[1] ? Number(rateMatch[1]) : 24000
+      const sr = rateMatch?.[1] ? Number(rateMatch[1]) : 24000
+      out.sampleRate = sr
       out.audioPcmBase64 = part.inlineData.data
+      chunks.push({ pcmBase64: part.inlineData.data, sampleRate: sr })
     } else if (!out.outputText && typeof part.text === 'string' && !part.thought && part.text.trim()) {
       out.outputText = part.text
     }
+  }
+  if (chunks.length > 0) {
+    out.audioChunks = chunks
+  }
+  if (sc.interrupted) {
+    out.interrupted = true
   }
   if (sc.turnComplete) {
     out.turnComplete = true
@@ -209,7 +221,11 @@ export function buildOpenAiRealtimeSessionUpdate(
               tts_source: 'e2e',
             },
           }
-        : {}),
+        : {
+            input_audio_transcription: {
+              model: 'gpt-4o-mini-transcribe',
+            },
+          }),
       turn_detection: {
         type: 'server_vad',
         threshold: 0.5,
@@ -221,6 +237,7 @@ export function buildOpenAiRealtimeSessionUpdate(
 }
 
 export interface ParsedOpenAiServerEvent {
+  sessionCreated?: boolean
   sessionReady?: boolean
   speechStarted?: boolean
   speechStopped?: boolean
@@ -241,7 +258,10 @@ export function parseOpenAiRealtimeServerMessage(raw: unknown): ParsedOpenAiServ
     const err = obj.error as { message?: string } | undefined
     return { error: err?.message || 'Realtime WebSocket 返回错误' }
   }
-  if (type === 'session.created' || type === 'session.updated') {
+  if (type === 'session.created') {
+    return { sessionCreated: true }
+  }
+  if (type === 'session.updated') {
     return { sessionReady: true }
   }
   if (type === 'input_audio_buffer.speech_started') {
@@ -300,6 +320,8 @@ export class MeetingRealtimeSession {
   private turnSpeechStartAt = 0
   private emittedFirstAudio = false
   private turnFirstAudioMs: number | undefined = undefined
+  private localSpeaking = false
+  private localSilenceTimer: number | null = null
 
   constructor(
     private readonly config: MeetingRealtimeApiConfig,
@@ -311,6 +333,14 @@ export class MeetingRealtimeSession {
   async start(): Promise<void> {
     if (this.config.provider === 'off') {
       throw new Error('请先在「专属模型」启用极速 WebSocket 流式同传')
+    }
+    const isLocalWs = /^wss?:\/\/(?:127\.0\.0\.1|localhost)(?::|\/|$)/i.test(this.config.endpoint)
+    const effectiveKey =
+      this.config.apiKey?.trim() ||
+      (this.config.provider === 'gemini-live' ? this.fallbackGeminiKey?.trim() : '') ||
+      ''
+    if (!isLocalWs && !effectiveKey) {
+      throw new Error('请先在「会议同传 → 专属模型」填写实时同传所需的 API Key')
     }
     this.callbacks.onStateChange('connecting')
 
@@ -324,6 +354,17 @@ export class MeetingRealtimeSession {
       let settled = false
       let sessionUpdateSent = false
       let openFallbackTimer: number | null = null
+      let sessionAckFallbackTimer: number | null = null
+      const clearHandshakeTimers = () => {
+        if (openFallbackTimer) {
+          window.clearTimeout(openFallbackTimer)
+          openFallbackTimer = null
+        }
+        if (sessionAckFallbackTimer) {
+          window.clearTimeout(sessionAckFallbackTimer)
+          sessionAckFallbackTimer = null
+        }
+      }
       const sendOpenAiSessionUpdate = () => {
         if (sessionUpdateSent || this.closed || ws.readyState !== WebSocket.OPEN) return
         sessionUpdateSent = true
@@ -332,11 +373,19 @@ export class MeetingRealtimeSession {
           openFallbackTimer = null
         }
         ws.send(JSON.stringify(buildOpenAiRealtimeSessionUpdate(this.config, this.tone)))
+        sessionAckFallbackTimer = window.setTimeout(() => {
+          if (!settled && !this.closed && !this.setupReady) {
+            this.setupReady = true
+            settled = true
+            window.clearTimeout(timeout)
+            resolve()
+          }
+        }, 600)
       }
       const timeout = window.setTimeout(() => {
         if (!settled) {
           settled = true
-          if (openFallbackTimer) window.clearTimeout(openFallbackTimer)
+          clearHandshakeTimers()
           reject(new Error('实时语音 WebSocket 连接超时，请检查网络与 API Key'))
         }
       }, 10_000)
@@ -355,22 +404,34 @@ export class MeetingRealtimeSession {
       }
 
       ws.onerror = () => {
-        if (openFallbackTimer) window.clearTimeout(openFallbackTimer)
+        clearHandshakeTimers()
+        if (this.closed) {
+          if (!settled) {
+            settled = true
+            window.clearTimeout(timeout)
+            resolve()
+          }
+          return
+        }
         if (!settled) {
           settled = true
           window.clearTimeout(timeout)
           reject(new Error('实时语音 WebSocket 握手失败，请核对接入地址与 API Key'))
-        } else if (!this.closed) {
+        } else {
           this.callbacks.onError('实时语音连接异常中断')
           this.stop()
         }
       }
 
       ws.onclose = (ev) => {
-        if (openFallbackTimer) window.clearTimeout(openFallbackTimer)
+        clearHandshakeTimers()
         if (!settled) {
           settled = true
           window.clearTimeout(timeout)
+          if (this.closed) {
+            resolve()
+            return
+          }
           reject(new Error(`实时语音连接关闭 (${ev.code}${ev.reason ? `: ${ev.reason}` : ''})`))
         } else if (!this.closed) {
           this.closed = true
@@ -424,31 +485,33 @@ export class MeetingRealtimeSession {
             this.currentEn += msg.outputText
             this.callbacks.onTranscriptDelta(this.currentZh, this.currentEn)
           }
-          if (msg.audioPcmBase64) {
+          const chunks =
+            msg.audioChunks && msg.audioChunks.length > 0
+              ? msg.audioChunks
+              : msg.audioPcmBase64
+                ? [{ pcmBase64: msg.audioPcmBase64, sampleRate: msg.sampleRate ?? 24000 }]
+                : []
+          for (const chunk of chunks) {
             let ttfaMs: number | undefined
             if (!this.emittedFirstAudio && this.turnSpeechStartAt > 0) {
               this.emittedFirstAudio = true
               ttfaMs = Math.max(1, Date.now() - this.turnSpeechStartAt)
               this.turnFirstAudioMs = ttfaMs
             }
-            this.callbacks.onPcmAudio(msg.audioPcmBase64, msg.sampleRate ?? 24000, ttfaMs)
+            this.callbacks.onPcmAudio(chunk.pcmBase64, chunk.sampleRate, ttfaMs)
           }
-          if (msg.turnComplete) {
+          if (msg.interrupted || msg.turnComplete) {
             this.flushTurn()
           }
           return
         }
 
-        const objType =
-          parsedJson && typeof parsedJson === 'object'
-            ? (parsedJson as { type?: unknown }).type
-            : undefined
-        if (objType === 'session.created') {
+        const msg = parseOpenAiRealtimeServerMessage(parsedJson)
+        if (msg.sessionCreated) {
           sendOpenAiSessionUpdate()
         }
-
-        const msg = parseOpenAiRealtimeServerMessage(parsedJson)
         if (msg.error) {
+          clearHandshakeTimers()
           if (!settled) {
             settled = true
             window.clearTimeout(timeout)
@@ -459,6 +522,7 @@ export class MeetingRealtimeSession {
           return
         }
         if (msg.sessionReady && !this.setupReady) {
+          clearHandshakeTimers()
           this.setupReady = true
           if (!settled) {
             settled = true
@@ -505,6 +569,7 @@ export class MeetingRealtimeSession {
     if (this.closed) return
 
     await this.startMicCapture()
+    if (this.closed) return
     this.callbacks.onStateChange('connected')
   }
 
@@ -517,6 +582,11 @@ export class MeetingRealtimeSession {
     this.turnSpeechStartAt = 0
     this.emittedFirstAudio = false
     this.turnFirstAudioMs = undefined
+    this.localSpeaking = false
+    if (this.localSilenceTimer) {
+      window.clearTimeout(this.localSilenceTimer)
+      this.localSilenceTimer = null
+    }
     this.callbacks.onStateChange('connected')
     if (src || dst) {
       this.callbacks.onTurnComplete({
@@ -543,6 +613,16 @@ export class MeetingRealtimeSession {
 
     const ctx = new window.AudioContext()
     this.audioCtx = ctx
+    if (ctx.state === 'suspended') {
+      await ctx.resume().catch(() => undefined)
+    }
+    if (this.closed) {
+      void ctx.close().catch(() => undefined)
+      this.audioCtx = null
+      stream.getTracks().forEach((t) => t.stop())
+      this.stream = null
+      return
+    }
     const source = ctx.createMediaStreamSource(stream)
     const processor = ctx.createScriptProcessor(2048, 1, 1)
     this.processor = processor
@@ -562,10 +642,24 @@ export class MeetingRealtimeSession {
       }
       const rms = Math.sqrt(sumSq / Math.max(1, Math.ceil(input.length / 4)))
       if (rms > 0.018 && this.config.provider === 'gemini-live') {
-        this.turnSpeechStartAt = Date.now()
-        this.emittedFirstAudio = false
-        this.turnFirstAudioMs = undefined
-        this.callbacks.onStateChange('speaking')
+        if (!this.localSpeaking) {
+          this.localSpeaking = true
+          if (!this.emittedFirstAudio) {
+            this.turnSpeechStartAt = Date.now()
+            this.turnFirstAudioMs = undefined
+          }
+          this.callbacks.onStateChange('speaking')
+        }
+        if (this.localSilenceTimer) {
+          window.clearTimeout(this.localSilenceTimer)
+        }
+        this.localSilenceTimer = window.setTimeout(() => {
+          this.localSilenceTimer = null
+          if (!this.closed && this.localSpeaking) {
+            this.localSpeaking = false
+            this.callbacks.onStateChange('connected')
+          }
+        }, 1500)
       }
 
       const pcm = downsampleFloat32ToInt16Pcm(input, ctx.sampleRate, targetRate)
@@ -601,6 +695,11 @@ export class MeetingRealtimeSession {
   }
 
   private cleanupMedia(): void {
+    this.localSpeaking = false
+    if (this.localSilenceTimer) {
+      window.clearTimeout(this.localSilenceTimer)
+      this.localSilenceTimer = null
+    }
     if (this.processor) {
       this.processor.onaudioprocess = null
       try {

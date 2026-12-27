@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   buildCaptureFilename,
+  buildPrepareLongCaptureScript,
   computeFullPageCaptureClip,
   computeStitchCrop,
   HIGH_DPI_MAX_HEIGHT,
@@ -142,6 +143,29 @@ describe('capture-utils', () => {
       containerHeightCss: 400,
     })
     expect(c1).toEqual({ cropTopPx: 150, cropHeightPx: 300, nextCoveredBottomCss: 700 })
+
+    // Inner container extending past viewport bottom: only 500 CSS px visible in 600px viewport
+    const clipped0 = computeStitchCrop({
+      frameHeightPx: 600,
+      viewportHeightCss: 600,
+      actualScrollCss: 0,
+      coveredBottomCss: 0,
+      isFirstFrame: true,
+      containerTopCss: 100,
+      containerHeightCss: 800,
+    })
+    expect(clipped0).toEqual({ cropTopPx: 0, cropHeightPx: 600, nextCoveredBottomCss: 500 })
+
+    const clipped1 = computeStitchCrop({
+      frameHeightPx: 600,
+      viewportHeightCss: 600,
+      actualScrollCss: 500,
+      coveredBottomCss: clipped0.nextCoveredBottomCss,
+      isFirstFrame: false,
+      containerTopCss: 100,
+      containerHeightCss: 800,
+    })
+    expect(clipped1).toEqual({ cropTopPx: 100, cropHeightPx: 500, nextCoveredBottomCss: 1000 })
   })
 
   it('stitches BGRA bitmap slices cleanly with overlap trimming and guards mismatched widths', () => {
@@ -170,5 +194,10 @@ describe('capture-utils', () => {
     expect(stitched.bitmap[2 * 4 * 4]).toBe(12)
     expect(stitched.bitmap[3 * 4 * 4]).toBe(21)
     expect(stitched.bitmap[4 * 4 * 4]).toBe(22)
+  })
+
+  it('allows body as a scroll container fallback when bodyScrollsWindow is true', () => {
+    const script = buildPrepareLongCaptureScript()
+    expect(script).toContain('(el === body && !bodyScrollsWindow)')
   })
 })

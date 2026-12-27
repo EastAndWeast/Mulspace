@@ -1,5 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import {
+  EXTRACT_PAGE_TEXTS_SCRIPT,
+  RESTORE_PAGE_TRANSLATIONS_SCRIPT,
   resetTranslateProviderHealth,
   translateSingleText,
   translateTexts,
@@ -255,5 +257,121 @@ describe('translate-service', () => {
     })
     expect(calls).toBe(1)
     expect(batchOut).toEqual(['第一行', '第二行'])
+  })
+
+  it('isolates provider cooldown state by workspace scopeKey', async () => {
+    const wsAHosts: string[] = []
+    const wsARes = await translateSingleText(
+      'Hello',
+      'zh-CN',
+      async (url) => {
+        const host = new URL(url).hostname
+        wsAHosts.push(host)
+        if (host === 'translate.google.com') {
+          return { ok: false, status: 429, json: async () => ({}) }
+        }
+        if (url === 'https://cn.bing.com/translator') {
+          return {
+            ok: true,
+            status: 200,
+            url: 'https://cn.bing.com/translator',
+            json: async () => ({}),
+            text: async () =>
+              'data-iid="translator.5023" IG:"IG1" params_AbusePreventionHelper = [1,"tok_a",3600000]',
+          }
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [{ translations: [{ text: '你好', to: 'zh-Hans' }] }],
+        }
+      },
+      'ws_a',
+    )
+    expect(wsARes).toBe('你好')
+    expect(wsAHosts[0]).toBe('translate.google.com')
+
+    // ws_b should still try translate.google.com first despite ws_a being rate-limited
+    const wsBHosts: string[] = []
+    const wsBRes = await translateSingleText(
+      'World',
+      'zh-CN',
+      async (url) => {
+        wsBHosts.push(new URL(url).hostname)
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [[['世界']]],
+        }
+      },
+      'ws_b',
+    )
+    expect(wsBRes).toBe('世界')
+    expect(wsBHosts).toEqual(['translate.google.com'])
+  })
+
+  it('deduplicates concurrent Bing session fetches within the same scope', async () => {
+    let bingHtmlFetches = 0
+    const mockFetch = async (url: string) => {
+      if (url.includes('translate.google.com')) {
+        return { ok: false, status: 429, json: async () => ({}) }
+      }
+      if (url === 'https://cn.bing.com/translator') {
+        bingHtmlFetches++
+        await new Promise((r) => setTimeout(r, 20))
+        return {
+          ok: true,
+          status: 200,
+          url: 'https://cn.bing.com/translator',
+          json: async () => ({}),
+          text: async () =>
+            'data-iid="translator.5023" IG:"IGC" params_AbusePreventionHelper = [1,"tok_conc",3600000]',
+        }
+      }
+      return {
+        ok: true,
+        status: 200,
+        json: async () => [{ translations: [{ text: '译文', to: 'zh-Hans' }] }],
+      }
+    }
+    const [r1, r2] = await Promise.all([
+      translateSingleText('One', 'zh-CN', mockFetch, 'ws_conc'),
+      translateSingleText('Two', 'zh-CN', mockFetch, 'ws_conc'),
+    ])
+    expect(r1).toBe('译文')
+    expect(r2).toBe('译文')
+    expect(bingHtmlFetches).toBe(1)
+  })
+
+  it('skips MyMemory when text exceeds 480 chars or source matches target language', async () => {
+    let myMemoryCalled = false
+    await expect(
+      translateSingleText('a'.repeat(500), 'zh-CN', async (url) => {
+        if (url.includes('api.mymemory.translated.net')) myMemoryCalled = true
+        return { ok: false, status: 503, json: async () => ({}) }
+      }),
+    ).rejects.toThrow('翻译服务连接失败')
+    expect(myMemoryCalled).toBe(false)
+
+    resetTranslateProviderHealth()
+    await expect(
+      translateSingleText('Hello world', 'en', async (url) => {
+        if (url.includes('api.mymemory.translated.net')) myMemoryCalled = true
+        return { ok: false, status: 503, json: async () => ({}) }
+      }),
+    ).rejects.toThrow('翻译服务连接失败')
+    expect(myMemoryCalled).toBe(false)
+  })
+
+  it('extracts page texts using ancestor exclusion and WeakMap and clears caches on restore', () => {
+    expect(EXTRACT_PAGE_TEXTS_SCRIPT).toContain('script, style, noscript, code, pre')
+    expect(EXTRACT_PAGE_TEXTS_SCRIPT).toContain('option, kbd, samp')
+    expect(EXTRACT_PAGE_TEXTS_SCRIPT).toContain('WeakMap')
+    expect(EXTRACT_PAGE_TEXTS_SCRIPT).toContain('__mulspaceTranslateAllNodes')
+    expect(RESTORE_PAGE_TRANSLATIONS_SCRIPT).toContain('__mulspaceTranslateAllNodes')
+    expect(RESTORE_PAGE_TRANSLATIONS_SCRIPT).toContain('window.__mulspaceTranslateAllNodes = new Set()')
+    expect(RESTORE_PAGE_TRANSLATIONS_SCRIPT).toContain('window.__mulspaceTranslateNodes = []')
+    expect(RESTORE_PAGE_TRANSLATIONS_SCRIPT).toContain('window.__mulspaceTranslateOrig = []')
+    expect(RESTORE_PAGE_TRANSLATIONS_SCRIPT).toContain('window.__mulspaceTranslateOrigMap = new WeakMap()')
   })
 })

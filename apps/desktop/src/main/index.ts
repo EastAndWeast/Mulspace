@@ -999,6 +999,28 @@ function registerIpcHandlers(deps: {
     if (validPatch.defaultSearchEngine) {
       await multabService.updatePrefs({ searchEngine: validPatch.defaultSearchEngine })
     }
+    if (
+      validPatch.translateTargetLang !== undefined ||
+      validPatch.translateMode !== undefined
+    ) {
+      const trCfg = moduleRegistry.getConfig('page-translate') ?? {}
+      const cfgPatch: Record<string, string> = {}
+      if (
+        validPatch.translateTargetLang !== undefined &&
+        trCfg.defaultTargetLang !== validPatch.translateTargetLang
+      ) {
+        cfgPatch.defaultTargetLang = validPatch.translateTargetLang
+      }
+      if (
+        validPatch.translateMode !== undefined &&
+        trCfg.defaultMode !== validPatch.translateMode
+      ) {
+        cfgPatch.defaultMode = validPatch.translateMode
+      }
+      if (Object.keys(cfgPatch).length > 0) {
+        await moduleRegistry.updateConfig('page-translate', cfgPatch)
+      }
+    }
     if (validPatch.autoDownloadUpdates === true && updateService.getState().status === 'available') {
       void updateService.downloadUpdate()
     }
@@ -1222,7 +1244,15 @@ function registerIpcHandlers(deps: {
       thumbnailSize: { width: 320, height: 180 },
       fetchWindowIcons: false,
     })
-    return sources.slice(0, 12).map((src) => ({
+    const sorted = [...sources].sort((a, b) => {
+      const rank = (s: typeof a): number => {
+        if (s.id.startsWith('screen:')) return 0
+        if (/mulspace/i.test(s.name)) return 1
+        return 2
+      }
+      return rank(a) - rank(b)
+    })
+    return sorted.slice(0, 16).map((src) => ({
       id: src.id,
       name: src.name,
       kind: src.id.startsWith('screen:') ? ('screen' as const) : ('window' as const),
@@ -1230,8 +1260,11 @@ function registerIpcHandlers(deps: {
     }))
   })
   safeIpcHandle(IPC_CHANNELS.CAPTURE_SAVE_VIDEO, async (_e, bytes: Uint8Array, suggestedName?: string) => {
-    if (!(bytes instanceof Uint8Array) || bytes.byteLength > 200 * 1024 * 1024) {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) {
       throw new Error('无效的视频字节数据')
+    }
+    if (bytes.byteLength > 200 * 1024 * 1024) {
+      throw new Error('录屏文件超过 200 MB 限制，无法保存')
     }
     const validName = assertOptionalString(suggestedName, 'suggestedName', { maxLen: 256 })
     const saveDir = getEffectiveCaptureSaveDir()
@@ -1241,8 +1274,8 @@ function registerIpcHandlers(deps: {
     return filePath
   })
   safeIpcHandle(IPC_CHANNELS.CAPTURE_GET_SAVE_DIR, () => getEffectiveCaptureSaveDir())
-  safeIpcHandle(IPC_CHANNELS.CAPTURE_PICK_SAVE_DIR, async () => {
-    const win = windowManager.getPrimaryBaseWindow()
+  safeIpcHandle(IPC_CHANNELS.CAPTURE_PICK_SAVE_DIR, async (event) => {
+    const win = windowManager.getBaseWindowForSender(event.sender.id)
     const res = await showOpenDialogSafe(win, {
       title: '选择截图与录屏保存位置',
       defaultPath: getEffectiveCaptureSaveDir(),
@@ -1258,19 +1291,30 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.CAPTURE_OPEN_SAVE_DIR, async () => {
     const dir = getEffectiveCaptureSaveDir()
     await mkdir(dir, { recursive: true })
-    await shell.openPath(dir)
+    const openErr = await shell.openPath(dir)
+    if (openErr) {
+      throw new Error(`无法打开保存目录：${openErr}`)
+    }
     return true
   })
   safeIpcHandle(IPC_CHANNELS.TRANSLATE_TEXT, async (_e, workspaceId: WorkspaceId, text: string, targetLang: string) => {
+    if (!moduleRegistry.isEnabled('page-translate')) {
+      throw new Error('网页翻译模块当前已在功能市场停用')
+    }
+    const validWs = assertSafeId(workspaceId, 'workspaceId')
     return translateSingleText(
       assertString(text, 'text', { maxLen: 50_000 }),
       validateLanguageCode(targetLang),
-      windowManager.createWorkspaceFetch(assertSafeId(workspaceId, 'workspaceId')),
+      windowManager.createWorkspaceFetch(validWs),
+      validWs,
     )
   })
   safeIpcHandle(
     IPC_CHANNELS.TRANSLATE_PAGE,
     async (_e, workspaceId: WorkspaceId, tabId: TabId, targetLang: string, mode: TranslatePageMode) => {
+      if (!moduleRegistry.isEnabled('page-translate')) {
+        throw new Error('网页翻译模块当前已在功能市场停用')
+      }
       return windowManager.translateTabPage(
         assertSafeId(workspaceId, 'workspaceId'),
         assertSafeId(tabId, 'tabId'),
@@ -1279,8 +1323,11 @@ function registerIpcHandlers(deps: {
       )
     },
   )
-  safeIpcHandle(IPC_CHANNELS.TRANSLATE_RESTORE_PAGE, async (_e, _workspaceId: WorkspaceId, tabId: TabId) => {
-    await windowManager.restoreTabPageTranslation(assertSafeId(tabId, 'tabId'))
+  safeIpcHandle(IPC_CHANNELS.TRANSLATE_RESTORE_PAGE, async (_e, workspaceId: WorkspaceId, tabId: TabId) => {
+    await windowManager.restoreTabPageTranslation(
+      assertSafeId(workspaceId, 'workspaceId'),
+      assertSafeId(tabId, 'tabId'),
+    )
   })
   safeIpcHandle(IPC_CHANNELS.TAB_GET_SELECTION, async (_e, _workspaceId: WorkspaceId, tabId: TabId) => {
     return windowManager.getTabSelectionText(assertSafeId(tabId, 'tabId'))
@@ -1739,11 +1786,16 @@ function registerIpcHandlers(deps: {
         console.log(`[IM-Translator] incoming batch: ${texts.length} item(s) -> ${targetLang}`)
       }
       try {
+        const cfg = resolveImRuntimeConfig(moduleRegistry.getConfig('im-translator'))
         const res = await imTranslateService.translateIncomingBatch(
           texts,
           targetLang,
           windowManager.createWorkspaceFetch(tab.workspaceId),
-          { llmProvider: pickImLlmProvider() },
+          {
+            engine: cfg.engine,
+            llmProvider: cfg.engine === 'free' ? null : pickImLlmProvider(),
+            scopeKey: tab.workspaceId,
+          },
         )
         if (!app.isPackaged) {
           console.log(`[IM-Translator] incoming translated: ${res.length} item(s)`)
@@ -1788,6 +1840,7 @@ function registerIpcHandlers(deps: {
       {
         fetchFn: windowManager.createWorkspaceFetch(tab.workspaceId),
         llmProvider: pickImLlmProvider(),
+        scopeKey: tab.workspaceId,
       },
     )
   })

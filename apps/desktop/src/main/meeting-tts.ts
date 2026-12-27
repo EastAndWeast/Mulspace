@@ -88,7 +88,7 @@ async function fetchFreeTtsChunk(
             'User-Agent':
               'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
           },
-          signal: createAbortSignal(6_500),
+          signal: createAbortSignal(4_000),
         })
         if (!res.ok) continue
         const bytes = Buffer.from(await res.arrayBuffer())
@@ -112,7 +112,12 @@ export async function synthesizeEnglishFreeTts(
   if (chunks.length === 0) {
     throw new Error('没有可合成为语音的英文内容')
   }
-  const lang = options?.voice === 'en-GB' ? 'en-GB' : 'en'
+  const lang =
+    options?.voice === 'en-GB'
+      ? 'en-GB'
+      : options?.voice === 'en-AU'
+        ? 'en-AU'
+        : 'en'
   const results = await Promise.all(chunks.map((chunk) => fetchFreeTtsChunk(chunk, lang, fetchFn)))
   if (results.some((buf) => !buf)) {
     throw new Error('免费英文语音合成服务暂时不可用，请检查网络或代理设置')

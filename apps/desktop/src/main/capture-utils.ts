@@ -31,13 +31,14 @@ export function computeStitchCrop(input: StitchCropInput): StitchCropResult {
   if (input.containerTopCss !== undefined && input.containerHeightCss !== undefined) {
     const cTop = Math.max(0, input.containerTopCss)
     const cHeight = Math.max(1, input.containerHeightCss)
-    const cBottomPx = Math.min(frameH, Math.round((cTop + cHeight) * scaleY))
+    const visibleContainerH = Math.max(1, Math.min(cHeight, vpH - cTop))
+    const cBottomPx = Math.min(frameH, Math.round((cTop + visibleContainerH) * scaleY))
 
     if (input.isFirstFrame) {
       return {
         cropTopPx: 0,
         cropHeightPx: cBottomPx,
-        nextCoveredBottomCss: input.actualScrollCss + cHeight,
+        nextCoveredBottomCss: input.actualScrollCss + visibleContainerH,
       }
     }
 
@@ -46,7 +47,7 @@ export function computeStitchCrop(input: StitchCropInput): StitchCropResult {
     return {
       cropTopPx,
       cropHeightPx: Math.max(0, cBottomPx - cropTopPx),
-      nextCoveredBottomCss: Math.max(input.coveredBottomCss, input.actualScrollCss + cHeight),
+      nextCoveredBottomCss: Math.max(input.coveredBottomCss, input.actualScrollCss + visibleContainerH),
     }
   }
 
@@ -127,9 +128,13 @@ export function buildPrepareLongCaptureScript(): string {
     const docStyle = doc ? getComputedStyle(doc) : null;
     const bodyStyle = body ? getComputedStyle(body) : null;
     const winScrollH = Math.max(doc ? doc.scrollHeight : 0, body ? body.scrollHeight : 0);
+    const bodyScrollsWindow =
+      Boolean(bodyStyle) &&
+      (bodyStyle.overflowY === 'auto' || bodyStyle.overflowY === 'scroll' || bodyStyle.overflowY === 'overlay') &&
+      Boolean(body && body.scrollHeight > vpH + 24);
     const winOverflowBlocked =
       (docStyle && docStyle.overflowY === 'hidden') &&
-      (!bodyStyle || bodyStyle.overflowY === 'hidden');
+      (!bodyStyle || bodyStyle.overflowY === 'hidden' || bodyScrollsWindow);
 
     if (winScrollH > vpH + 24 && !winOverflowBlocked) {
       const origX = window.scrollX || 0;
@@ -161,10 +166,10 @@ export function buildPrepareLongCaptureScript(): string {
     let bestEl = null;
     let bestScore = 0;
     const all = document.querySelectorAll('*');
-    const limit = Math.min(all.length, 1500);
+    const limit = Math.min(all.length, 4000);
     for (let i = 0; i < limit; i++) {
       const el = all[i];
-      if (!el || el === doc || el === body) continue;
+      if (!el || el === doc || (el === body && !bodyScrollsWindow)) continue;
       if (el.scrollHeight <= el.clientHeight + 40 || el.clientHeight <= 0) continue;
       const st = getComputedStyle(el);
       if (st.display === 'none' || st.visibility === 'hidden') continue;
@@ -217,10 +222,21 @@ export const HIDE_FIXED_OVERLAYS_SCRIPT = `(() => {
   const st = globalThis.__mulspaceLongCaptureState;
   if (!st || !Array.isArray(st.hidden)) return 0;
   const vpH = window.innerHeight || 1;
+  const seen = new Set();
+  const candidates = [];
   const all = document.querySelectorAll('*');
-  const limit = Math.min(all.length, 1500);
+  const limit = Math.min(all.length, 4000);
   for (let i = 0; i < limit; i++) {
     const el = all[i];
+    if (el && !seen.has(el)) { seen.add(el); candidates.push(el); }
+  }
+  const bodyChildren = document.body ? document.body.children : [];
+  for (let i = 0; i < bodyChildren.length; i++) {
+    const el = bodyChildren[i];
+    if (el && !seen.has(el)) { seen.add(el); candidates.push(el); }
+  }
+  for (let i = 0; i < candidates.length; i++) {
+    const el = candidates[i];
     if (!el || !(el instanceof HTMLElement)) continue;
     if (st.container && (el === st.container || el.contains(st.container))) continue;
     const cs = getComputedStyle(el);

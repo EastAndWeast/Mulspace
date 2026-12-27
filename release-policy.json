@@ -1,5 +1,5 @@
 {
   "remindMode": "prompt",
-  "remindTitle": "翻译限流兜底升级 (v1.0.39)",
-  "remindMessage": "修复共享代理出口 IP 触发 Google / MyMemory HTTP 429 限流导致翻译失败的问题：新增必应（Bing）与有道（Youdao）免费翻译源兜底、Google 429 联动 5 分钟冷却降级，以及 IM 收消息批量翻译的已配置大模型自动兜底。"
+  "remindTitle": "全功能体验与稳定性升级 (v1.0.40)",
+  "remindMessage": "完成全量 4 轮体验打磨与回归修复：全面优化截图编辑与长截图拼接、Google Meet 实时同传与虚拟麦克风稳定性、IM 双向翻译与整页翻译隔离兜底，以及新标签页、待办看板、功能市场、代理与更新弹窗等核心交互体验。"
 }

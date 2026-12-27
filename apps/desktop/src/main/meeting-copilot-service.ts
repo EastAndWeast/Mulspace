@@ -409,9 +409,12 @@ export class MeetingCopilotService {
   private persistChain: Promise<void> = Promise.resolve()
   private captionSeq = 0
   private captionDebounceTimer: NodeJS.Timeout | null = null
+  private captionFirstPendingAt = 0
   private pendingCaption: { speaker: string; text: string; url: string; tabId: TabId } | null = null
   private readonly translationCache = new Map<string, string>()
   private incomingSpeakTimer: NodeJS.Timeout | null = null
+  private incomingSpeakGen = 0
+  private incomingSpeakChain: Promise<void> = Promise.resolve()
   private pendingIncomingSpeak: { entryId: string; speaker: string; translatedText: string } | null =
     null
   private readonly spokenIncomingByEntryId = new Map<string, string>()
@@ -430,8 +433,18 @@ export class MeetingCopilotService {
     } catch {
       this.config = cloneMeetingConfig(DEFAULT_MEETING_COPILOT_CONFIG)
     }
+    this.deps.events?.on('tab:closed', ({ tabId }) => {
+      this.onTabClosed(tabId as TabId)
+    })
     this.deps.onOverlayProtectionChange?.(this.config.hideOverlayFromScreenShare !== false)
     this.syncRealtimeAuth()
+  }
+
+  onTabClosed(tabId: TabId): void {
+    if (this.tabId !== tabId) return
+    this.tabId = null
+    this.meetStatus = createEmptyMeetStatus()
+    this.emitState()
   }
 
   getState(): MeetingCopilotState {
@@ -492,8 +505,12 @@ export class MeetingCopilotService {
       clearTimeout(this.captionDebounceTimer)
       this.captionDebounceTimer = null
     }
+    this.captionFirstPendingAt = 0
     this.pendingCaption = null
     this.clearIncomingSpeechState()
+    if (this.tabId) {
+      this.deps.sendTabCommand(this.tabId, { type: 'stop-audio' })
+    }
     this.syncTabAudioMix(true)
     if (this.tabId && this.meetStatus.realMicMutedByCopilot) {
       this.deps.sendTabCommand(this.tabId, { type: 'set-real-mic-muted', muted: false })
@@ -509,6 +526,12 @@ export class MeetingCopilotService {
     this.overlayVisible = visible
     if (visible && !this.active) {
       this.active = true
+      if (this.tabId && this.meetStatus.isMeetPage) {
+        this.syncTabAudioMix(false)
+        if (this.config.autoEnableMeetCaptions) {
+          this.deps.sendTabCommand(this.tabId, { type: 'enable-captions' })
+        }
+      }
     }
     this.deps.onOverlayVisibilityRequest?.(visible)
     this.emitState()
@@ -523,6 +546,7 @@ export class MeetingCopilotService {
 
   async updateConfig(patch: Partial<MeetingCopilotConfig>): Promise<MeetingCopilotState> {
     this.config = { ...this.config, ...sanitizeConfig(patch) }
+    this.lastError = undefined
     await this.persistConfig()
     if (this.config.incomingAudioMode === 'original') {
       this.clearIncomingSpeechState()
@@ -564,17 +588,29 @@ export class MeetingCopilotService {
 
   onTabNavigatedOrActivated(tabId: TabId, workspaceId: WorkspaceId, url: string): void {
     if (!this.active && !this.overlayVisible) return
-    if (isGoogleMeetUrl(url) || this.tabId === tabId) {
+    const isMeet = isGoogleMeetUrl(url)
+    if (isMeet || this.tabId === tabId) {
+      const wasMeet = this.meetStatus.isMeetPage
       this.workspaceId = workspaceId
       this.tabId = tabId
-      this.meetStatus = {
-        ...this.meetStatus,
-        attachedTabId: tabId,
-        attachedUrl: url,
-        isMeetPage: isGoogleMeetUrl(url),
-      }
-      if (isGoogleMeetUrl(url)) {
+      if (!isMeet) {
+        this.meetStatus = createEmptyMeetStatus(tabId, url)
+      } else {
+        this.meetStatus = {
+          ...(wasMeet && this.meetStatus.attachedTabId === tabId
+            ? this.meetStatus
+            : createEmptyMeetStatus(tabId, url)),
+          attachedTabId: tabId,
+          attachedUrl: url,
+          isMeetPage: true,
+        }
         this.deps.sendTabCommand(tabId, { type: 'probe-status' })
+        if (this.active) {
+          this.syncTabAudioMix(false)
+          if (this.config.autoEnableMeetCaptions && !wasMeet) {
+            this.deps.sendTabCommand(tabId, { type: 'enable-captions' })
+          }
+        }
       }
       this.emitState()
     }
@@ -585,6 +621,7 @@ export class MeetingCopilotService {
     this.workspaceId = workspaceId
     this.tabId = tabId
     const wasReady = this.meetStatus.micStreamReady
+    const wasHooked = this.meetStatus.hookInstalled
     this.meetStatus = {
       attachedTabId: tabId,
       attachedUrl: payload.url,
@@ -595,7 +632,11 @@ export class MeetingCopilotService {
       aiSpeaking: Boolean(payload.aiSpeaking),
       realMicMutedByCopilot: Boolean(payload.realMicMutedByCopilot),
     }
-    if (this.active && this.meetStatus.isMeetPage && !wasReady && this.meetStatus.micStreamReady) {
+    if (
+      this.active &&
+      this.meetStatus.isMeetPage &&
+      ((!wasReady && this.meetStatus.micStreamReady) || (!wasHooked && this.meetStatus.hookInstalled))
+    ) {
       this.syncTabAudioMix(false)
     }
     this.emitState()
@@ -626,10 +667,14 @@ export class MeetingCopilotService {
     }
 
     const cached = this.translationCache.get(this.makeCacheKey('en-to-zh', text))
+    const sameLiveStream =
+      Boolean(this.liveCaption) &&
+      this.liveCaption!.speaker === speaker &&
+      text.toLowerCase().startsWith(this.liveCaption!.sourceText.toLowerCase())
     this.liveCaption = {
       speaker,
       sourceText: text,
-      translatedText: cached ?? this.liveCaption?.translatedText ?? '正在翻译…',
+      translatedText: cached ?? (sameLiveStream ? this.liveCaption!.translatedText : '正在翻译…'),
       updatedAt: Date.now(),
     }
     this.emitState()
@@ -640,15 +685,21 @@ export class MeetingCopilotService {
       return
     }
 
+    const now = Date.now()
+    if (!this.pendingCaption) {
+      this.captionFirstPendingAt = now
+    }
     this.pendingCaption = { speaker, text, url: payload.url, tabId }
     if (this.captionDebounceTimer) {
       clearTimeout(this.captionDebounceTimer)
     }
-    const debounceMs = /[.?!。？！]$/.test(text) ? 0 : 80
+    const maxWaitElapsed = now - this.captionFirstPendingAt >= 350
+    const debounceMs = /[.?!。？！]$/.test(text) || maxWaitElapsed ? 0 : 80
     this.captionDebounceTimer = setTimeout(() => {
       const target = this.pendingCaption
       this.pendingCaption = null
       this.captionDebounceTimer = null
+      this.captionFirstPendingAt = 0
       if (target) {
         void this.flushIncomingCaptionTranslation(target)
       }
@@ -676,9 +727,16 @@ export class MeetingCopilotService {
       const translated = await this.translateIncomingEnglish(target.text)
       const latencyMs = Math.max(1, Date.now() - startedAt)
       if (seq !== this.captionSeq && this.liveCaption?.sourceText !== target.text) {
-        // Still commit to transcript log even if newer live caption arrived
-        const entry = this.upsertIncomingTranscript(target.speaker, target.text, translated)
-        this.scheduleIncomingChineseSpeak(entry.id, entry.speaker, entry.translatedText)
+        const last = this.transcript[this.transcript.length - 1]
+        const isStalePrefix =
+          Boolean(last) &&
+          last!.direction === 'incoming' &&
+          last!.speaker === target.speaker &&
+          last!.sourceText.length > target.text.length &&
+          last!.sourceText.toLowerCase().startsWith(target.text.toLowerCase())
+        if (!isStalePrefix) {
+          this.upsertIncomingTranscript(target.speaker, target.text, translated)
+        }
         return
       }
       this.lastError = undefined
@@ -716,8 +774,10 @@ export class MeetingCopilotService {
         last.sourceText.toLowerCase().startsWith(sourceText.toLowerCase()))
 
     if (shouldMerge && last) {
-      last.sourceText = sourceText
-      last.translatedText = translatedText
+      if (sourceText.length >= last.sourceText.length) {
+        last.sourceText = sourceText
+        last.translatedText = translatedText
+      }
       last.timestamp = now
       return last
     }
@@ -776,11 +836,17 @@ export class MeetingCopilotService {
     let ttsResult: MeetingTtsPreviewResult | undefined
     let ttsMs: number | undefined
     if (options.speakToMeet && this.tabId) {
-      const pipe = await this.speakClausesToMeet(translated)
-      ttsResult = pipe.firstAudio
-      ttsMs = pipe.ttsMs
-      if (!pipe.allInjected) {
+      try {
+        const pipe = await this.speakClausesToMeet(translated)
+        ttsResult = pipe.firstAudio
+        ttsMs = pipe.ttsMs
+        if (!pipe.allInjected) {
+          entry.spokenToMeet = false
+        }
+      } catch (err) {
         entry.spokenToMeet = false
+        this.emitState()
+        throw err
       }
     } else if (options.speakToMeet || options.synthesize) {
       const ttsStart = Date.now()
@@ -891,11 +957,17 @@ export class MeetingCopilotService {
       let ttsResult: MeetingTtsPreviewResult | undefined
       let ttsMs: number | undefined
       if (options.speakToMeet && this.tabId) {
-        const pipe = await this.speakClausesToMeet(en)
-        ttsResult = pipe.firstAudio
-        ttsMs = pipe.ttsMs
-        if (!pipe.allInjected) {
+        try {
+          const pipe = await this.speakClausesToMeet(en)
+          ttsResult = pipe.firstAudio
+          ttsMs = pipe.ttsMs
+          if (!pipe.allInjected) {
+            entry.spokenToMeet = false
+          }
+        } catch (err) {
           entry.spokenToMeet = false
+          this.emitState()
+          throw err
         }
       } else if (options.speakToMeet || options.synthesize) {
         const ttsStart = Date.now()
@@ -938,6 +1010,8 @@ export class MeetingCopilotService {
     if (!pipe.allInjected) {
       throw new Error('未能向 Google Meet 标签页发送语音指令，请刷新通话页面后重试')
     }
+    this.lastError = undefined
+    this.emitState()
     return true
   }
 
@@ -949,7 +1023,7 @@ export class MeetingCopilotService {
 
   sendTextToChat(text: string): boolean {
     const clean = text.trim()
-    if (!clean || !this.tabId) return false
+    if (!clean || !this.tabId || !this.meetStatus.isMeetPage) return false
     return this.deps.sendTabCommand(this.tabId, { type: 'send-chat', text: clean })
   }
 
@@ -983,7 +1057,7 @@ export class MeetingCopilotService {
         sourceLang: 'zh',
         targetLang: 'en',
         timestamp: Date.now(),
-        spokenToMeet: this.config.interactionMode === 'ai-speak',
+        spokenToMeet: this.config.interactionMode === 'ai-speak' && this.meetStatus.isMeetPage,
       }
       this.transcript.push(entry)
       if (this.transcript.length > MAX_TRANSCRIPT_ENTRIES) {
@@ -1003,6 +1077,7 @@ export class MeetingCopilotService {
     this.transcript = []
     this.liveCaption = null
     this.lastSummary = null
+    this.lastError = undefined
     this.clearIncomingSpeechState()
     this.emitState()
     return this.getState()
@@ -1142,7 +1217,12 @@ export class MeetingCopilotService {
     if (clauses.length === 0 || !this.tabId) {
       return { ttsMs: 0, allInjected: false }
     }
-    const pendingAudio = clauses.map((clause) => this.generateEnglishSpeech(clause))
+    const pendingAudio = clauses.map((clause) =>
+      this.generateEnglishSpeech(clause).then(
+        (audio) => ({ ok: true as const, audio }),
+        (error) => ({ ok: false as const, error }),
+      ),
+    )
     let firstAudio: MeetingTtsPreviewResult | undefined
     let firstTtsMs = 0
     let allInjected = true
@@ -1150,7 +1230,11 @@ export class MeetingCopilotService {
       this.config.outgoingMicMode === 'mix' ? false : this.config.autoMuteMicDuringTts
 
     for (let i = 0; i < pendingAudio.length; i += 1) {
-      const audio = await pendingAudio[i]!
+      const res = await pendingAudio[i]!
+      if (!res.ok) {
+        throw res.error
+      }
+      const audio = res.audio
       if (i === 0) {
         firstAudio = audio
         firstTtsMs = Math.max(1, Date.now() - ttsStart)
@@ -1246,10 +1330,14 @@ export class MeetingCopilotService {
     if (!fullText) return
     const prevSpoken = this.spokenIncomingByEntryId.get(pending.entryId) ?? ''
     if (prevSpoken === fullText) return
-    const delta =
-      prevSpoken && fullText.startsWith(prevSpoken)
-        ? fullText.slice(prevSpoken.length).trim()
-        : fullText
+    let delta: string
+    if (prevSpoken && fullText.startsWith(prevSpoken)) {
+      delta = fullText.slice(prevSpoken.length).trim()
+    } else if (prevSpoken && fullText.length <= prevSpoken.length + 3) {
+      return
+    } else {
+      delta = fullText
+    }
     if (delta.length < 2) return
 
     this.spokenIncomingByEntryId.set(pending.entryId, fullText)
@@ -1260,19 +1348,39 @@ export class MeetingCopilotService {
       }
     }
 
-    try {
-      const tts = await this.generateChineseSpeech(delta)
-      this.deps.onIncomingAudio?.({
-        id: pending.entryId,
-        speaker: pending.speaker,
-        text: delta,
-        audioBase64: tts.audioBase64,
-        mimeType: tts.mimeType,
-        rate: 1.12,
+    const gen = this.incomingSpeakGen
+    this.incomingSpeakChain = this.incomingSpeakChain
+      .catch(() => undefined)
+      .then(async () => {
+        if (
+          gen !== this.incomingSpeakGen ||
+          !this.active ||
+          (this.config.incomingAudioMode ?? 'original') === 'original'
+        ) {
+          return
+        }
+        try {
+          const tts = await this.generateChineseSpeech(delta)
+          if (
+            gen !== this.incomingSpeakGen ||
+            !this.active ||
+            (this.config.incomingAudioMode ?? 'original') === 'original'
+          ) {
+            return
+          }
+          this.deps.onIncomingAudio?.({
+            id: pending.entryId,
+            speaker: pending.speaker,
+            text: delta,
+            audioBase64: tts.audioBase64,
+            mimeType: tts.mimeType,
+            rate: 1.12,
+          })
+        } catch {
+          // Non-fatal: keep live subtitles working even if TTS endpoint temporarily fails
+        }
       })
-    } catch {
-      // Non-fatal: keep live subtitles working even if TTS endpoint temporarily fails
-    }
+    await this.incomingSpeakChain
   }
 
   private scheduleIncomingChineseSpeak(
@@ -1302,6 +1410,7 @@ export class MeetingCopilotService {
   }
 
   private clearIncomingSpeechState(): void {
+    this.incomingSpeakGen += 1
     if (this.incomingSpeakTimer) {
       clearTimeout(this.incomingSpeakTimer)
       this.incomingSpeakTimer = null

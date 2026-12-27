@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { TranslatePageMode } from '@wb/contracts'
 import { Dialog } from '@wb/ui-kit'
 import { Languages } from 'lucide-react'
@@ -31,7 +31,7 @@ export interface TranslateDialogProps {
     translateTargetLang?: string
     translateMode?: TranslatePageMode
   }) => Promise<void>
-  onPageTranslatedChange: (translated: boolean) => void
+  onPageTranslatedChange: (targetTabId: string, translated: boolean) => void
   onToast: (message: string) => void
 }
 
@@ -58,6 +58,15 @@ export function TranslateDialog({
   })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const mountedRef = useRef(true)
+  const reqSeqRef = useRef(0)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+    }
+  }, [])
 
   useEffect(() => {
     if (defaultTargetLang) {
@@ -81,17 +90,31 @@ export function TranslateDialog({
 
   const runTranslate = async (lang: string, mode: TranslatePageMode): Promise<void> => {
     if (!tabId || !hasWebPage) return
+    const targetTabId = tabId
+    const targetWorkspaceId = workspaceId
+    const reqSeq = ++reqSeqRef.current
     setBusy(true)
     setError(null)
     try {
-      await window.browserApi.translatePage(workspaceId, tabId, lang, mode)
-      onPageTranslatedChange(true)
+      const res = await window.browserApi.translatePage(targetWorkspaceId, targetTabId, lang, mode)
+      if (!res || res.translatedCount === 0) {
+        onToast('当前页面没有可翻译的文本内容')
+        return
+      }
+      onPageTranslatedChange(targetTabId, true)
       const modeText = mode === 'bilingual' ? '原文 + 译文' : '仅译文'
       onToast(`已翻译为 ${getLangLabel(lang)}（${modeText}）`)
     } catch (err) {
-      setError(formatIpcError(err))
+      const msg = formatIpcError(err)
+      if (mountedRef.current) {
+        setError(msg)
+      } else {
+        onToast(`网页翻译失败：${msg}`)
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current && reqSeqRef.current === reqSeq) {
+        setBusy(false)
+      }
     }
   }
 
@@ -101,16 +124,26 @@ export function TranslateDialog({
       await runTranslate(targetLang, displayMode)
       return
     }
+    const targetTabId = tabId
+    const targetWorkspaceId = workspaceId
+    const reqSeq = ++reqSeqRef.current
     setBusy(true)
     setError(null)
     try {
-      await window.browserApi.restoreTranslatedPage(workspaceId, tabId)
-      onPageTranslatedChange(false)
+      await window.browserApi.restoreTranslatedPage(targetWorkspaceId, targetTabId)
+      onPageTranslatedChange(targetTabId, false)
       onToast('已恢复网页原文')
     } catch (err) {
-      setError(formatIpcError(err))
+      const msg = formatIpcError(err)
+      if (mountedRef.current) {
+        setError(msg)
+      } else {
+        onToast(`恢复原文失败：${msg}`)
+      }
     } finally {
-      setBusy(false)
+      if (mountedRef.current && reqSeqRef.current === reqSeq) {
+        setBusy(false)
+      }
     }
   }
 

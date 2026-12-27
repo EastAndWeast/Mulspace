@@ -1,3 +1,4 @@
+import { useState } from 'react'
 import type { AppSettings, UpdateInstallResult, UpdateState } from '@wb/contracts'
 import { Button, Dialog } from '@wb/ui-kit'
 import { formatIpcError } from '../utils/format-error.js'
@@ -31,11 +32,43 @@ export function UpdateDialog({
   onOpenExternalDownload,
   onToast,
 }: UpdateDialogProps) {
+  const [busyAction, setBusyAction] = useState<
+    'check' | 'download' | 'install' | 'open' | null
+  >(null)
+  const [cancelling, setCancelling] = useState(false)
   const statusText = describeUpdateStatus(updateState)
   const pct = Math.max(0, Math.min(100, updateState.downloadProgress ?? 0))
+  const isInstalling = updateState.status === 'installing' || busyAction === 'install'
 
-  const handleInstall = async (): Promise<void> => {
+  const runUpdateAction = async (
+    action: 'check' | 'download' | 'install' | 'open',
+    fn: () => Promise<void>,
+  ): Promise<void> => {
+    if (busyAction) return
+    setBusyAction(action)
     try {
+      await fn()
+    } catch (err) {
+      onToast(formatIpcError(err))
+    } finally {
+      setBusyAction(null)
+    }
+  }
+
+  const handleCancelDownload = async (): Promise<void> => {
+    if (cancelling || isInstalling) return
+    setCancelling(true)
+    try {
+      await onCancelDownload()
+    } catch (err) {
+      onToast(formatIpcError(err))
+    } finally {
+      setCancelling(false)
+    }
+  }
+
+  const handleInstall = (): Promise<void> =>
+    runUpdateAction('install', async () => {
       const res = await onInstallNow()
       if (res.message) {
         onToast(res.message)
@@ -43,10 +76,7 @@ export function UpdateDialog({
       if (res.mode !== 'silent-relaunch' && res.mode !== 'cancelled') {
         onClose()
       }
-    } catch (err) {
-      onToast(formatIpcError(err))
-    }
-  }
+    })
 
   const isPendingUpdate =
     updateState.status === 'available' ||
@@ -61,9 +91,11 @@ export function UpdateDialog({
     <Dialog
       open={open}
       title={isForceRemind ? '重要版本升级提醒' : '软件更新中心'}
-      onClose={onClose}
+      onClose={() => {
+        if (!isInstalling) onClose()
+      }}
       footer={
-        <Button variant="filled" onClick={onClose}>
+        <Button variant="filled" disabled={isInstalling} onClick={onClose}>
           {showRemindBanner ? '稍后提醒' : '关闭'}
         </Button>
       }
@@ -102,10 +134,15 @@ export function UpdateDialog({
           {!updateState.managedByStore ? (
             <Button
               variant="tonal"
-              disabled={updateState.status === 'checking' || updateState.status === 'downloading' || updateState.status === 'installing'}
-              onClick={() => void onCheckForUpdates()}
+              disabled={
+                busyAction !== null ||
+                updateState.status === 'checking' ||
+                updateState.status === 'downloading' ||
+                updateState.status === 'installing'
+              }
+              onClick={() => void runUpdateAction('check', onCheckForUpdates)}
             >
-              {updateState.status === 'checking' ? '检查中…' : '检查更新'}
+              {updateState.status === 'checking' || busyAction === 'check' ? '检查中…' : '检查更新'}
             </Button>
           ) : null}
         </div>
@@ -132,15 +169,16 @@ export function UpdateDialog({
         {!updateState.managedByStore ? (
           <div className="wb-update-actions">
             {updateState.status === 'downloaded' ? (
-              <Button variant="filled" onClick={() => void handleInstall()}>
-                立即重启并安装更新
+              <Button variant="filled" disabled={busyAction !== null} onClick={() => void handleInstall()}>
+                {isInstalling ? '正在准备安装…' : '立即重启并安装更新'}
               </Button>
             ) : null}
 
             {updateState.status === 'available' || (updateState.status === 'error' && updateState.matchedAsset) ? (
               <Button
                 variant="filled"
-                onClick={() => void onDownloadNow().catch((err) => onToast(formatIpcError(err)))}
+                disabled={busyAction !== null}
+                onClick={() => void runUpdateAction('download', onDownloadNow)}
               >
                 {updateState.status === 'error' ? '重试静默下载' : '后台静默下载'}
                 {updateState.matchedAsset?.sizeBytes
@@ -150,15 +188,23 @@ export function UpdateDialog({
             ) : null}
 
             {updateState.status === 'downloading' ? (
-              <Button variant="tonal" onClick={() => void onCancelDownload()}>
-                取消下载
+              <Button
+                variant="tonal"
+                disabled={cancelling || isInstalling}
+                onClick={() => void handleCancelDownload()}
+              >
+                {cancelling ? '正在取消…' : '取消下载'}
               </Button>
             ) : null}
 
             {updateState.status === 'available' ||
             updateState.status === 'downloaded' ||
             updateState.status === 'error' ? (
-              <Button variant="tonal" onClick={() => void onOpenExternalDownload()}>
+              <Button
+                variant="tonal"
+                disabled={busyAction !== null}
+                onClick={() => void runUpdateAction('open', onOpenExternalDownload)}
+              >
                 前往 GitHub 下载
               </Button>
             ) : null}
@@ -178,7 +224,11 @@ export function UpdateDialog({
             <input
               type="checkbox"
               checked={settings.autoCheckUpdates}
-              onChange={(e) => void onUpdateSettings({ autoCheckUpdates: e.target.checked })}
+              onChange={(e) =>
+                void onUpdateSettings({ autoCheckUpdates: e.target.checked }).catch((err) =>
+                  onToast(formatIpcError(err)),
+                )
+              }
             />
             <span>启动时及后台自动检查更新</span>
           </label>
@@ -186,7 +236,11 @@ export function UpdateDialog({
             <input
               type="checkbox"
               checked={settings.autoDownloadUpdates}
-              onChange={(e) => void onUpdateSettings({ autoDownloadUpdates: e.target.checked })}
+              onChange={(e) =>
+                void onUpdateSettings({ autoDownloadUpdates: e.target.checked }).catch((err) =>
+                  onToast(formatIpcError(err)),
+                )
+              }
             />
             <span>发现新版本时在后台静默下载安装包</span>
           </label>

@@ -62,7 +62,7 @@ export interface CaptureEditorModalProps {
 
 const COLOR_SWATCHES = [
   { color: '#ef4444', label: '红色' },
-  { color: '#f59e0b', label: 'amber' },
+  { color: '#f59e0b', label: '琥珀黄' },
   { color: '#22c55e', label: '绿色' },
   { color: '#3b82f6', label: '蓝色' },
   { color: '#ffffff', label: '白色' },
@@ -128,6 +128,8 @@ export function CaptureEditorModal({
   const loadedImageUrlRef = useRef<string | null>(null)
   const dragStartRef = useRef<Point2D | null>(null)
   const textInputRef = useRef<HTMLInputElement | null>(null)
+  const textDraftRef = useRef<{ x: number; y: number; value: string } | null>(null)
+  textDraftRef.current = textDraft
 
   useEffect(() => {
     if (!item) {
@@ -173,6 +175,25 @@ export function CaptureEditorModal({
       if (cancelled) return
       loadedImageRef.current = img
       loadedImageUrlRef.current = present.imageDataUrl
+      if (
+        img.naturalWidth > 0 &&
+        img.naturalHeight > 0 &&
+        (present.width !== img.naturalWidth || present.height !== img.naturalHeight) &&
+        present.annotations.length === 0
+      ) {
+        setHistory((prev) =>
+          prev && prev.present.imageDataUrl === present.imageDataUrl
+            ? {
+                ...prev,
+                present: {
+                  ...prev.present,
+                  width: img.naturalWidth,
+                  height: img.naturalHeight,
+                },
+              }
+            : prev,
+        )
+      }
       setImageReadySeq((s) => s + 1)
     }
     img.src = present.imageDataUrl
@@ -216,55 +237,75 @@ export function CaptureEditorModal({
     }
   }, [textDraft])
 
-  const exportCompositePng = useCallback(async (): Promise<{
-    dataUrl: string
-    width: number
-    height: number
-  } | null> => {
-    if (!present) return null
-    const canvas = canvasRef.current
-    if (canvas && loadedImageRef.current && loadedImageUrlRef.current === present.imageDataUrl) {
-      redrawCanvas()
+  const exportCompositePng = useCallback(
+    async (extraAnnotation?: CaptureAnnotation | null): Promise<{
+      dataUrl: string
+      width: number
+      height: number
+    } | null> => {
+      if (!present) return null
+      const canvas = canvasRef.current
+      const img = loadedImageRef.current
+      if (canvas && img && loadedImageUrlRef.current === present.imageDataUrl) {
+        redrawCanvas()
+        if (extraAnnotation) {
+          const ctx = canvas.getContext('2d')
+          if (ctx) {
+            drawAnnotationOnContext(
+              ctx,
+              extraAnnotation.tool === 'mosaic' ? canvas : img,
+              extraAnnotation,
+              scaleFactor,
+            )
+          }
+        }
+        return {
+          dataUrl: canvas.toDataURL('image/png'),
+          width: present.width,
+          height: present.height,
+        }
+      }
       return {
-        dataUrl: canvas.toDataURL('image/png'),
+        dataUrl: present.imageDataUrl,
         width: present.width,
         height: present.height,
       }
-    }
-    return {
-      dataUrl: present.imageDataUrl,
-      width: present.width,
-      height: present.height,
-    }
-  }, [present, redrawCanvas])
+    },
+    [present, redrawCanvas, scaleFactor],
+  )
 
-  const commitTextDraft = useCallback((): void => {
-    if (!textDraft || !present) {
+  const commitTextDraft = useCallback((): CaptureAnnotation | null => {
+    const draft = textDraftRef.current
+    textDraftRef.current = null
+    if (!draft || !present) {
       setTextDraft(null)
-      return
+      return null
     }
-    const clean = textDraft.value.trim()
+    const clean = draft.value.trim()
+    let created: CaptureAnnotation | null = null
     if (clean) {
-      const ann: CaptureAnnotation = {
+      created = {
         id: `ann-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         tool: 'text',
-        x: textDraft.x,
-        y: textDraft.y,
+        x: draft.x,
+        y: draft.y,
         text: clean,
         color: activeColor,
         fontSize: Math.max(18, strokeWidth * 4 + 8),
       }
+      const nextAnn = created
       setHistory((prev) =>
         prev
           ? pushEditorHistory(prev, {
               ...prev.present,
-              annotations: [...prev.present.annotations, ann],
+              annotations: [...prev.present.annotations, nextAnn],
             })
           : prev,
       )
     }
     setTextDraft(null)
-  }, [activeColor, present, strokeWidth, textDraft])
+    return created
+  }, [activeColor, present, strokeWidth])
 
   const applyCropSelection = useCallback((): void => {
     if (!cropDraft || !present) return
@@ -304,10 +345,13 @@ export function CaptureEditorModal({
           })
         : prev,
     )
+    setFitMode(shouldUseScrollableFitWidth(clamped.w, clamped.h) ? 'width' : 'contain')
     setCropDraft(null)
   }, [cropDraft, present, redrawCanvas])
 
   const handleUndo = useCallback((): void => {
+    dragStartRef.current = null
+    textDraftRef.current = null
     setDraftAnnotation(null)
     setCropDraft(null)
     setTextDraft(null)
@@ -315,6 +359,8 @@ export function CaptureEditorModal({
   }, [])
 
   const handleRedo = useCallback((): void => {
+    dragStartRef.current = null
+    textDraftRef.current = null
     setDraftAnnotation(null)
     setCropDraft(null)
     setTextDraft(null)
@@ -323,25 +369,35 @@ export function CaptureEditorModal({
 
   const handleResetAll = useCallback((): void => {
     if (!item) return
+    dragStartRef.current = null
+    textDraftRef.current = null
     setDraftAnnotation(null)
     setCropDraft(null)
     setTextDraft(null)
-    setHistory(
-      createEditorHistory({
+    setHistory((prev) => {
+      if (!prev) return prev
+      const isAlreadyOriginal =
+        prev.present.imageDataUrl === item.dataUrl &&
+        prev.present.width === item.width &&
+        prev.present.height === item.height &&
+        prev.present.annotations.length === 0
+      if (isAlreadyOriginal) return prev
+      return pushEditorHistory(prev, {
         imageDataUrl: item.dataUrl,
         width: item.width,
         height: item.height,
         annotations: [],
-      }),
-    )
+      })
+    })
+    setFitMode(shouldUseScrollableFitWidth(item.width, item.height) ? 'width' : 'contain')
   }, [item])
 
   const handleCopyAndClose = useCallback(async (): Promise<void> => {
     if (!item || busyAction) return
-    if (textDraft) commitTextDraft()
+    const committed = textDraftRef.current ? commitTextDraft() : null
     setBusyAction('copy')
     try {
-      const exported = await exportCompositePng()
+      const exported = await exportCompositePng(committed)
       if (!exported) return
       await onCopyDataUrl(exported.dataUrl, item, {
         width: exported.width,
@@ -353,14 +409,14 @@ export function CaptureEditorModal({
     } finally {
       setBusyAction(null)
     }
-  }, [busyAction, commitTextDraft, exportCompositePng, item, onClose, onCopyDataUrl, textDraft])
+  }, [busyAction, commitTextDraft, exportCompositePng, item, onClose, onCopyDataUrl])
 
   const handleDownloadAndClose = useCallback(async (): Promise<void> => {
     if (!item || busyAction) return
-    if (textDraft) commitTextDraft()
+    const committed = textDraftRef.current ? commitTextDraft() : null
     setBusyAction('download')
     try {
-      const exported = await exportCompositePng()
+      const exported = await exportCompositePng(committed)
       if (!exported) return
       await onDownloadDataUrl(exported.dataUrl, item, {
         width: exported.width,
@@ -372,7 +428,7 @@ export function CaptureEditorModal({
     } finally {
       setBusyAction(null)
     }
-  }, [busyAction, commitTextDraft, exportCompositePng, item, onClose, onDownloadDataUrl, textDraft])
+  }, [busyAction, commitTextDraft, exportCompositePng, item, onClose, onDownloadDataUrl])
 
   useEffect(() => {
     if (!item) return
@@ -383,7 +439,8 @@ export function CaptureEditorModal({
 
       if (e.key === 'Escape') {
         e.stopPropagation()
-        if (textDraft) {
+        if (textDraftRef.current) {
+          textDraftRef.current = null
           setTextDraft(null)
           return
         }
@@ -397,6 +454,12 @@ export function CaptureEditorModal({
 
       if (typingInInput) return
 
+      if (editing && e.key === 'Enter' && cropDraft && cropDraft.w >= 4 && cropDraft.h >= 4) {
+        e.preventDefault()
+        applyCropSelection()
+        return
+      }
+
       const mod = e.metaKey || e.ctrlKey
       if (!mod) return
 
@@ -409,7 +472,7 @@ export function CaptureEditorModal({
         }
         return
       }
-      if (editing && e.key.toLowerCase() === 'y') {
+      if (editing && !e.metaKey && e.key.toLowerCase() === 'y') {
         e.preventDefault()
         handleRedo()
         return
@@ -427,6 +490,7 @@ export function CaptureEditorModal({
     window.addEventListener('keydown', onKeyDown, true)
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [
+    applyCropSelection,
     cropDraft,
     editing,
     handleCopyAndClose,
@@ -435,7 +499,6 @@ export function CaptureEditorModal({
     handleUndo,
     item,
     onClose,
-    textDraft,
   ])
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>): void => {
@@ -443,7 +506,7 @@ export function CaptureEditorModal({
     const canvas = canvasRef.current
     if (!canvas) return
 
-    if (textDraft) {
+    if (textDraftRef.current) {
       commitTextDraft()
       return
     }
@@ -452,12 +515,18 @@ export function CaptureEditorModal({
     const pt = mapClientPointToImage(e.clientX, e.clientY, bounds, present.width, present.height)
 
     if (activeTool === 'text') {
-      setTextDraft({ x: pt.x, y: pt.y, value: '' })
+      const nextDraft = { x: pt.x, y: pt.y, value: '' }
+      textDraftRef.current = nextDraft
+      setTextDraft(nextDraft)
       return
     }
 
     dragStartRef.current = pt
-    canvas.setPointerCapture(e.pointerId)
+    try {
+      canvas.setPointerCapture(e.pointerId)
+    } catch {
+      // Ignore pointer capture errors on synthetic/unsupported pointers
+    }
 
     if (activeTool === 'crop') {
       setCropDraft({ x: pt.x, y: pt.y, w: 0, h: 0 })
@@ -609,7 +678,9 @@ export function CaptureEditorModal({
                   className={`wb-capture-tool-btn${activeTool === t.id ? ' is-active' : ''}`}
                   title={t.label}
                   onClick={() => {
-                    if (textDraft) commitTextDraft()
+                    dragStartRef.current = null
+                    setDraftAnnotation(null)
+                    if (textDraftRef.current) commitTextDraft()
                     if (t.id !== 'crop') setCropDraft(null)
                     setActiveTool(t.id)
                   }}
@@ -716,6 +787,9 @@ export function CaptureEditorModal({
           className={`wb-capture-canvas-box wb-capture-canvas-box--${fitMode}`}
           style={{
             aspectRatio: `${present.width} / ${present.height}`,
+            ...(fitMode === 'width'
+              ? { maxWidth: `min(100%, 980px, ${present.width}px)` }
+              : {}),
           }}
         >
           <canvas
@@ -726,63 +800,114 @@ export function CaptureEditorModal({
             onPointerDown={handleCanvasPointerDown}
             onPointerMove={handleCanvasPointerMove}
             onPointerUp={handleCanvasPointerUp}
+            onPointerCancel={() => {
+              dragStartRef.current = null
+              setDraftAnnotation(null)
+              setCropDraft(null)
+            }}
+            onLostPointerCapture={() => {
+              if (dragStartRef.current) {
+                dragStartRef.current = null
+                setDraftAnnotation(null)
+              }
+            }}
           />
 
-          {editing && cropDraft && cropDraft.w >= 4 && cropDraft.h >= 4 ? (
-            <div
-              className="wb-capture-crop-rect"
-              style={{
-                left: `${(cropDraft.x / present.width) * 100}%`,
-                top: `${(cropDraft.y / present.height) * 100}%`,
-                width: `${(cropDraft.w / present.width) * 100}%`,
-                height: `${(cropDraft.h / present.height) * 100}%`,
-              }}
-            >
-              <span className="wb-capture-crop-rect__dims">
-                {Math.round(cropDraft.w)} × {Math.round(cropDraft.h)}
-              </span>
-              <div className="wb-capture-crop-rect__actions">
-                <button
-                  type="button"
-                  className="wb-capture-crop-pill wb-capture-crop-pill--apply"
-                  onClick={applyCropSelection}
+          {editing && cropDraft && cropDraft.w >= 4 && cropDraft.h >= 4 ? (() => {
+            const cssH = canvasRef.current?.clientHeight || present.height
+            const cssW = canvasRef.current?.clientWidth || present.width
+            const topRoomPx = (cropDraft.y / present.height) * cssH
+            const bottomRoomPx = ((present.height - (cropDraft.y + cropDraft.h)) / present.height) * cssH
+            const rightEdgePx = ((cropDraft.x + cropDraft.w) / present.width) * cssW
+            const leftEdgeRoomPx = ((present.width - cropDraft.x) / present.width) * cssW
+            const dimsInside = topRoomPx < 30
+            const dimsAlignRight = leftEdgeRoomPx < 96
+            const actionsInside = bottomRoomPx < 38
+            const actionsAlignLeft = rightEdgePx < 164
+            return (
+              <div
+                className="wb-capture-crop-rect"
+                style={{
+                  left: `${(cropDraft.x / present.width) * 100}%`,
+                  top: `${(cropDraft.y / present.height) * 100}%`,
+                  width: `${(cropDraft.w / present.width) * 100}%`,
+                  height: `${(cropDraft.h / present.height) * 100}%`,
+                }}
+              >
+                <span
+                  className={`wb-capture-crop-rect__dims${
+                    dimsInside ? ' wb-capture-crop-rect__dims--inside' : ''
+                  }${dimsAlignRight ? ' wb-capture-crop-rect__dims--align-right' : ''}`}
                 >
-                  <Check size={12} />
-                  应用裁剪
-                </button>
-                <button
-                  type="button"
-                  className="wb-capture-crop-pill"
-                  onClick={() => setCropDraft(null)}
+                  {Math.round(cropDraft.w)} × {Math.round(cropDraft.h)}
+                </span>
+                <div
+                  className={`wb-capture-crop-rect__actions${
+                    actionsInside ? ' wb-capture-crop-rect__actions--inside' : ''
+                  }${actionsAlignLeft ? ' wb-capture-crop-rect__actions--align-left' : ''}`}
                 >
-                  <X size={12} />
-                  取消
-                </button>
+                  <button
+                    type="button"
+                    className="wb-capture-crop-pill wb-capture-crop-pill--apply"
+                    onClick={applyCropSelection}
+                  >
+                    <Check size={12} />
+                    应用裁剪
+                  </button>
+                  <button
+                    type="button"
+                    className="wb-capture-crop-pill"
+                    onClick={() => setCropDraft(null)}
+                  >
+                    <X size={12} />
+                    取消
+                  </button>
+                </div>
               </div>
-            </div>
-          ) : null}
+            )
+          })() : null}
 
           {editing && textDraft ? (
             <input
               ref={textInputRef}
               type="text"
-              className="wb-capture-text-input"
+              className={`wb-capture-text-input${
+                activeColor.toLowerCase() === '#0f172a' ? ' wb-capture-text-input--light' : ''
+              }`}
               style={{
                 left: `${(textDraft.x / present.width) * 100}%`,
-                top: `${(textDraft.y / present.height) * 100}%`,
+                top: `${Math.min(88, (textDraft.y / present.height) * 100)}%`,
+                transform:
+                  textDraft.x / present.width > 0.72
+                    ? 'translate(-100%, -2px)'
+                    : 'translateY(-2px)',
                 color: activeColor,
+                fontSize: `${Math.max(
+                  12,
+                  Math.min(
+                    36,
+                    Math.round(
+                      Math.max(18, strokeWidth * 4 + 8) *
+                        scaleFactor *
+                        ((canvasRef.current?.clientWidth || present.width) / present.width),
+                    ),
+                  ),
+                )}px`,
               }}
               value={textDraft.value}
               placeholder="输入标注文字，Enter 确认"
-              onChange={(e) =>
-                setTextDraft((prev) => (prev ? { ...prev, value: e.target.value } : prev))
-              }
+              onChange={(e) => {
+                const next = { ...textDraft, value: e.target.value }
+                textDraftRef.current = next
+                setTextDraft(next)
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault()
                   commitTextDraft()
                 } else if (e.key === 'Escape') {
                   e.preventDefault()
+                  textDraftRef.current = null
                   setTextDraft(null)
                 }
               }}
@@ -799,7 +924,9 @@ export function CaptureEditorModal({
             className="wb-capture-dock-btn"
             disabled={busyAction !== null}
             onClick={() => {
-              if (textDraft) commitTextDraft()
+              dragStartRef.current = null
+              setDraftAnnotation(null)
+              if (textDraftRef.current) commitTextDraft()
               setCropDraft(null)
               setEditing(false)
             }}

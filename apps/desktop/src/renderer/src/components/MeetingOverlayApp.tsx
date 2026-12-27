@@ -63,7 +63,7 @@ function getPreferredAudioMime(): string {
     : 'audio/webm'
 }
 
-function playBase64AudioViaBlob(audioBase64: string, mimeType: string): void {
+function playBase64AudioViaBlob(audioBase64: string, mimeType: string, playbackRate = 1.0): void {
   const bin = atob(audioBase64)
   const bytes = new Uint8Array(bin.length)
   for (let i = 0; i < bin.length; i += 1) {
@@ -72,6 +72,7 @@ function playBase64AudioViaBlob(audioBase64: string, mimeType: string): void {
   const blob = new Blob([bytes], { type: mimeType || 'audio/mpeg' })
   const url = URL.createObjectURL(blob)
   const audio = new Audio(url)
+  audio.playbackRate = Math.max(0.75, Math.min(1.4, playbackRate))
   const cleanup = (): void => URL.revokeObjectURL(url)
   audio.addEventListener('ended', cleanup, { once: true })
   audio.addEventListener('error', cleanup, { once: true })
@@ -93,6 +94,7 @@ export function MeetingOverlayApp() {
   const [, setRealtimePhase] = useState<RealtimeSessionPhase>('closed')
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null)
+  const pttCancelledRef = useRef(false)
   const mediaStreamRef = useRef<MediaStream | null>(null)
   const recordedChunksRef = useRef<Blob[]>([])
   const pttHoldingRef = useRef(false)
@@ -214,6 +216,7 @@ export function MeetingOverlayApp() {
         stopIncomingQueue()
         stopVad()
         pttHoldingRef.current = false
+        pttCancelledRef.current = true
         const pttRec = mediaRecorderRef.current
         if (pttRec && pttRec.state !== 'inactive') {
           try {
@@ -224,11 +227,31 @@ export function MeetingOverlayApp() {
         }
         return
       }
-      if (next.config.interactionMode === 'listen' && vadActiveRef.current) {
-        stopVad()
+      if (next.config.interactionMode === 'listen') {
+        if (vadActiveRef.current) {
+          stopVad()
+        }
+        pttHoldingRef.current = false
+        pttCancelledRef.current = true
+        const pttRec = mediaRecorderRef.current
+        if (pttRec && pttRec.state !== 'inactive') {
+          try {
+            pttRec.stop()
+          } catch {
+            // ignore
+          }
+        }
       }
     })
     const offAudio = window.browserApi.onMeetingIncomingAudio((ev) => {
+      const latest = latestStateRef.current
+      if (
+        !latest?.active ||
+        !latest.overlayVisible ||
+        (latest.config.incomingAudioMode ?? 'original') === 'original'
+      ) {
+        return
+      }
       const q = incomingQueueRef.current
       if (q.length >= 2) {
         q.shift()
@@ -284,6 +307,7 @@ export function MeetingOverlayApp() {
   const startPttRecording = async (): Promise<void> => {
     if (recordingPtt || busyText || pttHoldingRef.current) return
     pttHoldingRef.current = true
+    pttCancelledRef.current = false
     setErrorMsg(null)
     try {
       void window.browserApi.setMeetingRealMicMuted(true)
@@ -311,8 +335,16 @@ export function MeetingOverlayApp() {
       recorder.onstop = async () => {
         stopStream()
         setRecordingPtt(false)
+        const wasCancelled = pttCancelledRef.current || !latestStateRef.current?.active
+        pttCancelledRef.current = false
         const blob = new Blob(recordedChunksRef.current, { type: mimeType })
         recordedChunksRef.current = []
+        if (wasCancelled) {
+          if (!latestStateRef.current?.meetStatus.aiSpeaking) {
+            void window.browserApi.setMeetingRealMicMuted(false)
+          }
+          return
+        }
         if (blob.size < 400) {
           void window.browserApi.setMeetingRealMicMuted(false)
           setErrorMsg('说话时间太短，请按住按钮说一句完整中文')
@@ -417,6 +449,7 @@ export function MeetingOverlayApp() {
             },
             onTranscriptDelta: (_zh, en) => {
               if (en.trim()) {
+                setLatestOutgoing(null)
                 setSelectedEnText(en.trim())
               }
             },
@@ -436,6 +469,10 @@ export function MeetingOverlayApp() {
         vadActiveRef.current = true
         setVadActive(true)
         await session.start()
+        if (!vadActiveRef.current) {
+          session.stop()
+          return
+        }
         showNotice('⚡ 已开启 WebSocket 极速同传：开口说中文，英文语音毫秒级直出')
       } catch (err) {
         stopVad()
@@ -454,6 +491,10 @@ export function MeetingOverlayApp() {
           autoGainControl: true,
         },
       })
+      if (!latestStateRef.current?.active) {
+        stream.getTracks().forEach((t) => t.stop())
+        return
+      }
       vadActiveRef.current = true
       setVadActive(true)
       vadStreamRef.current = stream
@@ -461,6 +502,10 @@ export function MeetingOverlayApp() {
       const AudioCtx = window.AudioContext
       const ctx = new AudioCtx()
       vadAudioCtxRef.current = ctx
+      if (ctx.state === 'suspended') {
+        await ctx.resume().catch(() => undefined)
+      }
+      if (!vadActiveRef.current || vadAudioCtxRef.current !== ctx) return
       const source = ctx.createMediaStreamSource(stream)
       const analyser = ctx.createAnalyser()
       analyser.fftSize = 1024
@@ -500,6 +545,7 @@ export function MeetingOverlayApp() {
           vadSendChainRef.current = vadSendChainRef.current
             .catch(() => undefined)
             .then(async () => {
+              if (!vadActiveRef.current) return
               setBusyText('连麦转译中…')
               try {
                 const buf = await blob.arrayBuffer()
@@ -524,7 +570,7 @@ export function MeetingOverlayApp() {
                 setErrorMsg(err instanceof Error ? err.message : String(err))
               } finally {
                 setBusyText(null)
-                if (!latestStateRef.current?.meetStatus.aiSpeaking) {
+                if (!vadRecorderRef.current && !latestStateRef.current?.meetStatus.aiSpeaking) {
                   void window.browserApi.setMeetingRealMicMuted(false)
                 }
               }
@@ -590,7 +636,7 @@ export function MeetingOverlayApp() {
     setBusyText('正在合成试听…')
     try {
       const tts = await window.browserApi.previewMeetingTts(en)
-      playBase64AudioViaBlob(tts.audioBase64, tts.mimeType)
+      playBase64AudioViaBlob(tts.audioBase64, tts.mimeType, state?.config.ttsRate ?? 1.0)
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err))
     } finally {
@@ -688,7 +734,7 @@ export function MeetingOverlayApp() {
                     : ''
             }`}
           />
-          <span>{statusLabel}</span>
+          <span className="wb-meeting-overlay__status-text">{statusLabel}</span>
           <span className="wb-meeting-overlay__beta">Beta</span>
           {latencyBadgeMs ? (
             <span className="wb-meeting-overlay__latency" title="最近一次端到端转译耗时">
@@ -809,7 +855,19 @@ export function MeetingOverlayApp() {
       </section>
 
       {errorMsg || state?.lastError ? (
-        <div className="wb-meeting-overlay__alert is-error">{errorMsg || state?.lastError}</div>
+        <div className="wb-meeting-overlay__alert is-error" role="alert">
+          <span className="wb-meeting-overlay__alert-text">{errorMsg || state?.lastError}</span>
+          {errorMsg ? (
+            <button
+              type="button"
+              className="wb-meeting-overlay__alert-close"
+              aria-label="关闭提示"
+              onClick={() => setErrorMsg(null)}
+            >
+              ×
+            </button>
+          ) : null}
+        </div>
       ) : null}
       {noticeMsg ? <div className="wb-meeting-overlay__alert is-ok">{noticeMsg}</div> : null}
       {busyText ? <div className="wb-meeting-overlay__alert">{busyText}</div> : null}

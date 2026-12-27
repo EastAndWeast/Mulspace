@@ -12,6 +12,7 @@ import {
   createTripleSpaceTracker,
   detectImPlatform,
   parseCssColorLuminance,
+  shouldAutoTranslateOutgoingDraft,
   shouldTranslateIncomingText,
   trimTrailingTripleSpace,
 } from '../im-translator.js'
@@ -32,6 +33,15 @@ describe('im-translator preload helpers', () => {
     expect(containsChineseText('明天发 contract 给客户')).toBe(true)
     expect(containsChineseText('Hello world')).toBe(false)
     expect(containsChineseText('OK @Bruce 123')).toBe(false)
+  })
+
+  it('prevents Japanese/Korean Kanji re-translation loops in auto-enter mode', () => {
+    expect(shouldAutoTranslateOutgoingDraft('明天把合同发过去', 'en')).toBe(true)
+    expect(shouldAutoTranslateOutgoingDraft('明天把合同发过去', 'ja')).toBe(true)
+    expect(shouldAutoTranslateOutgoingDraft('明天把合同发过去', 'ko')).toBe(true)
+    expect(shouldAutoTranslateOutgoingDraft('明日の会議時間を確認してください', 'ja')).toBe(false)
+    expect(shouldAutoTranslateOutgoingDraft('契約書를 보냈습니다', 'ko')).toBe(false)
+    expect(shouldAutoTranslateOutgoingDraft('Hello team', 'en')).toBe(false)
   })
 
   it('filters Chinese-only messages, URLs, and timestamps from incoming batch translation', () => {

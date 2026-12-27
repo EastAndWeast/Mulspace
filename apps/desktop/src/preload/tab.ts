@@ -51,9 +51,7 @@ if (window === window.top) {
   } catch {
     // Keep safe defaults if sync channel is unavailable
   }
-  if (preloadModuleFlags.imTranslator) {
-    installImTranslatorBridge()
-  }
+  installImTranslatorBridge(preloadModuleFlags.imTranslator)
 
   let lastKey = ''
   let lastSentAt = 0
@@ -922,6 +920,8 @@ function installGoogleMeetCopilotBridge(): void {
     }
   }
 
+  const pendingPortCommands: TabMeetingCommand[] = []
+
   const onHandshakeMessage = (ev: MessageEvent): void => {
     if (ev.source !== window || ev.data !== handshakeToken || !ev.ports?.[0]) return
     window.removeEventListener('message', onHandshakeMessage, true)
@@ -940,6 +940,16 @@ function installGoogleMeetCopilotBridge(): void {
       pushStatus()
     }
     port.start()
+    while (pendingPortCommands.length > 0) {
+      const queued = pendingPortCommands.shift()
+      if (queued) {
+        try {
+          port.postMessage(queued)
+        } catch {
+          // ignore
+        }
+      }
+    }
   }
   window.addEventListener('message', onHandshakeMessage, true)
 
@@ -955,7 +965,13 @@ function installGoogleMeetCopilotBridge(): void {
     let aiOutputGain = null;
     let monitorGain = null;
     let manualMuted = false;
-    let activePlayCount = 0;
+    let aiPlayCount = 0;
+    let mutePlayCount = 0;
+    let activeHookedMicTracks = 0;
+    let aiSpeakingHoldTimer = null;
+    let holdingAiSpeaking = false;
+    let lastStatusSig = '';
+    const activeSources = new Set();
     let outgoingMicMode = 'ptt-mute';
     let outgoingRealMicVolume = 0.15;
     let outgoingAiVolume = 1.0;
@@ -963,20 +979,32 @@ function installGoogleMeetCopilotBridge(): void {
     let remoteDuckTimer = null;
     let nextScheduledTime = 0;
     let audioQueue = Promise.resolve();
+    let audioStopGen = 0;
     const copilotMutedEls = new WeakSet();
 
-    const sendStatus = () => {
+    const isAiSpeakingNow = () => aiPlayCount > 0 || holdingAiSpeaking;
+    const isRealMicMutedNow = () =>
+      outgoingMicMode === 'ai-only' ||
+      manualMuted ||
+      (outgoingMicMode === 'ptt-mute' && (mutePlayCount > 0 || holdingAiSpeaking));
+
+    const sendStatus = (force = false) => {
       try {
-        port.postMessage({
+        const payload = {
           type: 'status',
           hookInstalled: true,
-          micStreamReady: Boolean(destNode),
-          aiSpeaking: activePlayCount > 0,
-          realMicMutedByCopilot:
-            outgoingMicMode === 'ai-only' ||
-            manualMuted ||
-            (outgoingMicMode === 'ptt-mute' && activePlayCount > 0),
-        });
+          micStreamReady: activeHookedMicTracks > 0,
+          aiSpeaking: isAiSpeakingNow(),
+          realMicMutedByCopilot: isRealMicMutedNow(),
+        };
+        const sig =
+          (payload.hookInstalled ? '1' : '0') +
+          (payload.micStreamReady ? '1' : '0') +
+          (payload.aiSpeaking ? '1' : '0') +
+          (payload.realMicMutedByCopilot ? '1' : '0');
+        if (!force && sig === lastStatusSig) return;
+        lastStatusSig = sig;
+        port.postMessage(payload);
       } catch {}
     };
 
@@ -988,13 +1016,37 @@ function installGoogleMeetCopilotBridge(): void {
       } else if (outgoingMicMode === 'mix') {
         targetGain = manualMuted ? 0 : Math.max(0, Math.min(1, outgoingRealMicVolume));
       } else {
-        targetGain = manualMuted || activePlayCount > 0 ? 0 : 1;
+        targetGain = manualMuted || mutePlayCount > 0 || holdingAiSpeaking ? 0 : 1;
       }
       try {
         realMicGain.gain.setTargetAtTime(targetGain, audioCtx.currentTime, 0.015);
       } catch {
         realMicGain.gain.value = targetGain;
       }
+    };
+
+    const scheduleReleaseHold = () => {
+      if (aiSpeakingHoldTimer) {
+        clearTimeout(aiSpeakingHoldTimer);
+      }
+      holdingAiSpeaking = true;
+      aiSpeakingHoldTimer = setTimeout(() => {
+        aiSpeakingHoldTimer = null;
+        if (aiPlayCount === 0) {
+          holdingAiSpeaking = false;
+          nextScheduledTime = 0;
+          syncRealMicGain();
+          sendStatus();
+        }
+      }, 280);
+    };
+
+    const clearReleaseHold = () => {
+      if (aiSpeakingHoldTimer) {
+        clearTimeout(aiSpeakingHoldTimer);
+        aiSpeakingHoldTimer = null;
+      }
+      holdingAiSpeaking = false;
     };
 
     const applyVolumeToRemoteElements = () => {
@@ -1083,7 +1135,22 @@ function installGoogleMeetCopilotBridge(): void {
       const msg = ev.data;
       if (!msg || typeof msg !== 'object') return;
       if (msg.type === 'probe-status') {
-        sendStatus();
+        sendStatus(true);
+        return;
+      }
+      if (msg.type === 'stop-audio') {
+        audioStopGen += 1;
+        clearReleaseHold();
+        for (const src of Array.from(activeSources)) {
+          try { src.onended = null; src.stop(); } catch {}
+          try { src.disconnect(); } catch {}
+        }
+        activeSources.clear();
+        aiPlayCount = 0;
+        mutePlayCount = 0;
+        nextScheduledTime = 0;
+        syncRealMicGain();
+        sendStatus(true);
         return;
       }
       if (msg.type === 'set-real-mic-muted') {
@@ -1126,27 +1193,35 @@ function installGoogleMeetCopilotBridge(): void {
       if (msg.type === 'inject-audio' && typeof msg.audioBase64 === 'string') {
         const ctx = ensureAudioGraph();
         if (!ctx || !destNode) return;
+        const gen = audioStopGen;
         audioQueue = audioQueue
           .catch(() => {})
           .then(async () => {
+            if (gen !== audioStopGen) return;
             let incremented = false;
             try {
               if (ctx.state === 'suspended') {
                 await ctx.resume();
+                if (gen !== audioStopGen) return;
               }
               const arrayBuf = decodeBase64ToArrayBuffer(msg.audioBase64);
               const audioBuf = await ctx.decodeAudioData(arrayBuf);
+              if (gen !== audioStopGen) return;
               const source = ctx.createBufferSource();
               source.buffer = audioBuf;
               const rate =
                 typeof msg.rate === 'number' && msg.rate >= 0.75 && msg.rate <= 1.4 ? msg.rate : 1.0;
               source.playbackRate.value = rate;
 
-              if (msg.muteRealMic !== false) {
-                activePlayCount += 1;
-                incremented = true;
+              clearReleaseHold();
+              aiPlayCount += 1;
+              incremented = true;
+              const shouldMute = msg.muteRealMic !== false;
+              if (shouldMute) {
+                mutePlayCount += 1;
                 syncRealMicGain();
               }
+              activeSources.add(source);
               sendStatus();
 
               source.connect(aiOutputGain || destNode);
@@ -1157,22 +1232,30 @@ function installGoogleMeetCopilotBridge(): void {
               const startAt = Math.max(now + 0.015, nextScheduledTime);
               nextScheduledTime = startAt + audioBuf.duration / rate;
               source.onended = () => {
+                activeSources.delete(source);
                 if (incremented) {
-                  activePlayCount = Math.max(0, activePlayCount - 1);
-                  if (activePlayCount === 0) {
-                    nextScheduledTime = 0;
+                  aiPlayCount = Math.max(0, aiPlayCount - 1);
+                  if (shouldMute) {
+                    mutePlayCount = Math.max(0, mutePlayCount - 1);
                   }
-                  syncRealMicGain();
-                } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
-                  nextScheduledTime = 0;
+                  if (aiPlayCount === 0) {
+                    scheduleReleaseHold();
+                  } else {
+                    syncRealMicGain();
+                  }
                 }
-                sendStatus();
               };
               source.start(startAt);
             } catch {
               if (incremented) {
-                activePlayCount = Math.max(0, activePlayCount - 1);
-                if (activePlayCount === 0) nextScheduledTime = 0;
+                aiPlayCount = Math.max(0, aiPlayCount - 1);
+                if (msg.muteRealMic !== false) {
+                  mutePlayCount = Math.max(0, mutePlayCount - 1);
+                }
+                if (aiPlayCount === 0) {
+                  clearReleaseHold();
+                  nextScheduledTime = 0;
+                }
                 syncRealMicGain();
                 sendStatus();
               }
@@ -1183,13 +1266,16 @@ function installGoogleMeetCopilotBridge(): void {
       if (msg.type === 'inject-pcm' && typeof msg.pcmBase64 === 'string') {
         const ctx = ensureAudioGraph();
         if (!ctx || !destNode) return;
+        const gen = audioStopGen;
         audioQueue = audioQueue
           .catch(() => {})
           .then(async () => {
+            if (gen !== audioStopGen) return;
             let incremented = false;
             try {
               if (ctx.state === 'suspended') {
                 await ctx.resume();
+                if (gen !== audioStopGen) return;
               }
               const rawBytes = decodeBase64ToArrayBuffer(msg.pcmBase64);
               if (rawBytes.byteLength < 4) return;
@@ -1208,11 +1294,15 @@ function installGoogleMeetCopilotBridge(): void {
 
               const source = ctx.createBufferSource();
               source.buffer = audioBuf;
-              if (msg.muteRealMic !== false) {
-                activePlayCount += 1;
-                incremented = true;
+              clearReleaseHold();
+              aiPlayCount += 1;
+              incremented = true;
+              const shouldMute = msg.muteRealMic !== false;
+              if (shouldMute) {
+                mutePlayCount += 1;
                 syncRealMicGain();
               }
+              activeSources.add(source);
               sendStatus();
 
               source.connect(aiOutputGain || destNode);
@@ -1220,25 +1310,33 @@ function installGoogleMeetCopilotBridge(): void {
                 source.connect(monitorGain);
               }
               const now = ctx.currentTime;
-              const startAt = Math.max(now + 0.012, nextScheduledTime);
+              const startAt = nextScheduledTime > now ? nextScheduledTime : now + 0.06;
               nextScheduledTime = startAt + audioBuf.duration;
               source.onended = () => {
+                activeSources.delete(source);
                 if (incremented) {
-                  activePlayCount = Math.max(0, activePlayCount - 1);
-                  if (activePlayCount === 0) {
-                    nextScheduledTime = 0;
+                  aiPlayCount = Math.max(0, aiPlayCount - 1);
+                  if (shouldMute) {
+                    mutePlayCount = Math.max(0, mutePlayCount - 1);
                   }
-                  syncRealMicGain();
-                } else if (ctx.currentTime >= nextScheduledTime - 0.02) {
-                  nextScheduledTime = 0;
+                  if (aiPlayCount === 0) {
+                    scheduleReleaseHold();
+                  } else {
+                    syncRealMicGain();
+                  }
                 }
-                sendStatus();
               };
               source.start(startAt);
             } catch {
               if (incremented) {
-                activePlayCount = Math.max(0, activePlayCount - 1);
-                if (activePlayCount === 0) nextScheduledTime = 0;
+                aiPlayCount = Math.max(0, aiPlayCount - 1);
+                if (msg.muteRealMic !== false) {
+                  mutePlayCount = Math.max(0, mutePlayCount - 1);
+                }
+                if (aiPlayCount === 0) {
+                  clearReleaseHold();
+                  nextScheduledTime = 0;
+                }
                 syncRealMicGain();
                 sendStatus();
               }
@@ -1275,17 +1373,24 @@ function installGoogleMeetCopilotBridge(): void {
             ...destNode.stream.getAudioTracks().map((t) => t.clone()),
           ];
           const mixed = new MediaStream(outTracks);
+          activeHookedMicTracks += 1;
+          let released = false;
           for (const outAudio of mixed.getAudioTracks()) {
             const origStop = outAudio.stop.bind(outAudio);
             outAudio.stop = function wrappedStop() {
-              try {
-                micSource.disconnect();
-              } catch {}
-              audioTracks.forEach((t) => {
+              if (!released) {
+                released = true;
+                activeHookedMicTracks = Math.max(0, activeHookedMicTracks - 1);
                 try {
-                  t.stop();
+                  micSource.disconnect();
                 } catch {}
-              });
+                audioTracks.forEach((t) => {
+                  try {
+                    t.stop();
+                  } catch {}
+                });
+                sendStatus();
+              }
               return origStop();
             };
           }
@@ -1384,6 +1489,11 @@ function installGoogleMeetCopilotBridge(): void {
     }
     if (mainWorldPort) {
       mainWorldPort.postMessage(cmd)
+    } else {
+      if (pendingPortCommands.length >= 24) {
+        pendingPortCommands.shift()
+      }
+      pendingPortCommands.push(cmd)
     }
   })
 
@@ -1448,6 +1558,9 @@ function installGoogleMeetCopilotBridge(): void {
       }
 
       if (!foundText) return
+      if (/^(you|你)$/i.test(foundSpeaker.trim())) {
+        return
+      }
       if (/^(you're muted|microphone muted|live captions|字幕|正在开启字幕)/i.test(foundText)) {
         return
       }

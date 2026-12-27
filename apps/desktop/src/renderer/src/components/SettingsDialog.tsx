@@ -48,6 +48,8 @@ export function SettingsDialog({
 }: SettingsDialogProps) {
   const [themeJsonText, setThemeJsonText] = useState('')
   const [themeMsg, setThemeMsg] = useState<string | null>(null)
+  const [themeDetailsOpen, setThemeDetailsOpen] = useState(false)
+  const [sweeping, setSweeping] = useState(false)
 
   const updateSummary = describeUpdateStatus(updateState)
 
@@ -85,9 +87,16 @@ export function SettingsDialog({
                 <Button
                   variant="text"
                   onClick={async () => {
-                    const json = await window.browserApi.exportThemeJson(theme.id)
-                    setThemeJsonText(json)
-                    setThemeMsg(`已导出「${theme.name}」`)
+                    try {
+                      const json = await window.browserApi.exportThemeJson(theme.id)
+                      setThemeJsonText(json)
+                      setThemeDetailsOpen(true)
+                      await navigator.clipboard?.writeText(json).catch(() => undefined)
+                      setThemeMsg(`已导出「${theme.name}」（已复制到剪贴板）`)
+                    } catch (err) {
+                      setThemeDetailsOpen(true)
+                      setThemeMsg(formatIpcError(err))
+                    }
                   }}
                 >
                   导出
@@ -130,7 +139,11 @@ export function SettingsDialog({
         />
       </div>
 
-      <details className="wb-details">
+      <details
+        className="wb-details"
+        open={themeDetailsOpen}
+        onToggle={(e) => setThemeDetailsOpen(e.currentTarget.open)}
+      >
         <summary>导入自定义主题 JSON</summary>
         <div className="wb-details__body">
           <textarea
@@ -193,8 +206,20 @@ export function SettingsDialog({
       <div className="wb-dialog-card">
         <div className="wb-dialog-card__head">
           <div className="wb-dialog-card__title">标签页内存</div>
-          <Button variant="tonal" onClick={() => void onSweepMemory()}>
-            立即休眠闲置标签
+          <Button
+            variant="tonal"
+            disabled={sweeping}
+            onClick={async () => {
+              if (sweeping) return
+              setSweeping(true)
+              try {
+                await onSweepMemory()
+              } finally {
+                setSweeping(false)
+              }
+            }}
+          >
+            {sweeping ? '正在休眠…' : '立即休眠闲置标签'}
           </Button>
         </div>
         <div className="wb-stat-strip">

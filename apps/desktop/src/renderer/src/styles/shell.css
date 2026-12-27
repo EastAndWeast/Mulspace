@@ -225,7 +225,7 @@
   height: 7px;
   border-radius: 50%;
   background: #ef4444;
-  box-shadow: 0 0 0 2px var(--wb-chrome-rail);
+  box-shadow: 0 0 0 2px var(--wb-chrome-recess);
   pointer-events: none;
 }
 
@@ -237,12 +237,12 @@
   0%,
   100% {
     box-shadow:
-      0 0 0 2px var(--wb-chrome-rail),
+      0 0 0 2px var(--wb-chrome-recess),
       0 0 0 2px rgb(239 68 68 / 45%);
   }
   50% {
     box-shadow:
-      0 0 0 2px var(--wb-chrome-rail),
+      0 0 0 2px var(--wb-chrome-recess),
       0 0 0 5px rgb(239 68 68 / 0%);
   }
 }
@@ -666,6 +666,8 @@
   align-items: center;
   gap: 4px;
   height: 22px;
+  white-space: nowrap;
+  flex-shrink: 0;
   padding: 0 7px;
   border: 0;
   border-radius: 6px;
@@ -832,7 +834,7 @@
   flex: none;
   padding: 1px 6px;
   border-radius: 999px;
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   color: var(--wb-sys-color-on-surface-variant);
   font-size: 10.5px;
 }
@@ -1143,7 +1145,7 @@
 }
 
 .wb-sidebar__att-remove:hover {
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   color: var(--wb-sys-color-on-surface);
 }
 
@@ -2324,7 +2326,7 @@
   top: 84px;
   left: 50%;
   transform: translateX(-50%);
-  z-index: 9500;
+  z-index: 10100;
   padding: 7px 14px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.92);
@@ -3368,7 +3370,7 @@ html.wb-omnibox-surface #root {
 .wb-module-error__detail {
   padding: 8px 10px;
   border-radius: 8px;
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 11px;
   word-break: break-word;
@@ -3406,6 +3408,7 @@ html.wb-omnibox-surface #root {
 /* ---- Unified App & Feature Market ---- */
 .wb-market-backdrop .wb-dialog {
   width: min(780px, calc(100vw - 32px));
+  max-width: none;
   max-height: min(84vh, 720px);
 }
 
@@ -3447,7 +3450,7 @@ html.wb-omnibox-surface #root {
   height: 36px;
   border-radius: 10px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-market-search__icon {
@@ -3465,6 +3468,25 @@ html.wb-omnibox-surface #root {
   color: var(--wb-sys-color-on-surface);
 }
 
+.wb-market-search__clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--wb-sys-color-on-surface-variant);
+  cursor: pointer;
+  flex: none;
+}
+
+.wb-market-search__clear:hover {
+  background: var(--wb-sys-color-surface-container-high);
+  color: var(--wb-sys-color-on-surface);
+}
+
 .wb-market-summary {
   font-size: 12px;
   color: var(--wb-sys-color-on-surface-variant);
@@ -3477,7 +3499,7 @@ html.wb-omnibox-surface #root {
   padding: 8px 12px;
   border-radius: 12px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   transition: border-color 0.15s ease, background 0.15s ease;
 }
 
@@ -3511,6 +3533,8 @@ html.wb-omnibox-surface #root {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  white-space: nowrap;
+  padding: 6px 12px;
 }
 
 .wb-market-pane {
@@ -3565,7 +3589,7 @@ html.wb-omnibox-surface #root {
 
 .wb-market-card.is-disabled {
   opacity: 0.72;
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-market-card__head {
@@ -3603,7 +3627,7 @@ html.wb-omnibox-surface #root {
   padding: 1px 7px;
   border-radius: 999px;
   font-size: 11px;
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   color: var(--wb-sys-color-on-surface-variant);
 }
 
@@ -3692,7 +3716,7 @@ html.wb-omnibox-surface #root {
   padding: 5px 8px;
   border-radius: 8px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   color: var(--wb-sys-color-on-surface);
   font-size: 12px;
 }
@@ -3722,7 +3746,7 @@ html.wb-omnibox-surface #root {
   padding: 10px 12px;
   border-radius: 12px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-market-ext-install__row {
@@ -3804,6 +3828,8 @@ html.wb-omnibox-surface #root {
 }
 
 .wb-capture-studio__header {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -3961,6 +3987,7 @@ html.wb-omnibox-surface #root {
 .wb-capture-canvas-box {
   position: relative;
   display: inline-block;
+  overflow: hidden;
   line-height: 0;
   border-radius: 8px;
   box-shadow: 0 22px 54px rgba(0, 0, 0, 0.55);
@@ -3968,6 +3995,10 @@ html.wb-omnibox-surface #root {
 }
 
 .wb-capture-canvas-box--contain {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 0;
   max-width: min(100%, 1180px);
   max-height: 100%;
   height: auto;
@@ -3987,7 +4018,8 @@ html.wb-omnibox-surface #root {
 }
 
 .wb-capture-canvas-box--contain .wb-capture-canvas {
-  max-height: calc(100vh - 165px);
+  max-height: 100%;
+  max-width: 100%;
   width: auto;
   height: auto;
 }
@@ -4026,6 +4058,21 @@ html.wb-omnibox-surface #root {
   white-space: nowrap;
 }
 
+.wb-capture-crop-rect__dims--inside {
+  top: 8px;
+  left: 8px;
+}
+
+.wb-capture-crop-rect__dims--align-right {
+  left: auto;
+  right: 0;
+}
+
+.wb-capture-crop-rect__dims--inside.wb-capture-crop-rect__dims--align-right {
+  left: auto;
+  right: 8px;
+}
+
 .wb-capture-crop-rect__actions {
   position: absolute;
   bottom: -34px;
@@ -4033,6 +4080,21 @@ html.wb-omnibox-surface #root {
   display: flex;
   gap: 6px;
   pointer-events: auto;
+}
+
+.wb-capture-crop-rect__actions--inside {
+  bottom: 8px;
+  right: 8px;
+}
+
+.wb-capture-crop-rect__actions--align-left {
+  right: auto;
+  left: 0;
+}
+
+.wb-capture-crop-rect__actions--inside.wb-capture-crop-rect__actions--align-left {
+  right: auto;
+  left: 8px;
 }
 
 .wb-capture-crop-pill {
@@ -4069,7 +4131,14 @@ html.wb-omnibox-surface #root {
   outline: none;
 }
 
+.wb-capture-text-input--light {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: #0284c7;
+}
+
 .wb-capture-studio__dock {
+  position: relative;
+  z-index: 2;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4167,8 +4236,13 @@ html.wb-meeting-overlay-surface #root {
   color: #cbd5e1;
   min-width: 0;
   white-space: nowrap;
+}
+
+.wb-meeting-overlay__status-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .wb-meeting-overlay__dot {
@@ -4259,8 +4333,11 @@ html.wb-meeting-overlay-surface #root {
   padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  justify-content: flex-end;
   gap: 5px;
+}
+
+.wb-meeting-overlay__captions > :first-child {
+  margin-top: auto;
 }
 
 .wb-meeting-overlay__caption-past {
@@ -4312,8 +4389,28 @@ html.wb-meeting-overlay-surface #root {
 }
 
 .wb-meeting-overlay__alert.is-error {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   background: rgba(239, 68, 68, 0.22);
   color: #fecaca;
+}
+
+.wb-meeting-overlay__alert-text {
+  min-width: 0;
+  flex: 1;
+}
+
+.wb-meeting-overlay__alert-close {
+  border: 0;
+  background: transparent;
+  color: #fecaca;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  flex: none;
 }
 
 .wb-meeting-overlay__alert.is-ok {
@@ -4463,6 +4560,7 @@ html.wb-meeting-overlay-surface #root {
 
 .wb-meeting-dialog-backdrop .wb-dialog {
   width: min(680px, calc(100vw - 32px));
+  max-width: none;
   max-height: min(84vh, 700px);
 }
 
@@ -4496,7 +4594,7 @@ html.wb-meeting-overlay-surface #root {
   padding: 12px 14px;
   border-radius: 12px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-meeting-hero__title {
@@ -4541,7 +4639,7 @@ html.wb-meeting-overlay-surface #root {
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-meeting-summary-box__head {
@@ -4677,6 +4775,7 @@ html.wb-meeting-overlay-surface #root {
 }
 
 .wb-meeting-step-card {
+  flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -4715,7 +4814,7 @@ html.wb-meeting-overlay-surface #root {
   place-items: center;
   font-size: 12px;
   font-weight: 700;
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   color: var(--wb-sys-color-on-surface-variant);
 }
 
@@ -4759,7 +4858,7 @@ html.wb-meeting-overlay-surface #root {
   padding: 10px 11px;
   border-radius: 10px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
   color: var(--wb-sys-color-on-surface);
   text-align: left;
   cursor: pointer;
@@ -4795,6 +4894,7 @@ html.wb-meeting-overlay-surface #root {
 }
 
 .wb-meeting-advanced {
+  flex-shrink: 0;
   border-radius: 12px;
   border: 1px solid var(--wb-sys-color-outline-variant);
   background: var(--wb-sys-color-surface);
@@ -4817,7 +4917,7 @@ html.wb-meeting-overlay-surface #root {
 }
 
 .wb-meeting-advanced__trigger:hover {
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-meeting-advanced__summary {
@@ -4956,7 +5056,7 @@ html.wb-meeting-overlay-surface #root {
   padding: 10px 12px;
   border-radius: 10px;
   border: 1px solid var(--wb-sys-color-outline-variant);
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-meeting-presets__title {
@@ -5106,7 +5206,7 @@ html.wb-meeting-overlay-surface #root {
 }
 
 .wb-meeting-key-input__eye:hover {
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-meeting-test-banner {
@@ -5156,7 +5256,7 @@ html.wb-meeting-overlay-surface #root {
   gap: 8px;
   padding: 8px 10px;
   border-radius: 9px;
-  background: var(--wb-sys-color-surface-variant);
+  background: var(--wb-sys-color-surface-container);
 }
 
 .wb-meeting-advanced__hint {

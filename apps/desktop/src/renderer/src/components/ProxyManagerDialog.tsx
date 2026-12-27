@@ -48,8 +48,10 @@ export function ProxyManagerDialog({
   const [subUrl, setSubUrl] = useState('')
   const [subContent, setSubContent] = useState('')
   const [customUrl, setCustomUrl] = useState(workspace.proxy.customUrl ?? '')
+  const [customUrlFocused, setCustomUrlFocused] = useState(false)
   const [showCustomUrl, setShowCustomUrl] = useState(false)
   const [binaryInput, setBinaryInput] = useState(defaultBinaryPath ?? '')
+  const [confirmDeleteSubId, setConfirmDeleteSubId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -66,8 +68,13 @@ export function ProxyManagerDialog({
     setActiveMode(workspace.proxy.mode)
     setCustomUrl(workspace.proxy.customUrl ?? '')
     setShowCustomUrl(false)
+    setConfirmDeleteSubId(null)
     setError(null)
   }, [workspace.id, workspace.proxy.mode, workspace.proxy.customUrl, open])
+
+  useEffect(() => {
+    setBinaryInput(defaultBinaryPath ?? '')
+  }, [defaultBinaryPath, open])
 
   useEffect(() => {
     if (!open) return
@@ -81,6 +88,7 @@ export function ProxyManagerDialog({
   const wsStatus = proxyStatus.workspaceStatuses[workspace.id]
 
   const runAction = async (fn: () => Promise<void>): Promise<void> => {
+    if (busy) return
     setBusy(true)
     setError(null)
     try {
@@ -174,7 +182,12 @@ export function ProxyManagerDialog({
                 }
               }}
             >
-              <span>{item.label}</span>
+              <span>
+                {item.label}
+                {workspace.proxy.mode === item.id && activeMode !== workspace.proxy.mode
+                  ? ' ·当前'
+                  : ''}
+              </span>
               {item.id === 'managed-node' && effectiveNodes.length > 0 ? (
                 <span className="wb-mode-bar__badge">{effectiveNodes.length}</span>
               ) : null}
@@ -184,33 +197,37 @@ export function ProxyManagerDialog({
       </div>
 
       {activeMode === 'custom' ? (
-        <div className="wb-setting-row" style={{ gap: 8 }}>
+        <form
+          className="wb-setting-row"
+          style={{ gap: 8 }}
+          onSubmit={(e) => {
+            e.preventDefault()
+            if (!customUrl.trim()) return
+            void runAction(async () => {
+              await onSetWorkspaceProxy(workspace.id, {
+                mode: 'custom',
+                customUrl: customUrl.trim(),
+              })
+            })
+          }}
+        >
           <Input
-            type={!showCustomUrl && customUrl.includes('@') ? 'password' : 'text'}
+            type={!customUrlFocused && !showCustomUrl && customUrl.includes('@') ? 'password' : 'text'}
             value={customUrl}
+            onFocus={() => setCustomUrlFocused(true)}
+            onBlur={() => setCustomUrlFocused(false)}
             onChange={(e) => setCustomUrl(e.target.value)}
             placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:10808"
           />
           {customUrl.includes('@') ? (
-            <Button variant="text" onClick={() => setShowCustomUrl((prev) => !prev)}>
+            <Button type="button" variant="text" onClick={() => setShowCustomUrl((prev) => !prev)}>
               {showCustomUrl ? '隐藏' : '显示'}
             </Button>
           ) : null}
-          <Button
-            variant="filled"
-            disabled={busy || !customUrl.trim()}
-            onClick={() =>
-              void runAction(async () => {
-                await onSetWorkspaceProxy(workspace.id, {
-                  mode: 'custom',
-                  customUrl: customUrl.trim(),
-                })
-              })
-            }
-          >
+          <Button type="submit" variant="filled" disabled={busy || !customUrl.trim()}>
             应用
           </Button>
-        </div>
+        </form>
       ) : null}
 
       {activeMode === 'managed-node' ? (
@@ -224,18 +241,35 @@ export function ProxyManagerDialog({
                   </span>
                   <button
                     type="button"
-                    aria-label={`删除订阅 ${sub.name}`}
+                    disabled={busy}
+                    aria-label={
+                      confirmDeleteSubId === sub.id
+                        ? `确认删除订阅 ${sub.name}`
+                        : `删除订阅 ${sub.name}`
+                    }
+                    title={confirmDeleteSubId === sub.id ? '再次点击确认删除该订阅' : '删除订阅'}
                     style={{
                       border: 'none',
                       background: 'transparent',
-                      cursor: 'pointer',
+                      cursor: busy ? 'default' : 'pointer',
                       color: 'inherit',
                       padding: 0,
                       marginLeft: 2,
+                      fontWeight: confirmDeleteSubId === sub.id ? 600 : undefined,
                     }}
-                    onClick={() => void runAction(() => onDeleteSubscription(sub.id))}
+                    onBlur={() =>
+                      setConfirmDeleteSubId((prev) => (prev === sub.id ? null : prev))
+                    }
+                    onClick={() => {
+                      if (confirmDeleteSubId !== sub.id) {
+                        setConfirmDeleteSubId(sub.id)
+                        return
+                      }
+                      setConfirmDeleteSubId(null)
+                      void runAction(() => onDeleteSubscription(sub.id))
+                    }}
                   >
-                    ✕
+                    {confirmDeleteSubId === sub.id ? '确认删除？' : '✕'}
                   </button>
                 </Badge>
               ))}
@@ -265,7 +299,11 @@ export function ProxyManagerDialog({
                       </div>
                       <div className="wb-setting-row__sub">
                         {node.protocol.toUpperCase()}
-                        {node.latencyMs !== undefined && node.latencyMs !== null ? ` · ${node.latencyMs}ms` : ''}
+                        {node.latencyMs !== undefined
+                          ? node.latencyMs === null || node.latencyMs < 0
+                            ? ' · 超时/不可用'
+                            : ` · ${node.latencyMs}ms`
+                          : ''}
                       </div>
                     </div>
                     <Button variant="text" disabled={busy} onClick={() => void runAction(() => onTestLatency(node.id))}>

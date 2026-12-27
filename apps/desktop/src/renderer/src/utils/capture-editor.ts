@@ -277,14 +277,22 @@ export function drawAnnotationOnContext(
     case 'arrow': {
       const lw = Math.max(1, annotation.strokeWidth * scaleFactor)
       const headLength = Math.max(12 * scaleFactor, lw * 3.4)
+      const dx = annotation.to.x - annotation.from.x
+      const dy = annotation.to.y - annotation.from.y
+      const dist = Math.hypot(dx, dy)
       const [left, right] = computeArrowHead(annotation.from, annotation.to, headLength)
       ctx.strokeStyle = annotation.color
       ctx.fillStyle = annotation.color
       ctx.lineWidth = lw
-      ctx.beginPath()
-      ctx.moveTo(annotation.from.x, annotation.from.y)
-      ctx.lineTo(annotation.to.x, annotation.to.y)
-      ctx.stroke()
+      const shaftTrim = headLength * 0.72
+      if (dist > shaftTrim) {
+        const ux = dx / dist
+        const uy = dy / dist
+        ctx.beginPath()
+        ctx.moveTo(annotation.from.x, annotation.from.y)
+        ctx.lineTo(annotation.to.x - ux * shaftTrim, annotation.to.y - uy * shaftTrim)
+        ctx.stroke()
+      }
 
       ctx.beginPath()
       ctx.moveTo(annotation.to.x, annotation.to.y)

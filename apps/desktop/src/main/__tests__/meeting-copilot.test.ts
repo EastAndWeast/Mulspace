@@ -537,5 +537,60 @@ describe('MeetingCopilotService & meeting-tts', () => {
       'Let us open the product report page.',
     )
     expect(nextState.transcript.at(-1)?.spokenToMeet).toBe(true)
+
+    await service.stop()
+    expect(commands.some((c) => c.type === 'stop-audio')).toBe(true)
+  })
+
+  it('passes en-AU voice through in free TTS and ignores stale shorter async captions', async () => {
+    const fetchMock = vi.fn(async () => new Response(new Uint8Array(256).fill(5), { status: 200 }))
+    await synthesizeEnglishFreeTts('Gday mate.', {
+      voice: 'en-AU',
+      fetchFn: fetchMock,
+    })
+    expect(fetchMock).toHaveBeenCalledWith(expect.stringContaining('tl=en-AU'), expect.any(Object))
+
+    const dir = await mkdtemp(join(tmpdir(), 'wb-meeting-stale-'))
+    tempDirs.push(dir)
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+    const service = new MeetingCopilotService({
+      configFilePath: join(dir, 'meeting-config.json'),
+      getWorkspaceFetch: () =>
+        vi.fn(async (input: string) => {
+          const q = new URL(input).searchParams.get('q') ?? ''
+          if (q === 'Hello team') {
+            await firstGate
+            return new Response(JSON.stringify([[['旧片段']]]), { status: 200 })
+          }
+          return new Response(JSON.stringify([[['大家好，我们开始检查进度']]]), { status: 200 })
+        }),
+      sendTabCommand: () => true,
+      getTabInfo: () => ({ workspaceId: 'ws_1', url: 'https://meet.google.com/stale-room' }),
+    })
+    await service.init()
+    await service.start('ws_1', 'tab_1')
+
+    const pOld = service.flushIncomingCaptionNow({
+      speaker: 'Alice',
+      text: 'Hello team',
+      url: 'https://meet.google.com/stale-room',
+      tabId: 'tab_1',
+    })
+    const pNew = service.flushIncomingCaptionNow({
+      speaker: 'Alice',
+      text: 'Hello team, let us review the timeline',
+      url: 'https://meet.google.com/stale-room',
+      tabId: 'tab_1',
+    })
+    await pNew
+    releaseFirst()
+    await pOld
+
+    const last = service.getState().transcript.at(-1)
+    expect(last?.sourceText).toBe('Hello team, let us review the timeline')
+    expect(last?.translatedText).toBe('大家好，我们开始检查进度')
   })
 })

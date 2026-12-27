@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import {
   HOME_CATEGORY_ID,
   type ApplyCustomPackResult,
@@ -104,18 +104,24 @@ export function RolePacksDialog({
     return sum
   }, [exportableCategories, selectedCatIds])
 
+  const wasOpenRef = useRef(false)
+  const exportableCategoriesRef = useRef(exportableCategories)
+  exportableCategoriesRef.current = exportableCategories
+
   useEffect(() => {
-    if (!open) return
+    const wasOpen = wasOpenRef.current
+    wasOpenRef.current = open
+    if (!open || wasOpen) return
     setError(null)
     setFeedback(null)
     setBusy(false)
     setSelected([])
     setCopiedPackJson(false)
-    const nonHomeNonEmpty = exportableCategories
+    const nonHomeNonEmpty = exportableCategoriesRef.current
       .filter((c) => c.id !== HOME_CATEGORY_ID && c.itemCount > 0)
       .map((c) => c.id)
     setSelectedCatIds(nonHomeNonEmpty)
-  }, [open, exportableCategories])
+  }, [open])
 
   const switchTab = (next: RolePacksTab): void => {
     setActiveTab(next)
@@ -278,6 +284,7 @@ export function RolePacksDialog({
       open={open}
       title="场景包与团队下发"
       onClose={onClose}
+      backdropClassName="wb-role-packs-dialog"
       footer={
         activeTab === 'builtin' ? (
           <>
@@ -349,6 +356,7 @@ export function RolePacksDialog({
                 <button
                   key={pack.id}
                   type="button"
+                  aria-pressed={isSelected}
                   className={`wb-role-pack-card ${isSelected ? 'wb-role-pack-card--selected' : ''}`}
                   onClick={() => togglePack(pack.id)}
                 >

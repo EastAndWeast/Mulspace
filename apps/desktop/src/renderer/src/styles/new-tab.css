@@ -2188,7 +2188,7 @@
 
 .wb-multab__toast {
   position: fixed;
-  bottom: 24px;
+  bottom: 40px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 70;
@@ -2555,6 +2555,11 @@
 .wb-pack-cat-chip__count {
   font-size: 10.5px;
   color: var(--wb-sys-color-on-surface-variant);
+}
+
+.wb-role-packs-dialog .wb-dialog {
+  width: min(680px, calc(100vw - 32px));
+  max-width: none;
 }
 
 .wb-role-packs-grid {

@@ -1,4 +1,4 @@
-import { memo, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import type { MultabTodoColumn } from '@wb/contracts'
 import {
   ArrowLeft,
@@ -55,6 +55,11 @@ export const MultabTodoBoard = memo(function MultabTodoBoard({
 
   const [draggingCard, setDraggingCard] = useState<DragCardRef | null>(null)
   const [dropColId, setDropColId] = useState<string | null>(null)
+  const [confirmDeleteColId, setConfirmDeleteColId] = useState<string | null>(null)
+
+  useEffect(() => {
+    setConfirmDeleteColId(null)
+  }, [columns])
 
   const stats = useMemo(() => {
     let total = 0
@@ -261,11 +266,34 @@ export const MultabTodoBoard = memo(function MultabTodoBoard({
                     <button
                       type="button"
                       className="wb-todo-col__icon-btn wb-todo-col__icon-btn--danger"
-                      title="删除此栏"
-                      aria-label={`删除「${col.title}」栏`}
-                      onClick={() => onChangeColumns(deleteTodoColumn(columns, col.id))}
+                      title={
+                        confirmDeleteColId === col.id
+                          ? '再次点击确认删除该栏及其待办'
+                          : '删除此栏'
+                      }
+                      aria-label={
+                        confirmDeleteColId === col.id
+                          ? `确认删除「${col.title}」栏`
+                          : `删除「${col.title}」栏`
+                      }
+                      style={
+                        confirmDeleteColId === col.id
+                          ? { width: 'auto', padding: '0 6px', fontSize: 11, fontWeight: 600 }
+                          : undefined
+                      }
+                      onBlur={() =>
+                        setConfirmDeleteColId((prev) => (prev === col.id ? null : prev))
+                      }
+                      onClick={() => {
+                        if (col.items.length > 0 && confirmDeleteColId !== col.id) {
+                          setConfirmDeleteColId(col.id)
+                          return
+                        }
+                        setConfirmDeleteColId(null)
+                        onChangeColumns(deleteTodoColumn(columns, col.id))
+                      }}
                     >
-                      <Trash2 size={13} />
+                      {confirmDeleteColId === col.id ? '确认删除' : <Trash2 size={13} />}
                     </button>
                   ) : null}
                 </div>

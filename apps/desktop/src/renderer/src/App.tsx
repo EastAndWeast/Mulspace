@@ -274,6 +274,12 @@ const TabStripItem = memo(function TabStripItem({
       className={`wb-tab ${isTabActive ? 'wb-tab--active' : ''} ${isDragging ? 'wb-tab--dragging' : ''}`}
       style={isDragging ? { transform: `translateX(${dragOffsetX}px)` } : undefined}
       onPointerDown={(e) => startTabDrag(e, tab, isTabActive)}
+      onAuxClick={(e) => {
+        if (e.button === 1 && !(e.target as HTMLElement).closest('button')) {
+          e.preventDefault()
+          void window.browserApi.closeTab(workspaceId, tab.id)
+        }
+      }}
       onKeyDown={(e) => {
         if ((e.key === 'Enter' || e.key === ' ') && !isTabActive) {
           e.preventDefault()
@@ -369,10 +375,13 @@ export function App() {
   const [meetingDialogOpen, setMeetingDialogOpen] = useState(false)
   const [meetingState, setMeetingState] = useState<MeetingCopilotState | null>(null)
   const [captureSaveDir, setCaptureSaveDir] = useState('')
-  const [cropImageDataUrl, setCropImageDataUrl] = useState<string | null>(null)
+  const [capturing, setCapturing] = useState(false)
+  const captureInProgressRef = useRef(false)
+  const [cropImage, setCropImage] = useState<{ dataUrl: string; width: number; height: number } | null>(null)
   const [capturedPreview, setCapturedPreview] = useState<CapturedPreviewItem | null>(null)
   const [translateDialogOpen, setTranslateDialogOpen] = useState(false)
-  const [translatedTabIds, setTranslatedTabIds] = useState<Record<string, boolean>>({})
+  const [translatedTabIds, setTranslatedTabIds] = useState<Record<string, string>>({})
+  const prevTabLoadingRef = useRef<Record<string, boolean>>({})
   const [downloads, setDownloads] = useState<DownloadRecord[]>([])
   const [downloadsOpen, setDownloadsOpen] = useState(false)
   const [historyOpen, setHistoryOpen] = useState(false)
@@ -427,6 +436,7 @@ export function App() {
   const renderEpochRef = useRef(0)
   const toastTimerRef = useRef<number | null>(null)
   const recorderRef = useRef<MediaRecorder | null>(null)
+  const recordingStopPromiseRef = useRef<Promise<void> | null>(null)
   const recordStreamRef = useRef<MediaStream | null>(null)
   const micStreamRef = useRef<MediaStream | null>(null)
   const recordChunksRef = useRef<Blob[]>([])
@@ -539,6 +549,8 @@ export function App() {
       null
     )
   }, [snapshot])
+  const activeWorkspaceIdRef = useRef('')
+  activeWorkspaceIdRef.current = activeWorkspace?.id ?? ''
 
   const modulesState: FeatureModulesState = snapshot?.modules ?? {
     schemaVersion: 1,
@@ -584,7 +596,7 @@ export function App() {
     if (!translateModuleEnabled) setTranslateDialogOpen(false)
     if (!captureModuleEnabled) {
       setCaptureDialogOpen(false)
-      setCropImageDataUrl(null)
+      setCropImage(null)
       setCapturedPreview(null)
       if (recorderRef.current && recorderRef.current.state !== 'inactive') {
         try {
@@ -618,6 +630,36 @@ export function App() {
   ])
 
   useEffect(() => {
+    const tabsByWorkspace = snapshot?.tabsByWorkspace
+    if (!tabsByWorkspace) return
+    const currentTabs = new Map<string, { url: string; loading: boolean }>()
+    const nextLoading: Record<string, boolean> = {}
+    for (const tabs of Object.values(tabsByWorkspace)) {
+      for (const tab of tabs) {
+        currentTabs.set(tab.id, { url: tab.url, loading: tab.loading })
+        nextLoading[tab.id] = tab.loading
+      }
+    }
+    const prevLoading = prevTabLoadingRef.current
+    prevTabLoadingRef.current = nextLoading
+
+    setTranslatedTabIds((prev) => {
+      let changed = false
+      const next: Record<string, string> = {}
+      for (const [id, translatedUrl] of Object.entries(prev)) {
+        const cur = currentTabs.get(id)
+        const justReloaded = Boolean(cur?.loading && !prevLoading[id])
+        if (!cur || cur.url !== translatedUrl || justReloaded) {
+          changed = true
+          continue
+        }
+        next[id] = translatedUrl
+      }
+      return changed ? next : prev
+    })
+  }, [snapshot?.tabsByWorkspace])
+
+  useEffect(() => {
     const u = snapshot?.updateState
     if (!u || u.managedByStore) return
     if (u.status !== 'available' && u.status !== 'downloaded') return
@@ -625,11 +667,12 @@ export function App() {
     if (!targetVer) return
     const mode = u.remindMode ?? 'silent'
     if (mode === 'silent') return
-    const promptKey = `${mode}:${targetVer}`
+    const dismissKey = `${targetVer}:${u.status}`
+    const promptKey = `${mode}:${dismissKey}`
     if (lastAutoPromptedUpdateRef.current === promptKey) return
     if (mode === 'prompt') {
       try {
-        if (window.localStorage.getItem('wb_dismissed_update_prompt_ver') === targetVer) {
+        if (window.localStorage.getItem('wb_dismissed_update_prompt_ver') === dismissKey) {
           return
         }
       } catch {
@@ -644,7 +687,10 @@ export function App() {
     const u = snapshot?.updateState
     if (u?.latestVersion && u.remindMode === 'prompt') {
       try {
-        window.localStorage.setItem('wb_dismissed_update_prompt_ver', u.latestVersion)
+        window.localStorage.setItem(
+          'wb_dismissed_update_prompt_ver',
+          `${u.latestVersion}:${u.status}`,
+        )
       } catch {
         // ignore storage errors
       }
@@ -781,6 +827,7 @@ export function App() {
   const refreshAgentSessions = useCallback(async (wsId: string): Promise<void> => {
     try {
       const state = await window.browserApi.listAgentSessions(wsId)
+      if (activeWorkspaceIdRef.current !== wsId) return
       setActiveAgentSessionId(state.activeSessionId)
       setAgentSessions(state.sessions)
     } catch {
@@ -805,10 +852,32 @@ export function App() {
   }, [previewImageAttachment])
 
   useEffect(() => {
+    if (!activeTab?.id) return
+    tabElementsRef.current.get(activeTab.id)?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'nearest',
+      inline: 'nearest',
+    })
+  }, [activeTab?.id])
+
+  useEffect(() => {
     if (!activeWorkspace || !aiSidebarOpen) return
-    void window.browserApi.getAgentMessages(activeWorkspace.id).then(setAgentMessages)
-    void refreshAgentSessions(activeWorkspace.id)
-    void window.browserApi.listSkills(activeWorkspace.id).then(setSkills)
+    const wsId = activeWorkspace.id
+    let cancelled = false
+    void window.browserApi.getAgentMessages(wsId).then((msgs) => {
+      if (!cancelled && activeWorkspaceIdRef.current === wsId) {
+        setAgentMessages(msgs)
+      }
+    })
+    void refreshAgentSessions(wsId)
+    void window.browserApi.listSkills(wsId).then((list) => {
+      if (!cancelled && activeWorkspaceIdRef.current === wsId) {
+        setSkills(list)
+      }
+    })
+    return () => {
+      cancelled = true
+    }
   }, [activeWorkspace?.id, snapshot?.aiMessageSeq, aiSidebarOpen, refreshAgentSessions])
 
   useEffect(() => {
@@ -1538,8 +1607,8 @@ export function App() {
     marketDialogOpen ||
     aiHubOpen ||
     captureDialogOpen ||
-    meetingDialogOpen ||
-    Boolean(cropImageDataUrl) ||
+    (meetingDialogOpen && meetingModuleEnabled && Boolean(meetingState)) ||
+    Boolean(cropImage) ||
     Boolean(capturedPreview) ||
     Boolean(previewImageAttachment) ||
     translateDialogOpen ||
@@ -1582,13 +1651,23 @@ export function App() {
     if (!activeWorkspace || !activeTab) {
       throw new Error('没有可截图的活动标签页')
     }
-    setCaptureDialogOpen(false)
-    await window.browserApi.setOverlayOpen(false)
-    await new Promise((resolve) => window.setTimeout(resolve, 200))
-    if (mode === 'full-page') {
-      showChromeToast('正在滚动截取长图，请稍候…')
+    if (captureInProgressRef.current) {
+      throw new Error('正在处理上一张截图，请稍候')
     }
-    return window.browserApi.capturePage(activeWorkspace.id, activeTab.id, mode)
+    captureInProgressRef.current = true
+    setCapturing(true)
+    try {
+      setCaptureDialogOpen(false)
+      await window.browserApi.setOverlayOpen(false)
+      await new Promise((resolve) => window.setTimeout(resolve, 200))
+      if (mode === 'full-page' && !showNewTab) {
+        showChromeToast('正在滚动截取长图，请稍候…')
+      }
+      return await window.browserApi.capturePage(activeWorkspace.id, activeTab.id, mode)
+    } finally {
+      captureInProgressRef.current = false
+      setCapturing(false)
+    }
   }
 
   const formatCaptureStamp = (): string => {
@@ -1609,12 +1688,16 @@ export function App() {
     label: string,
     dims?: { width: number; height: number },
   ): Promise<void> => {
-    const ok = await window.browserApi.copyCapturedImage(dataUrl)
-    if (!ok) {
-      showChromeToast('写入剪贴板失败，请重试')
-      throw new Error('写入剪贴板失败')
+    try {
+      const ok = await window.browserApi.copyCapturedImage(dataUrl)
+      if (!ok) {
+        throw new Error('写入剪贴板失败')
+      }
+      showChromeToast(`${label}已复制到剪贴板${dims ? `（${dims.width}×${dims.height}）` : ''}`)
+    } catch (err) {
+      showChromeToast(formatIpcError(err) || '写入剪贴板失败，请重试')
+      throw err
     }
-    showChromeToast(`${label}已复制到剪贴板${dims ? `（${dims.width}×${dims.height}）` : ''}`)
   }
 
   const downloadCapturedScreenshot = async (
@@ -1623,13 +1706,18 @@ export function App() {
     label: string,
     dims?: { width: number; height: number },
   ): Promise<void> => {
-    const suggested = `mulspace-${prefix}-${formatCaptureStamp()}.png`
-    const savedPath = await window.browserApi.saveCapturedImage(dataUrl, suggested)
-    const sizeText = dims ? ` · ${dims.width}×${dims.height}` : ''
-    if (savedPath) {
-      showChromeToast(`${label}已下载（${getPathBasename(savedPath)}${sizeText}）`)
-    } else {
-      showChromeToast(`${label}已保存到本地`)
+    try {
+      const suggested = `mulspace-${prefix}-${formatCaptureStamp()}.png`
+      const savedPath = await window.browserApi.saveCapturedImage(dataUrl, suggested)
+      const sizeText = dims ? ` · ${dims.width}×${dims.height}` : ''
+      if (savedPath) {
+        showChromeToast(`${label}已下载（${getPathBasename(savedPath)}${sizeText}）`)
+      } else {
+        showChromeToast(`${label}已保存到本地`)
+      }
+    } catch (err) {
+      showChromeToast(`保存失败：${formatIpcError(err)}`)
+      throw err
     }
   }
 
@@ -1668,7 +1756,11 @@ export function App() {
   const handleStartRegionCapture = async (): Promise<void> => {
     try {
       const captured = await captureCurrentPage('viewport')
-      setCropImageDataUrl(captured.dataUrl)
+      setCropImage({
+        dataUrl: captured.dataUrl,
+        width: captured.width,
+        height: captured.height,
+      })
     } catch (err) {
       showChromeToast(formatIpcError(err))
     }
@@ -1713,67 +1805,111 @@ export function App() {
     })
     recordStreamRef.current = desktopStream
 
-    const tracks: MediaStreamTrack[] = [...desktopStream.getVideoTracks()]
-    if (includeMic) {
-      try {
-        const micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
-        micStreamRef.current = micStream
-        tracks.push(...micStream.getAudioTracks())
-      } catch {
-        showChromeToast('未授予麦克风权限，将以纯画面继续录屏')
+    try {
+      const tracks: MediaStreamTrack[] = [...desktopStream.getVideoTracks()]
+      let hasAudioTrack = false
+      if (includeMic) {
+        try {
+          const micStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false })
+          micStreamRef.current = micStream
+          const audioTracks = micStream.getAudioTracks()
+          tracks.push(...audioTracks)
+          hasAudioTrack = audioTracks.length > 0
+        } catch {
+          showChromeToast('未授予麦克风权限，将以纯画面继续录屏')
+        }
       }
-    }
 
-    const combined = new MediaStream(tracks)
-    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9')
-      ? 'video/webm;codecs=vp9'
-      : 'video/webm'
-    const recorder = new MediaRecorder(combined, { mimeType })
-    recordChunksRef.current = []
-
-    recorder.ondataavailable = (ev) => {
-      if (ev.data && ev.data.size > 0) {
-        recordChunksRef.current.push(ev.data)
-      }
-    }
-
-    recorder.onstop = () => {
-      const chunks = [...recordChunksRef.current]
+      const combined = new MediaStream(tracks)
+      const candidates = hasAudioTrack
+        ? ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm']
+        : ['video/webm;codecs=vp9', 'video/webm']
+      const mimeType =
+        candidates.find((t) => MediaRecorder.isTypeSupported(t)) ?? 'video/webm'
+      const recorder = new MediaRecorder(combined, { mimeType })
       recordChunksRef.current = []
-      cleanupRecordingStreams()
-      if (chunks.length === 0) return
-      const blob = new Blob(chunks, { type: mimeType })
-      void blob.arrayBuffer().then(async (buffer) => {
-        const savedPath = await window.browserApi.saveRecordedVideo(new Uint8Array(buffer))
-        if (savedPath) {
-          showChromeToast(`录屏已保存（${getPathBasename(savedPath)}）`)
+
+      let resolveStopSave: (() => void) | null = null
+      recordingStopPromiseRef.current = new Promise<void>((resolve) => {
+        resolveStopSave = resolve
+      })
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          recordChunksRef.current.push(ev.data)
+        }
+      }
+
+      recorder.onerror = () => {
+        recordChunksRef.current = []
+        cleanupRecordingStreams()
+        resolveStopSave?.()
+        resolveStopSave = null
+        recordingStopPromiseRef.current = null
+        showChromeToast('录屏过程发生异常，已自动停止')
+      }
+
+      recorder.onstop = () => {
+        const chunks = [...recordChunksRef.current]
+        recordChunksRef.current = []
+        cleanupRecordingStreams()
+        if (chunks.length === 0) {
+          resolveStopSave?.()
+          resolveStopSave = null
+          recordingStopPromiseRef.current = null
+          return
+        }
+        const blob = new Blob(chunks, { type: mimeType })
+        void blob
+          .arrayBuffer()
+          .then(async (buffer) => {
+            const savedPath = await window.browserApi.saveRecordedVideo(new Uint8Array(buffer))
+            if (savedPath) {
+              showChromeToast(`录屏已保存（${getPathBasename(savedPath)}）`)
+            }
+          })
+          .catch((err) => {
+            showChromeToast(`录屏保存失败：${formatIpcError(err)}`)
+          })
+          .finally(() => {
+            resolveStopSave?.()
+            resolveStopSave = null
+            recordingStopPromiseRef.current = null
+          })
+      }
+
+      desktopStream.getVideoTracks()[0]?.addEventListener('ended', () => {
+        if (recorder.state !== 'inactive') {
+          recorder.stop()
         }
       })
+
+      recorderRef.current = recorder
+      recorder.start(1000)
+      setRecording(true)
+      setRecordingSeconds(0)
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordingSeconds((prev) => prev + 1)
+      }, 1000)
+      showChromeToast('已开始录屏，点击底部状态栏红色按钮可随时结束')
+    } catch (err) {
+      recordingStopPromiseRef.current = null
+      cleanupRecordingStreams()
+      throw err
     }
-
-    desktopStream.getVideoTracks()[0]?.addEventListener('ended', () => {
-      if (recorder.state !== 'inactive') {
-        recorder.stop()
-      }
-    })
-
-    recorderRef.current = recorder
-    recorder.start(1000)
-    setRecording(true)
-    setRecordingSeconds(0)
-    recordTimerRef.current = window.setInterval(() => {
-      setRecordingSeconds((prev) => prev + 1)
-    }, 1000)
-    showChromeToast('已开始录屏，点击搜索栏右侧红色按钮可随时结束')
   }
 
   const handleStopRecording = async (): Promise<void> => {
     const rec = recorderRef.current
+    const waitSave = recordingStopPromiseRef.current
     if (!rec || rec.state === 'inactive') {
       cleanupRecordingStreams()
       return
     }
     rec.stop()
+    if (waitSave) {
+      await waitSave
+    }
   }
 
   if (!snapshot || !activeWorkspace) {
@@ -1884,6 +2020,7 @@ export function App() {
     const trimmedPrompt = promptText.trim()
     const attachmentsToSend = explicitAttachments ?? pendingAttachments
     if ((!trimmedPrompt && attachmentsToSend.length === 0) || agentBusy) return
+    const wsId = activeWorkspace.id
     setAgentBusy(true)
     if (!explicitAttachments) {
       setChatPrompt('')
@@ -1891,14 +2028,16 @@ export function App() {
     }
     try {
       const updated = await window.browserApi.sendAgentMessage(
-        activeWorkspace.id,
+        wsId,
         trimmedPrompt,
         attachmentsToSend.length > 0 ? attachmentsToSend : undefined,
       )
-      setAgentMessages(updated)
-      void refreshAgentSessions(activeWorkspace.id)
+      if (activeWorkspaceIdRef.current === wsId) {
+        setAgentMessages(updated)
+        void refreshAgentSessions(wsId)
+      }
     } catch (err) {
-      if (!explicitAttachments) {
+      if (!explicitAttachments && activeWorkspaceIdRef.current === wsId) {
         setChatPrompt(promptText)
         setPendingAttachments(attachmentsToSend)
       }
@@ -1910,8 +2049,10 @@ export function App() {
 
   const handleCreateAgentSession = async (): Promise<void> => {
     if (agentBusy) return
+    const wsId = activeWorkspace.id
     try {
-      const res = await window.browserApi.createAgentSession(activeWorkspace.id)
+      const res = await window.browserApi.createAgentSession(wsId)
+      if (activeWorkspaceIdRef.current !== wsId) return
       setActiveAgentSessionId(res.session.id)
       setAgentMessages(res.session.messages)
       setAgentSessions(res.sessions)
@@ -1923,8 +2064,10 @@ export function App() {
 
   const handleSwitchAgentSession = async (sessionId: string): Promise<void> => {
     if (agentBusy) return
+    const wsId = activeWorkspace.id
     try {
-      const res = await window.browserApi.switchAgentSession(activeWorkspace.id, sessionId)
+      const res = await window.browserApi.switchAgentSession(wsId, sessionId)
+      if (activeWorkspaceIdRef.current !== wsId) return
       setActiveAgentSessionId(res.session.id)
       setAgentMessages(res.session.messages)
       setAgentSessions(res.sessions)
@@ -1936,8 +2079,10 @@ export function App() {
 
   const handleDeleteAgentSession = async (sessionId: string): Promise<void> => {
     if (agentBusy) return
+    const wsId = activeWorkspace.id
     try {
-      const res = await window.browserApi.deleteAgentSession(activeWorkspace.id, sessionId)
+      const res = await window.browserApi.deleteAgentSession(wsId, sessionId)
+      if (activeWorkspaceIdRef.current !== wsId) return
       setActiveAgentSessionId(res.activeSession.id)
       setAgentMessages(res.activeSession.messages)
       setAgentSessions(res.sessions)
@@ -2603,11 +2748,16 @@ export function App() {
                         variant="outlined"
                         disabled={agentBusy}
                         onClick={async () => {
+                          const wsId = activeWorkspace.id
                           setAgentBusy(true)
                           try {
-                            const updated = await window.browserApi.runSkill(activeWorkspace.id, skill.id)
-                            setAgentMessages(updated)
-                            void refreshAgentSessions(activeWorkspace.id)
+                            const updated = await window.browserApi.runSkill(wsId, skill.id)
+                            if (activeWorkspaceIdRef.current === wsId) {
+                              setAgentMessages(updated)
+                              void refreshAgentSessions(wsId)
+                            }
+                          } catch (err) {
+                            showChromeToast(formatIpcError(err))
                           } finally {
                             setAgentBusy(false)
                           }
@@ -2693,16 +2843,19 @@ export function App() {
                                     : ''
                                   if (resumeNonce) {
                                     if (!agentBusy) {
+                                      const wsId = activeWorkspace.id
                                       setAgentBusy(true)
                                       void window.browserApi
                                         .resolveAgentToolConfirmation(
-                                          activeWorkspace.id,
+                                          wsId,
                                           `takeover:${resumeNonce}`,
                                           true,
                                         )
                                         .then((updated) => {
-                                          setAgentMessages(updated)
-                                          void refreshAgentSessions(activeWorkspace.id)
+                                          if (activeWorkspaceIdRef.current === wsId) {
+                                            setAgentMessages(updated)
+                                            void refreshAgentSessions(wsId)
+                                          }
                                         })
                                         .catch((err) => showChromeToast(formatIpcError(err)))
                                         .finally(() => setAgentBusy(false))
@@ -2715,12 +2868,15 @@ export function App() {
                                   const approved = act.startsWith('confirm-tool:')
                                   const nonce = act.slice(act.indexOf(':') + 1)
                                   if (!nonce || agentBusy) return
+                                  const wsId = activeWorkspace.id
                                   setAgentBusy(true)
                                   void window.browserApi
-                                    .resolveAgentToolConfirmation(activeWorkspace.id, nonce, approved)
+                                    .resolveAgentToolConfirmation(wsId, nonce, approved)
                                     .then((updated) => {
-                                      setAgentMessages(updated)
-                                      void refreshAgentSessions(activeWorkspace.id)
+                                      if (activeWorkspaceIdRef.current === wsId) {
+                                        setAgentMessages(updated)
+                                        void refreshAgentSessions(wsId)
+                                      }
                                     })
                                     .catch((err) => showChromeToast(formatIpcError(err)))
                                     .finally(() => setAgentBusy(false))
@@ -2813,19 +2969,20 @@ export function App() {
                       className="wb-sidebar__textarea"
                       rows={1}
                       value={chatPrompt}
-                      disabled={agentBusy}
                       onChange={(e) => setChatPrompt(e.target.value)}
                       onPaste={handleChatPaste}
                       onKeyDown={(e) => {
                         if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                           e.preventDefault()
-                          void handleSendChat(chatPrompt)
+                          if (!agentBusy) {
+                            void handleSendChat(chatPrompt)
+                          }
                         }
                       }}
                       aria-label="给浏览助手发消息"
                       placeholder={
                         agentBusy
-                          ? '正在思考…'
+                          ? '正在思考…可先输入下一条提问'
                           : '提问或分析…（支持粘贴图片、拖入文本文件，Shift+Enter 换行）'
                       }
                     />
@@ -2876,7 +3033,8 @@ export function App() {
                 <button
                   type="button"
                   className={`wb-statusbar__btn ${captureDialogOpen ? 'is-active' : ''}`}
-                  title="网页长截图 / 区域录屏"
+                  title="截图 / 屏幕录制"
+                  disabled={capturing}
                   onClick={() => setCaptureDialogOpen(true)}
                 >
                   <Camera size={13} />
@@ -2888,7 +3046,8 @@ export function App() {
               <button
                 type="button"
                 className={`wb-statusbar__btn ${
-                  translateDialogOpen || Boolean(activeTab?.id && translatedTabIds[activeTab.id])
+                  translateDialogOpen ||
+                  Boolean(activeTab?.id && translatedTabIds[activeTab.id] === activeTab.url)
                     ? 'is-active'
                     : ''
                 }`}
@@ -2907,7 +3066,21 @@ export function App() {
                   meetingDialogOpen || meetingState?.active ? 'is-active' : ''
                 }`}
                 title="Google Meet 实时双语同传与 AI 语音表达助手"
-                onClick={() => setMeetingDialogOpen(true)}
+                onClick={() => {
+                  if (meetingState) {
+                    setMeetingDialogOpen(true)
+                    return
+                  }
+                  void window.browserApi
+                    .getMeetingCopilotState()
+                    .then((st) => {
+                      setMeetingState(st)
+                      setMeetingDialogOpen(true)
+                    })
+                    .catch((err) => {
+                      showChromeToast(`同传服务暂不可用：${formatIpcError(err)}`)
+                    })
+                }}
               >
                 <Headphones size={13} />
                 <span>{meetingState?.active ? '同传中' : '同传'}</span>
@@ -3167,9 +3340,20 @@ export function App() {
               await window.browserApi.updateSettings(patch)
             }}
             onRunSkillInWorkspace={async (skillId) => {
+              const wsId = activeWorkspace.id
               setAiSidebarOpen(true)
-              const updated = await window.browserApi.runSkill(activeWorkspace.id, skillId)
-              setAgentMessages(updated)
+              setAgentBusy(true)
+              try {
+                const updated = await window.browserApi.runSkill(wsId, skillId)
+                if (activeWorkspaceIdRef.current === wsId) {
+                  setAgentMessages(updated)
+                  void refreshAgentSessions(wsId)
+                }
+              } catch (err) {
+                showChromeToast(formatIpcError(err))
+              } finally {
+                setAgentBusy(false)
+              }
             }}
           />
           </ModuleErrorBoundary>
@@ -3188,7 +3372,12 @@ export function App() {
               await window.browserApi.updateSettings(patch)
             }}
             onSweepMemory={async () => {
-              await window.browserApi.sweepMemoryNow()
+              try {
+                await window.browserApi.sweepMemoryNow()
+                showChromeToast('已休眠闲置后台标签页，释放内存完成')
+              } catch (err) {
+                showChromeToast(formatIpcError(err))
+              }
             }}
             onCheckForUpdates={async () => {
               await window.browserApi.checkForUpdates()
@@ -3255,16 +3444,34 @@ export function App() {
             workspaceId={activeWorkspace.id}
             tabId={activeTab?.id}
             hasWebPage={Boolean(activeTab && activeTab.url !== NEW_TAB_URL && /^https?:\/\//i.test(activeTab.url))}
-            isPageTranslated={Boolean(activeTab?.id && translatedTabIds[activeTab.id])}
+            isPageTranslated={Boolean(
+              activeTab?.id && translatedTabIds[activeTab.id] === activeTab.url,
+            )}
             defaultTargetLang={snapshot.settings.translateTargetLang}
             defaultMode={snapshot.settings.translateMode}
             onClose={() => setTranslateDialogOpen(false)}
             onUpdatePrefs={async (patch) => {
               await window.browserApi.updateSettings(patch)
             }}
-            onPageTranslatedChange={(translated) => {
-              if (!activeTab?.id) return
-              setTranslatedTabIds((prev) => ({ ...prev, [activeTab.id]: translated }))
+            onPageTranslatedChange={(targetTabId, translated) => {
+              let targetUrl: string | null = null
+              for (const tabs of Object.values(snapshot.tabsByWorkspace)) {
+                const found = tabs.find((t) => t.id === targetTabId)
+                if (found) {
+                  targetUrl = found.url
+                  break
+                }
+              }
+              setTranslatedTabIds((prev) => {
+                if (translated && targetUrl) {
+                  if (prev[targetTabId] === targetUrl) return prev
+                  return { ...prev, [targetTabId]: targetUrl }
+                }
+                if (!(targetTabId in prev)) return prev
+                const next = { ...prev }
+                delete next[targetTabId]
+                return next
+              })
             }}
             onToast={showChromeToast}
           />
@@ -3436,10 +3643,19 @@ export function App() {
           </ModuleErrorBoundary>
         ) : null}
 
-        {cropImageDataUrl ? (
+        {cropImage ? (
+          <ModuleErrorBoundary
+            moduleId="screen-capture"
+            moduleName="区域截图"
+            onDisableModule={(id) => void handleToggleFeatureModule(id, false)}
+            onReportError={handleReportModuleError}
+            onOpenFeedback={() => setFeedbackDialogOpen(true)}
+            onClose={() => setCropImage(null)}
+          >
           <CaptureCropOverlay
-            imageDataUrl={cropImageDataUrl}
-            onClose={() => setCropImageDataUrl(null)}
+            imageDataUrl={cropImage.dataUrl}
+            initialDims={{ width: cropImage.width, height: cropImage.height }}
+            onClose={() => setCropImage(null)}
             onCopyDataUrl={async (dataUrl, dims) => {
               await copyCapturedScreenshot(dataUrl, '选区截图', dims)
             }}
@@ -3467,6 +3683,7 @@ export function App() {
               })
             }}
           />
+          </ModuleErrorBoundary>
         ) : null}
 
         {capturedPreview && captureModuleEnabled ? (

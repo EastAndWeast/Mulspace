@@ -57,12 +57,15 @@ export function CaptureDialog({
   const [loadingSources, setLoadingSources] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const loadSeqRef = useRef(0)
 
   const loadSources = useCallback(async (): Promise<void> => {
+    const seq = ++loadSeqRef.current
     setLoadingSources(true)
     setError(null)
     try {
       const list = await window.browserApi.listCaptureSources()
+      if (seq !== loadSeqRef.current) return
       setSources(list)
       const preferred =
         list.find((s) => s.kind === 'window' && /mulspace/i.test(s.name)) ??
@@ -74,9 +77,12 @@ export function CaptureDialog({
         )
       }
     } catch (err) {
+      if (seq !== loadSeqRef.current) return
       setError(formatIpcError(err))
     } finally {
-      setLoadingSources(false)
+      if (seq === loadSeqRef.current) {
+        setLoadingSources(false)
+      }
     }
   }, [])
 
@@ -182,10 +188,7 @@ export function CaptureDialog({
             type="button"
             className="wb-capture-tile"
             disabled={busy}
-            onClick={() => {
-              setMode('record')
-              void loadSources()
-            }}
+            onClick={() => setMode('record')}
           >
             <Video size={20} />
             <span className="wb-capture-tile__label">录屏</span>
@@ -215,6 +218,7 @@ export function CaptureDialog({
               ) : null}
               <IconButton
                 title="刷新录制源"
+                aria-label="刷新录制源"
                 disabled={loadingSources}
                 onClick={() => void loadSources()}
               >
@@ -224,20 +228,30 @@ export function CaptureDialog({
           </div>
 
           <div className="wb-capture-grid wb-capture-grid--compact">
-            {displayedSources.map((src) => {
-              const selected = src.id === selectedSourceId
-              return (
-                <button
-                  key={src.id}
-                  type="button"
-                  className={`wb-capture-source ${selected ? 'wb-capture-source--selected' : ''}`}
-                  onClick={() => setSelectedSourceId(src.id)}
-                >
-                  <img src={src.thumbnailDataUrl} alt="" />
-                  <span>{src.name}</span>
-                </button>
-              )
-            })}
+            {loadingSources && displayedSources.length === 0 ? (
+              <div style={{ gridColumn: '1 / -1', padding: '18px 8px', textAlign: 'center', fontSize: 12, opacity: 0.75 }}>
+                正在扫描可录制的屏幕与窗口…
+              </div>
+            ) : displayedSources.length === 0 ? (
+              <div style={{ gridColumn: '1 / -1', padding: '18px 8px', textAlign: 'center', fontSize: 12, opacity: 0.75 }}>
+                未检测到可录制的屏幕或窗口，请确认系统录屏权限后点击右上角刷新
+              </div>
+            ) : (
+              displayedSources.map((src) => {
+                const selected = src.id === selectedSourceId
+                return (
+                  <button
+                    key={src.id}
+                    type="button"
+                    className={`wb-capture-source ${selected ? 'wb-capture-source--selected' : ''}`}
+                    onClick={() => setSelectedSourceId(src.id)}
+                  >
+                    <img src={src.thumbnailDataUrl} alt="" />
+                    <span>{src.name}</span>
+                  </button>
+                )
+              })
+            )}
           </div>
 
           <div className="wb-capture-rec-footer">
@@ -301,6 +315,7 @@ interface CropRect {
 
 export interface CaptureCropOverlayProps {
   imageDataUrl: string | null
+  initialDims?: { width: number; height: number } | null
   onClose: () => void
   onCopyDataUrl: (dataUrl: string, dims: { width: number; height: number }) => Promise<void>
   onDownloadDataUrl: (dataUrl: string, dims: { width: number; height: number }) => Promise<void>
@@ -310,6 +325,7 @@ export interface CaptureCropOverlayProps {
 
 export function CaptureCropOverlay({
   imageDataUrl,
+  initialDims,
   onClose,
   onCopyDataUrl,
   onDownloadDataUrl,
@@ -319,7 +335,37 @@ export function CaptureCropOverlay({
   const imgRef = useRef<HTMLImageElement | null>(null)
   const [selection, setSelection] = useState<CropRect | null>(null)
   const [dragging, setDragging] = useState(false)
+  const [busy, setBusy] = useState(false)
   const startPointRef = useRef<{ x: number; y: number } | null>(null)
+  const movedPastThresholdRef = useRef(false)
+
+  const clampToImageRect = useCallback((clientX: number, clientY: number): { x: number; y: number } => {
+    const rect = imgRef.current?.getBoundingClientRect()
+    if (!rect || rect.width <= 0 || rect.height <= 0) {
+      return { x: clientX, y: clientY }
+    }
+    return {
+      x: Math.max(rect.left, Math.min(rect.right, clientX)),
+      y: Math.max(rect.top, Math.min(rect.bottom, clientY)),
+    }
+  }, [])
+
+  const getSelectionNaturalDims = useCallback(
+    (sel: CropRect): { width: number; height: number } => {
+      const img = imgRef.current
+      const rect = img?.getBoundingClientRect()
+      if (!img || !rect || rect.width <= 0 || rect.height <= 0 || img.naturalWidth <= 0) {
+        return { width: Math.round(sel.w), height: Math.round(sel.h) }
+      }
+      const scaleX = img.naturalWidth / rect.width
+      const scaleY = img.naturalHeight / rect.height
+      return {
+        width: Math.max(1, Math.round(sel.w * scaleX)),
+        height: Math.max(1, Math.round(sel.h * scaleY)),
+      }
+    },
+    [],
+  )
 
   const exportCroppedResult = useCallback((): {
     dataUrl: string
@@ -357,14 +403,15 @@ export function CaptureCropOverlay({
   const getFullImageDims = useCallback((): { width: number; height: number } => {
     const img = imgRef.current
     return {
-      width: img?.naturalWidth || 1280,
-      height: img?.naturalHeight || 720,
+      width: img?.naturalWidth || initialDims?.width || 1280,
+      height: img?.naturalHeight || initialDims?.height || 720,
     }
-  }, [])
+  }, [initialDims])
 
   useEffect(() => {
     if (!imageDataUrl) return
     setSelection(null)
+    setBusy(false)
   }, [imageDataUrl])
 
   useEffect(() => {
@@ -395,27 +442,44 @@ export function CaptureCropOverlay({
       className="wb-crop-overlay"
       onPointerDown={(e) => {
         if ((e.target as HTMLElement).closest('.wb-crop-toolbar')) return
-        if (e.button !== 0) return
-        e.currentTarget.setPointerCapture?.(e.pointerId)
-        startPointRef.current = { x: e.clientX, y: e.clientY }
-        setSelection({ x: e.clientX, y: e.clientY, w: 0, h: 0 })
+        if (e.button !== 0 || busy) return
+        try {
+          e.currentTarget.setPointerCapture?.(e.pointerId)
+        } catch {
+          // ignore
+        }
+        startPointRef.current = clampToImageRect(e.clientX, e.clientY)
+        movedPastThresholdRef.current = false
         setDragging(true)
       }}
       onPointerMove={(e) => {
         if (!dragging || !startPointRef.current) return
-        const x = Math.min(startPointRef.current.x, e.clientX)
-        const y = Math.min(startPointRef.current.y, e.clientY)
-        const w = Math.abs(e.clientX - startPointRef.current.x)
-        const h = Math.abs(e.clientY - startPointRef.current.y)
+        const pt = clampToImageRect(e.clientX, e.clientY)
+        const dx = pt.x - startPointRef.current.x
+        const dy = pt.y - startPointRef.current.y
+        if (!movedPastThresholdRef.current && Math.hypot(dx, dy) < 4) {
+          return
+        }
+        movedPastThresholdRef.current = true
+        const x = Math.min(startPointRef.current.x, pt.x)
+        const y = Math.min(startPointRef.current.y, pt.y)
+        const w = Math.abs(dx)
+        const h = Math.abs(dy)
         setSelection({ x, y, w, h })
       }}
       onPointerUp={(e) => {
         if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
           e.currentTarget.releasePointerCapture?.(e.pointerId)
         }
+        startPointRef.current = null
+        movedPastThresholdRef.current = false
         setDragging(false)
       }}
-      onPointerCancel={() => setDragging(false)}
+      onPointerCancel={() => {
+        startPointRef.current = null
+        movedPastThresholdRef.current = false
+        setDragging(false)
+      }}
       onDoubleClick={() => {
         if (!selection || selection.w <= 8 || selection.h <= 8) return
         const cropped = exportCroppedResult()
@@ -435,7 +499,10 @@ export function CaptureCropOverlay({
           style={{ left: selection.x, top: selection.y, width: selection.w, height: selection.h }}
         >
           <span className="wb-crop-dims">
-            {Math.round(selection.w)} × {Math.round(selection.h)}
+            {(() => {
+              const nat = getSelectionNaturalDims(selection)
+              return `${nat.width} × ${nat.height}`
+            })()}
           </span>
         </div>
       ) : null}
@@ -446,14 +513,18 @@ export function CaptureCropOverlay({
             <button
               type="button"
               className="wb-crop-btn wb-crop-btn--primary"
+              disabled={busy}
               onClick={() => {
                 const cropped = exportCroppedResult()
-                if (cropped) {
-                  void onCopyDataUrl(cropped.dataUrl, {
-                    width: cropped.width,
-                    height: cropped.height,
-                  }).then(onClose, () => undefined)
-                }
+                if (!cropped || busy) return
+                setBusy(true)
+                void onCopyDataUrl(cropped.dataUrl, {
+                  width: cropped.width,
+                  height: cropped.height,
+                })
+                  .then(onClose)
+                  .catch(() => undefined)
+                  .finally(() => setBusy(false))
               }}
             >
               <Copy size={14} />
@@ -462,14 +533,18 @@ export function CaptureCropOverlay({
             <button
               type="button"
               className="wb-crop-btn"
+              disabled={busy}
               onClick={() => {
                 const cropped = exportCroppedResult()
-                if (cropped) {
-                  void onDownloadDataUrl(cropped.dataUrl, {
-                    width: cropped.width,
-                    height: cropped.height,
-                  }).then(onClose, () => undefined)
-                }
+                if (!cropped || busy) return
+                setBusy(true)
+                void onDownloadDataUrl(cropped.dataUrl, {
+                  width: cropped.width,
+                  height: cropped.height,
+                })
+                  .then(onClose)
+                  .catch(() => undefined)
+                  .finally(() => setBusy(false))
               }}
             >
               <Download size={14} />
@@ -478,6 +553,7 @@ export function CaptureCropOverlay({
             <button
               type="button"
               className="wb-crop-btn"
+              disabled={busy}
               onClick={() => {
                 const cropped = exportCroppedResult()
                 if (cropped) {
@@ -498,9 +574,15 @@ export function CaptureCropOverlay({
             <button
               type="button"
               className="wb-crop-btn wb-crop-btn--primary"
-              onClick={() =>
-                void onCopyDataUrl(imageDataUrl, getFullImageDims()).then(onClose, () => undefined)
-              }
+              disabled={busy}
+              onClick={() => {
+                if (busy) return
+                setBusy(true)
+                void onCopyDataUrl(imageDataUrl, getFullImageDims())
+                  .then(onClose)
+                  .catch(() => undefined)
+                  .finally(() => setBusy(false))
+              }}
             >
               <Copy size={14} />
               复制当前屏
@@ -508,9 +590,15 @@ export function CaptureCropOverlay({
             <button
               type="button"
               className="wb-crop-btn"
-              onClick={() =>
-                void onDownloadDataUrl(imageDataUrl, getFullImageDims()).then(onClose, () => undefined)
-              }
+              disabled={busy}
+              onClick={() => {
+                if (busy) return
+                setBusy(true)
+                void onDownloadDataUrl(imageDataUrl, getFullImageDims())
+                  .then(onClose)
+                  .catch(() => undefined)
+                  .finally(() => setBusy(false))
+              }}
             >
               <Download size={14} />
               下载当前屏
@@ -518,6 +606,7 @@ export function CaptureCropOverlay({
             <button
               type="button"
               className="wb-crop-btn"
+              disabled={busy}
               onClick={() => {
                 const dims = getFullImageDims()
                 onClose()
@@ -529,7 +618,7 @@ export function CaptureCropOverlay({
             </button>
           </>
         )}
-        <button type="button" className="wb-crop-btn" onClick={onClose}>
+        <button type="button" className="wb-crop-btn" disabled={busy} onClick={onClose}>
           <X size={14} />
           取消
         </button>

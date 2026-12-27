@@ -60,6 +60,12 @@ describe('meeting-realtime-client helpers', () => {
                 data: 'AAAA',
               },
             },
+            {
+              inlineData: {
+                mimeType: 'audio/pcm;rate=24000',
+                data: 'BBBB',
+              },
+            },
           ],
         },
         turnComplete: true,
@@ -68,9 +74,17 @@ describe('meeting-realtime-client helpers', () => {
     expect(parsedAudio).toEqual({
       inputText: '开始演示',
       outputText: "Let's begin the demo",
-      audioPcmBase64: 'AAAA',
+      audioPcmBase64: 'BBBB',
       sampleRate: 24000,
+      audioChunks: [
+        { pcmBase64: 'AAAA', sampleRate: 24000 },
+        { pcmBase64: 'BBBB', sampleRate: 24000 },
+      ],
       turnComplete: true,
+    })
+
+    expect(parseGeminiLiveServerMessage({ serverContent: { interrupted: true } })).toEqual({
+      interrupted: true,
     })
   })
 
@@ -106,9 +120,18 @@ describe('meeting-realtime-client helpers', () => {
         voice: 'alloy',
       },
       'business',
-    ) as { session: { model?: string; output_audio_format: string } }
+    ) as {
+      session: {
+        model?: string
+        output_audio_format: string
+        input_audio_transcription?: { model: string }
+      }
+    }
     expect(openAiSession.session.model).toBeUndefined()
     expect(openAiSession.session.output_audio_format).toBe('pcm16')
+    expect(openAiSession.session.input_audio_transcription).toEqual({
+      model: 'gpt-4o-mini-transcribe',
+    })
 
     expect(
       buildRealtimeSocketUrl({
@@ -119,6 +142,9 @@ describe('meeting-realtime-client helpers', () => {
       }),
     ).toBe('wss://api.openai.com/v1/realtime?model=gpt-realtime-mini')
 
+    expect(parseOpenAiRealtimeServerMessage({ type: 'session.created' })).toEqual({
+      sessionCreated: true,
+    })
     expect(parseOpenAiRealtimeServerMessage({ type: 'session.updated' })).toEqual({
       sessionReady: true,
     })
