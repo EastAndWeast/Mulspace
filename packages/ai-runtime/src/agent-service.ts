@@ -606,7 +606,22 @@ export class AgentService implements IKernelModule, IAgentRuntime {
     return this.mcpServer.getStatus()
   }
 
+  getMcpListeningPort(): number | null {
+    return this.mcpServer.getListeningPort()
+  }
+
+  setMcpPublicTunnelOrigin(origin: string | null): { pairingPin: string | null } {
+    return this.mcpServer.setPublicTunnelOrigin(origin)
+  }
+
+  revokeMcpOAuthTokens(): void {
+    this.mcpServer.revokeAllOAuthTokens()
+  }
+
   async updateMcpHostConfig(patch: Partial<McpHostConfig>): Promise<McpHostStatus> {
+    if (patch.authToken !== undefined) {
+      this.mcpServer.revokeAllOAuthTokens()
+    }
     await this.options.updateMcpHostConfig(patch)
     await this.mcpServer.start()
     return this.mcpServer.getStatus()

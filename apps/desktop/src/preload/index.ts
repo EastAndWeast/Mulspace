@@ -170,6 +170,9 @@ const api: BrowserApi = {
   getMcpHostStatus: () => ipcRenderer.invoke(IPC_CHANNELS.AI_GET_MCP_HOST_STATUS),
   updateMcpHostConfig: (patch: Partial<McpHostConfig>) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_UPDATE_MCP_HOST_CONFIG, patch),
+  startMcpTunnel: () => ipcRenderer.invoke(IPC_CHANNELS.AI_START_MCP_TUNNEL),
+  stopMcpTunnel: () => ipcRenderer.invoke(IPC_CHANNELS.AI_STOP_MCP_TUNNEL),
+  rotateMcpToken: () => ipcRenderer.invoke(IPC_CHANNELS.AI_ROTATE_MCP_TOKEN),
   runBatchJob: (input: RunBatchJobInput) =>
     ipcRenderer.invoke(IPC_CHANNELS.AI_RUN_BATCH_JOB, input),
   listBatchJobs: () => ipcRenderer.invoke(IPC_CHANNELS.AI_LIST_BATCH_JOBS),

@@ -27,6 +27,13 @@ export interface ICdpAutomationBridge {
   typeRef(tabId: TabId, ref: string, text: string, submit?: boolean): Promise<string>
   scroll(tabId: TabId, direction: 'up' | 'down', amount?: number): Promise<string>
   navigate(tabId: TabId, url: string): Promise<string>
+  openTab?(
+    workspaceId: WorkspaceId,
+    url?: string,
+    activate?: boolean,
+  ): Promise<{ tabId: TabId; url: string }>
+  switchTab?(workspaceId: WorkspaceId, tabId: TabId): Promise<string>
+  takeScreenshot?(tabId: TabId): Promise<{ dataBase64: string; mimeType: 'image/jpeg' | 'image/png' }>
 }
 
 const TAKEOVER_PATTERNS = [

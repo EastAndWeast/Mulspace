@@ -53,7 +53,7 @@ import {
   type OpenDialogOptions,
   type SaveDialogOptions,
 } from 'electron'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -64,6 +64,7 @@ import {
   sanitizeCaptureFilename,
 } from './capture-utils.js'
 import { ElectronCdpAutomationBridge } from './cdp-bridge.js'
+import { McpTunnelManager } from './mcp-tunnel-manager.js'
 import { installApplicationMenu } from './app-menu.js'
 import {
   appendCrashLog,
@@ -275,6 +276,10 @@ async function bootstrap(): Promise<void> {
     },
     bridge: cdpBridge,
   })
+  const mcpTunnelManager = new McpTunnelManager({
+    userDataDir: dataDir,
+    onPublicOriginChange: (origin) => agentService.setMcpPublicTunnelOrigin(origin),
+  })
 
   const updateDownloadDir = join(app.getPath('userData'), 'updates')
   const isStoreManaged = Boolean((process as NodeJS.Process & { windowsStore?: boolean }).windowsStore)
@@ -303,7 +308,10 @@ async function bootstrap(): Promise<void> {
   })
   moduleRegistry.registerHooks('ai-assistant', {
     onEnable: () => agentService.setSuspended(false),
-    onDisable: () => agentService.setSuspended(true),
+    onDisable: () => {
+      void mcpTunnelManager.stop()
+      agentService.setSuspended(true)
+    },
   })
   moduleRegistry.registerHooks('page-translate', {
     onConfigChange: async (cfg) => {
@@ -560,6 +568,7 @@ async function bootstrap(): Promise<void> {
     proxyService,
     extensionService,
     agentService,
+    mcpTunnelManager,
     updateService,
     moduleRegistry,
     meetingCopilotService,
@@ -664,6 +673,7 @@ async function bootstrap(): Promise<void> {
 
     const flushWork = (async () => {
       await Promise.allSettled([
+        mcpTunnelManager.stop(),
         windowManager.flushAllActiveSessions(),
         historyService.flushAll(),
         tabLifecycle.flushPendingWrites().then(() => storage.flushNow()),
@@ -691,6 +701,7 @@ function registerIpcHandlers(deps: {
   proxyService: ProxyService
   extensionService: ExtensionService
   agentService: AgentService
+  mcpTunnelManager: McpTunnelManager
   updateService: UpdateService
   moduleRegistry: FeatureModuleRegistry
   meetingCopilotService: MeetingCopilotService
@@ -709,6 +720,7 @@ function registerIpcHandlers(deps: {
     proxyService,
     extensionService,
     agentService,
+    mcpTunnelManager,
     updateService,
     moduleRegistry,
     meetingCopilotService,
@@ -1142,10 +1154,48 @@ function registerIpcHandlers(deps: {
   safeIpcHandle(IPC_CHANNELS.AI_DELETE_MCP_SERVER, (_e, serverId: string) =>
     agentService.deleteMcpServer(assertSafeId(serverId, 'serverId')),
   )
-  safeIpcHandle(IPC_CHANNELS.AI_GET_MCP_HOST_STATUS, () => agentService.getMcpHostStatus())
-  safeIpcHandle(IPC_CHANNELS.AI_UPDATE_MCP_HOST_CONFIG, (_e, patch: Partial<McpHostConfig>) =>
-    agentService.updateMcpHostConfig(validateMcpHostConfigPatch(patch)),
-  )
+  const buildFullMcpHostStatus = () => ({
+    ...agentService.getMcpHostStatus(),
+    tunnel: mcpTunnelManager.getStatus(),
+  })
+
+  safeIpcHandle(IPC_CHANNELS.AI_GET_MCP_HOST_STATUS, () => buildFullMcpHostStatus())
+  safeIpcHandle(IPC_CHANNELS.AI_UPDATE_MCP_HOST_CONFIG, async (_e, patch: Partial<McpHostConfig>) => {
+    const validPatch = validateMcpHostConfigPatch(patch)
+    const prevPort = agentService.getMcpListeningPort()
+    const shouldStopTunnel =
+      validPatch.enabled === false ||
+      (validPatch.port !== undefined && prevPort !== null && validPatch.port !== prevPort)
+    if (shouldStopTunnel) {
+      await mcpTunnelManager.stop()
+    }
+    await agentService.updateMcpHostConfig(validPatch)
+    return buildFullMcpHostStatus()
+  })
+  safeIpcHandle(IPC_CHANNELS.AI_START_MCP_TUNNEL, async () => {
+    if (!moduleRegistry.isEnabled('ai-assistant')) {
+      throw new Error('AI 助手与 MCP 中心当前已在功能市场停用')
+    }
+    const port = agentService.getMcpListeningPort()
+    if (!port) {
+      throw new Error('请先启用内置 Browser MCP 服务')
+    }
+    await mcpTunnelManager.start(port)
+    return buildFullMcpHostStatus()
+  })
+  safeIpcHandle(IPC_CHANNELS.AI_STOP_MCP_TUNNEL, async () => {
+    await mcpTunnelManager.stop()
+    return buildFullMcpHostStatus()
+  })
+  safeIpcHandle(IPC_CHANNELS.AI_ROTATE_MCP_TOKEN, async () => {
+    const nextToken = `wb_${randomUUID().replace(/-/g, '')}`
+    await agentService.updateMcpHostConfig({ authToken: nextToken })
+    const tunnelStatus = mcpTunnelManager.getStatus()
+    if (tunnelStatus.running && tunnelStatus.publicUrl) {
+      mcpTunnelManager.refreshPairingPin()
+    }
+    return buildFullMcpHostStatus()
+  })
   safeIpcHandle(IPC_CHANNELS.AI_RUN_BATCH_JOB, (_e, input: RunBatchJobInput) =>
     agentService.runBatchJob(validateRunBatchJobInput(input)),
   )

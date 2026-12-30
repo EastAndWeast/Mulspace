@@ -225,6 +225,9 @@ export const IPC_CHANNELS = {
   AI_DELETE_MCP_SERVER: 'wb:ai:delete-mcp-server',
   AI_GET_MCP_HOST_STATUS: 'wb:ai:get-mcp-host-status',
   AI_UPDATE_MCP_HOST_CONFIG: 'wb:ai:update-mcp-host-config',
+  AI_START_MCP_TUNNEL: 'wb:ai:start-mcp-tunnel',
+  AI_STOP_MCP_TUNNEL: 'wb:ai:stop-mcp-tunnel',
+  AI_ROTATE_MCP_TOKEN: 'wb:ai:rotate-mcp-token',
   AI_RUN_BATCH_JOB: 'wb:ai:run-batch-job',
   AI_LIST_BATCH_JOBS: 'wb:ai:list-batch-jobs',
   // Phase 4: Extensions
@@ -446,6 +449,9 @@ export interface BrowserApi {
   deleteMcpServer(serverId: string): Promise<McpServerConfig[]>
   getMcpHostStatus(): Promise<McpHostStatus>
   updateMcpHostConfig(patch: Partial<McpHostConfig>): Promise<McpHostStatus>
+  startMcpTunnel(): Promise<McpHostStatus>
+  stopMcpTunnel(): Promise<McpHostStatus>
+  rotateMcpToken(): Promise<McpHostStatus>
   runBatchJob(input: RunBatchJobInput): Promise<BatchJob>
   listBatchJobs(): Promise<BatchJob[]>
   // Phase 4: Extensions

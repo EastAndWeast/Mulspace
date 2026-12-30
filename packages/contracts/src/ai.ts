@@ -42,12 +42,30 @@ export interface McpHostConfig {
   allowedWorkspaceIds: WorkspaceId[] | 'all'
 }
 
+export interface McpTunnelStatus {
+  running: boolean
+  starting: boolean
+  publicUrl: string | null
+  mcpEndpointUrl: string | null
+  pairingPin: string | null
+  binaryFound: boolean
+  binaryPath?: string
+  lastError?: string
+}
+
 export interface McpHostStatus {
   running: boolean
   endpointUrl: string | null
   config: McpHostConfig
   clientSnippet: string
   lastError?: string
+  tunnel?: McpTunnelStatus
+  clientSnippets?: {
+    generic: string
+    codex: string
+    claude: string
+    chatgpt: string
+  }
 }
 
 export type AgentA2UINode =

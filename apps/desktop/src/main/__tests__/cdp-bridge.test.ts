@@ -151,4 +151,66 @@ describe('cdp-bridge security guardrails', () => {
     ).rejects.toThrow(/非法的元素引用/)
     expect(execMain).not.toHaveBeenCalled()
   })
+
+  it('supports openTab, switchTab with workspace isolation, and resized takeScreenshot', async () => {
+    const createTab = vi.fn(async (input: { workspaceId: string; url?: string; activate?: boolean }) => ({
+      id: 'tab_new',
+      workspaceId: input.workspaceId,
+      url: input.url ?? 'about:blank',
+    }))
+    const activateTab = vi.fn(async () => undefined)
+    const resize = vi.fn(() => ({
+      toJPEG: () => Buffer.from('resized-jpeg'),
+    }))
+    const httpWc = {
+      isDestroyed: () => false,
+      getURL: () => 'https://example.com',
+      capturePage: vi.fn(async () => ({
+        getSize: () => ({ width: 1920, height: 1080 }),
+        resize,
+        toJPEG: () => Buffer.from('orig-jpeg'),
+      })),
+    }
+    const nonHttpWc = {
+      isDestroyed: () => false,
+      getURL: () => 'file:///etc/passwd',
+      capturePage: vi.fn(),
+    }
+
+    const bridge = new ElectronCdpAutomationBridge(
+      {
+        getTabs: () => [],
+        getActiveTabId: () => 'tab_1',
+        createTab,
+        activateTab,
+        updateTabMeta: async () => undefined,
+      } as unknown as TabLifecycleManager,
+      {
+        getPrimaryWindowId: () => 'win_1',
+        getWorkspaceIdForTab: (id: string) => (id === 'tab_ws2' ? 'ws_2' : 'ws_1'),
+        getTabWebContents: (id: string) => (id === 'tab_local' ? nonHttpWc : httpWc),
+        navigate: vi.fn(),
+      } as unknown as BrowserWindowManager,
+    )
+
+    const opened = await bridge.openTab('ws_1', 'https://example.org', true)
+    expect(opened).toEqual({ tabId: 'tab_new', url: 'https://example.org/' })
+    expect(createTab).toHaveBeenCalledWith(
+      { workspaceId: 'ws_1', url: 'https://example.org/', activate: true },
+      'win_1',
+    )
+
+    await expect(bridge.switchTab('ws_1', 'tab_ws2')).rejects.toThrow(/不属于当前工作区/)
+    expect(activateTab).not.toHaveBeenCalled()
+    await expect(bridge.switchTab('ws_1', 'tab_1')).resolves.toContain('tab_1')
+    expect(activateTab).toHaveBeenCalledWith('ws_1', 'tab_1', 'win_1')
+
+    const shot = await bridge.takeScreenshot('tab_1')
+    expect(resize).toHaveBeenCalledWith({ width: 1280 })
+    expect(shot).toEqual({
+      dataBase64: Buffer.from('resized-jpeg').toString('base64'),
+      mimeType: 'image/jpeg',
+    })
+    await expect(bridge.takeScreenshot('tab_local')).rejects.toThrow(/http\/https/)
+  })
 })

@@ -1,5 +1,5 @@
 {
   "remindMode": "prompt",
-  "remindTitle": "全功能体验与稳定性升级 (v1.0.40)",
-  "remindMessage": "完成全量 4 轮体验打磨与回归修复：全面优化截图编辑与长截图拼接、Google Meet 实时同传与虚拟麦克风稳定性、IM 双向翻译与整页翻译隔离兜底，以及新标签页、待办看板、功能市场、代理与更新弹窗等核心交互体验。"
+  "remindTitle": "MCP 2.0 升级：支持 ChatGPT 桌面端控制 Mulspace (v1.0.41)",
+  "remindMessage": "全面升级内置 Browser MCP 服务：新增安全 HTTPS 隧道与 OAuth 2.1（6 位配对码）支持 ChatGPT 桌面端/网页端直接操作 Mulspace；支持固定本地端口、工作区逐个授权、令牌重置，以及新建/切换标签页、滚动网页、截屏等新工具，同时兼容 Codex / Claude / Cursor。"
 }

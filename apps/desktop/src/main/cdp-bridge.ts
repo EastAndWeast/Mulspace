@@ -227,6 +227,56 @@ export class ElectronCdpAutomationBridge implements ICdpAutomationBridge {
     return `正在导航至 ${safeUrl}`
   }
 
+  async openTab(
+    workspaceId: WorkspaceId,
+    url?: string,
+    activate = true,
+  ): Promise<{ tabId: TabId; url: string }> {
+    let safeUrl: string | undefined
+    if (typeof url === 'string' && url.trim()) {
+      const allowUnresolvedWhenProxied = this.windowManager.isWorkspaceProxied
+        ? this.windowManager.isWorkspaceProxied(workspaceId)
+        : false
+      safeUrl = await assertSafeAiNavigationUrlAsync(url.trim(), { allowUnresolvedWhenProxied })
+    }
+    const windowId = this.windowManager.getPrimaryWindowId?.()
+    const tab = await this.tabLifecycle.createTab(
+      {
+        workspaceId,
+        url: safeUrl,
+        activate,
+      },
+      windowId,
+    )
+    return { tabId: tab.id, url: tab.url }
+  }
+
+  async switchTab(workspaceId: WorkspaceId, tabId: TabId): Promise<string> {
+    const ownerWs = this.getTabWorkspaceId(tabId)
+    if (!ownerWs || ownerWs !== workspaceId) {
+      throw new Error('目标标签页不属于当前工作区，已拒绝切换')
+    }
+    const windowId = this.windowManager.getPrimaryWindowId?.()
+    if (!windowId) {
+      throw new Error('当前没有可用的浏览器窗口，无法切换标签页')
+    }
+    await this.tabLifecycle.activateTab(workspaceId, tabId, windowId)
+    return `已切换到标签页 ${tabId}`
+  }
+
+  async takeScreenshot(
+    tabId: TabId,
+  ): Promise<{ dataBase64: string; mimeType: 'image/jpeg' | 'image/png' }> {
+    const wc = this.requireHttpWebContents(tabId)
+    const img = await wc.capturePage()
+    const size = img.getSize()
+    const resized = size.width > 1280 ? img.resize({ width: 1280 }) : img
+    return {
+      dataBase64: resized.toJPEG(80).toString('base64'),
+      mimeType: 'image/jpeg',
+    }
+  }
+
   private requireWebContents(tabId: TabId): WebContents {
     const wc = this.windowManager.getTabWebContents(tabId)
     if (!wc || wc.isDestroyed()) {

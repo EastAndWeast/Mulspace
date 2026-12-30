@@ -1289,6 +1289,10 @@ export class BrowserWindowManager
     return this.windows.size
   }
 
+  getPrimaryWindowId(): WindowId | undefined {
+    return this.getFocusedManagedWindow()?.id ?? this.windows.keys().next().value
+  }
+
   getPrimaryBaseWindow(): BaseWindow | undefined {
     return this.windows.values().next().value?.baseWindow
   }
@@ -1500,6 +1504,15 @@ export class BrowserWindowManager
         authToken: rawMcpStatus.config.authToken ? '••••••••' : '',
       },
       clientSnippet: '(授权令牌已从广播快照隐藏，请在「AI Hub -> MCP」面板查看)',
+      clientSnippets: undefined,
+      ...(rawMcpStatus.tunnel
+        ? {
+            tunnel: {
+              ...rawMcpStatus.tunnel,
+              pairingPin: null,
+            },
+          }
+        : {}),
     }
 
     return {
